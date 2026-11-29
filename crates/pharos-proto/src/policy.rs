@@ -526,6 +526,13 @@ fn write(w: &mut Writer<'_>, v: &Value<'_>) -> Option<()> {
 }
 
 impl<'a> Entry<'a> {
+    /// How many people its `approve` asks for each request on `route`: 0,
+    /// 1, or 2 (#338); the runtime takes the larger of this and the
+    /// manifest's.
+    pub fn approvers(&self, route: &[u8]) -> u8 {
+        approvers(self.approve.as_slice(), route)
+    }
+
     fn values(&self) -> [Value<'_>; N] {
         use Value::*;
         let b = &self.budget;

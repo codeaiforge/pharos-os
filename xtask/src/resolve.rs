@@ -65,13 +65,20 @@ impl Resolver {
             }
             // A control client's request (`submit`), before any attempt:
             // the runtime's own, naming the agent it is for.
+            // A policy load's records (#337, #338): the runtime's own.
+            client::RUNTIME if r.action == action::POLICY => {
+                Ok("the runtime, loading policy".into())
+            }
             client::RUNTIME if r.task == 0 => Ok(format!(
                 "the runtime, for a control client (agent {})",
                 r.actor
             )),
             client::RUNTIME => {
                 if r.action == action::START {
-                    match after("owner ") {
+                    // `owner <name> policy <v>` since #338.
+                    let owner = after("owner ")
+                        .map(|rest| rest.split(' ').next().unwrap_or_default().to_owned());
+                    match owner {
                         Some(owner) if ok => {
                             self.owners.insert(r.actor.clone(), owner);
                         }
@@ -232,9 +239,19 @@ mod tests {
                     action::START,
                     "fetcher",
                     outcome::OK,
-                    "owner alice",
+                    "owner alice policy 3",
                 ),
                 Ok("agent fetcher (owner alice)"),
+            ),
+            (
+                rec(
+                    client::RUNTIME,
+                    action::POLICY,
+                    "agents",
+                    outcome::OK,
+                    "applied 3 1f0c9a2e",
+                ),
+                Ok("the runtime, loading policy"),
             ),
             (
                 rec(client::RUNTIME, action::GRANT, "fetcher", 0, ""),
