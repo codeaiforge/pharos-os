@@ -21,8 +21,10 @@
 //!
 //! Then the kernel restarts the runtime, which keeps version 4; writes
 //! bundle 6, version 4 with a byte flipped, as `agents/policy`; and
-//! restarts it again, which runs the compiled table, recorded. The runner
-//! checks the trail. Runs under UEFI (D-009).
+//! restarts it again, which runs the compiled table, recorded and shown on
+//! the console; and bundle 3 again is refused, as the failed bundle's
+//! version is still the floor. The runner checks the trail. Runs under
+//! UEFI (D-009).
 
 #![no_std]
 #![no_main]
@@ -175,6 +177,20 @@ fn run(t: &mut TestRun) {
             "agents: policy refused: SHA-256 does not match; compiled",
             10,
         ),
+    );
+    // Its header's version is still the floor (M6.6 review F1): version
+    // 3 is older than the stored 4, though the compiled table runs.
+    let staged = stage(&services, 3, common::INCOMING);
+    t.check("bundle 3 staged again", staged);
+    kprintln!("policy: staged 3 again");
+    t.check(
+        "after the fallback, an older bundle is still refused",
+        staged
+            && said.wait(
+                runtime,
+                "agents: policy: refused version 3: not newer than 4",
+                60,
+            ),
     );
     for (id, line) in process::debug_output() {
         if id == runtime {

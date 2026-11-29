@@ -3754,6 +3754,13 @@ const POLICY_SCRIPT: &[console::Step] = &[
         ">policy: version 4 applied; from each agent's next attempt",
         "",
     ),
+    // M6.6 review F1: the fallback shown, and the floor kept.
+    (
+        ">policy: refused at start: SHA-256 does not match; running compiled",
+        "",
+    ),
+    (">serial: policy: staged 3 again", "policy\n"),
+    (">policy: refused version 3: not newer than 4", ""),
 ];
 /// Never on the `policy` kernel's console: an over-ceiling bundle
 /// narrowed and offered, or an older one offered.
@@ -3775,6 +3782,7 @@ fn policy_audit(image: &Path) -> Result<()> {
         "refused 4 no answer",
         "applied 4 c8aadb12",
         "compiled SHA-256 does not match",
+        "refused version 3: not newer than 4",
     ] {
         // Each the end of its record's line, so `no` is not `no answer`.
         if !lines.iter().any(|l| l.ends_with(want)) {

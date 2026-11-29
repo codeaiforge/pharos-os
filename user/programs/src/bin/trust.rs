@@ -162,13 +162,18 @@ struct Agent {
     owner: Name,
 }
 
+/// The slot of [`Trust::open`] kept for a policy load (the runtime
+/// stages one at a time).
+const POLICY_SLOT: usize = 4;
+
 struct Trust {
     console: Console,
     runtime: Option<Handle>,
     /// `SEND` on the runtime, badged as `trust` (`CHANNEL`).
     channel: Option<Handle>,
-    /// Approval requests shown and not yet resolved.
-    open: [u16; 4],
+    /// Approval requests shown and not yet resolved; the last,
+    /// [`POLICY_SLOT`], is a policy load's only.
+    open: [u16; 5],
     /// Which of them are asks (#324): their bytes, copied, and where
     /// their display is.
     asks: alloc::vec::Vec<Asked>,
@@ -842,6 +847,7 @@ export them first (cargo xtask store export)",
                     let label: &[u8] = if asked { b"ask #" } else { b"#" };
                     let k = join(&[label, n], &mut detail);
                     self.record(act, None, &detail[..k]);
+                    self.close_policy(number);
                 } else {
                     self.say(&[b"answer: the runtime is not answering; stop works"]);
                 }
@@ -982,7 +988,14 @@ export them first (cargo xtask store export)",
             });
             return;
         };
-        let Some(free) = self.open.iter_mut().find(|n| **n == 0) else {
+        // A policy load has a slot of its own, so agents' asks cannot fill
+        // them all and refuse it in the person's name (M6.6 review F5).
+        let slots = if kind == trust::Kind::Policy {
+            &mut self.open[POLICY_SLOT..]
+        } else {
+            &mut self.open[..POLICY_SLOT]
+        };
+        let Some(free) = slots.iter_mut().find(|n| **n == 0) else {
             let _ = self.tell_runtime(&agents::Request::Answer {
                 number,
                 yes: false,
@@ -1252,6 +1265,18 @@ export them first (cargo xtask store export)",
             ask.answered = true;
         }
         self.record(audit::action::APPROVE, None, &detail[..k]);
+        self.close_policy(number);
+    }
+
+    /// Frees a policy load's slot once the runtime has its answer, which
+    /// ends the load: its `RESOLVED` may be lost while `trust` is busy,
+    /// and the next load must not find the slot taken (M6.6 review F5).
+    fn close_policy(&mut self, number: u16) {
+        let policy = |a: &Asked| a.number == number && a.kind == trust::Kind::Policy;
+        if self.asks.iter().any(policy) {
+            self.asks.retain(|a| !policy(a));
+            self.open[POLICY_SLOT] = 0;
+        }
     }
 
     /// Takes back a yes that did not reach the gateway or the runtime.
@@ -2020,7 +2045,7 @@ export them first (cargo xtask store export)",
                 permission,
                 for_ms,
             }) if badge == RUNTIME && number != 0 => {
-                if let Some(free) = self.open.iter_mut().find(|n| **n == 0) {
+                if let Some(free) = self.open[..POLICY_SLOT].iter_mut().find(|n| **n == 0) {
                     *free = number;
                 }
                 let (mut a, mut b, mut c) = ([0u8; 20], [0u8; 20], [0u8; 20]);
@@ -2424,7 +2449,7 @@ fn main(arg: u64) -> u64 {
         console,
         runtime: None,
         channel: None,
-        open: [0; 4],
+        open: [0; 5],
         asks: alloc::vec::Vec::new(),
         ask_buffer: mem_map(trust::MAX_PAYLOAD as u64).ok(),
         not_theirs: alloc::vec::Vec::new(),

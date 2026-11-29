@@ -3,7 +3,7 @@
 ## 1. Status
 
 - **Design:** **Accepted**: approved by the maintainer on 2026-11-28 (#335), with each open question decided as recommended (section 7). It follows [D-039](../project/decision-log.md#d-039-runtime-policy-and-its-language) (accepted 2026-11-28) and builds on agent manifests ([agents.md](agents.md)), signed images ([boot.md](boot.md), D-028), and the approval pager ([approval.md](approval.md)).
-- **Implementation:** the bundle and its checks are **implemented** (#336): `pharos_proto::policy`, `pharos-image`'s `verify_kind`, and `cargo xtask policy sign` and `store put`. `trust`'s dry run and load are **implemented** (#337): `trust`'s `policy`, agents v1 `POLICY`, the runtime's checks (`pharos_programs::policy::offer`, host-tested), the `Policy` ask, and `agents/policy` written on a yes. The runtime under loaded policy is **implemented** (#338): each agent's limits are its manifest within an entry made of its policy entry and its compiled program, owner, guest mark, and group (`policy_entry`), an agent with no section does not run, a route's mark is the larger of the manifest's and the policy's, each attempt keeps the limits it started with, and at its start the runtime checks `agents/policy` again (`pharos_programs::policy::stored`) or runs the compiled table, recording `compiled <reason>`; the `start` record names `policy <v>` or `policy compiled`. The `policy` test kernel is **implemented** (#339): every row of section 5's QEMU line, in one boot, on the runtime's table 6 built with the test policy key ([testing.md](../development/testing.md)). The gate is #340.
+- **Implementation:** the bundle and its checks are **implemented** (#336): `pharos_proto::policy`, `pharos-image`'s `verify_kind`, and `cargo xtask policy sign` and `store put`. `trust`'s dry run and load are **implemented** (#337): `trust`'s `policy`, agents v1 `POLICY`, the runtime's checks (`pharos_programs::policy::offer`, host-tested), the `Policy` ask, and `agents/policy` written on a yes. The runtime under loaded policy is **implemented** (#338): each agent's limits are its manifest within an entry made of its policy entry and its compiled program, owner, guest mark, and group (`policy_entry`), an agent with no section does not run, a route's mark is the larger of the manifest's and the policy's, each attempt keeps the limits it started with, and at its start the runtime checks `agents/policy` again (`pharos_programs::policy::stored`) or runs the compiled table, recording `compiled <reason>`; the `start` record names `policy <v>` or `policy compiled`. The `policy` test kernel is **implemented** (#339): every row of section 5's QEMU line, in one boot, on the runtime's table 6 built with the test policy key ([testing.md](../development/testing.md)). The M6.6 review's fixes are **implemented** ([review-m6.6-policy.md](../security/review-m6.6-policy.md)); the gate (#340) awaits CI, the independent review, and the maintainer's sign-off.
 
 ## 2. Context
 
@@ -45,12 +45,13 @@ The runtime does the checks because it holds the compiled tables, the ceilings; 
 
 - `policy::Entry::within(&manifest::Entry)`: every field no larger than the compiled one, by the rules `Manifest::within` uses for the v1 fields, and the same subset and `<=` rules for the `ask_*` fields and every budget field. A route's `approve` mark may be raised, never lowered below the compiled route's mark or the manifest's.
 - Over a ceiling, the whole bundle is refused, never narrowed: `policy: refused version <v>: <agent> <key> over its ceiling`.
-- An agent's manifest is then checked with `within` against its policy entry, not its compiled one, when the bundle is checked and again at the runtime's start. A manifest over its policy entry refuses that agent's start, as today, recorded.
+- An agent's manifest is then checked with `within` against its policy entry, not its compiled one, from the runtime's next start of that agent (when the bundle is applied, and at the runtime's start). A manifest over its policy entry refuses that agent's start, as today, recorded. It is not checked when the bundle is offered, so the diff shows such a change only as a narrowing of the field (the M6.6 review's F9).
 
 ### Versions
 
 - The version must be above the one in force (`agents/policy`'s, or 0 with none). Equal or lower is refused: `policy: refused version <v>: not newer than <w>`.
-- The newest version applied is the one in `agents/policy`; there is no separate counter. The host, which can write the store offline, can roll it back; the host is trusted until M8.2.
+- The newest version applied is the one in `agents/policy`; there is no separate counter. A stored bundle that fails its checks at the runtime's start still sets the floor: its header's version, unverified, so it only ever refuses more (`policy::floor`; the M6.6 review's F1). Nothing is newer than `u64::MAX` (F6).
+- The host, which can write the store offline, can roll it back, and can write any bundle signed with the policy key at `agents/policy`, including one a person refused; the runtime applies it at its next start without a yes (F2). The host is trusted until M8.2; M6.7's anchored trail will show it.
 
 ### The key
 
@@ -93,12 +94,12 @@ ask #4: load policy version 3 (sha256 1f0c9a2e), now version 2; 2 widen, 1 narro
 
 ### At the runtime's start
 
-- With `agents/policy` present: verify, version (any), parse, `within` every compiled entry, then every manifest within its policy entry. If the bundle fails, the compiled table is used and `policy refused <reason>; compiled` is recorded. It is not deleted: the next `policy` load replaces it.
+- With `agents/policy` present: verify, version (any), parse, `within` every compiled entry, then every manifest within its policy entry. A store that does not answer is asked again (5 tries, 1 s). If the bundle fails, the compiled table is used, `policy refused <reason>; compiled` is recorded, and the trusted console shows `policy: refused at start: <reason>; running compiled` (the M6.6 review's F1). It is not deleted: the next `policy` load replaces it, and must be newer than its header's version.
 - With none: the compiled table, as today.
 
 ### Audit
 
-- A new action `POLICY` (32). Actor the runtime's service name; details: `offered <v> <8 hex>`, `refused: <reason>` or `refused version <v>: <reason>` for a bundle that fails its checks, `refused <v> <reason>` for an ask answered `no`, unanswered, or not taken, `applied <v> <8 hex>`, `compiled <reason>`.
+- A new action `POLICY` (32). Actor the runtime's service name; details: `offered <v> <8 hex>`, `refused: <reason>` or `refused version <v>: <reason>` for a bundle that fails its checks, `refused <v> no`, `refused <v> no answer`, or `refused <v> the digest did not match` for an ask (a policy load has a slot of `trust`'s of its own, so agents' asks cannot fill them and refuse it: the M6.6 review's F5), `applied <v> <8 hex>`, `compiled <reason>`.
 - `trust`'s `approve`/`refuse`/`expire` records for the ask, as for every ask, with the person.
 - The attempt's `start` detail becomes `owner <name> policy <v>`, or `owner <name> policy compiled` (cut at 64 bytes; `cargo xtask store audit --resolve` takes the owner as the word after `owner`). Policy records resolve as `the runtime, loading policy`.
 
@@ -111,7 +112,8 @@ ask #4: load policy version 3 (sha256 1f0c9a2e), now version 2; 2 widen, 1 narro
 - **Limits:**
   - The runtime computes the diff and applies the bundle, so a compromised runtime can show one diff and apply another: the same limit as `send` (approval.md). It can also ignore policy altogether; it is in the trusted base.
   - A narrowing reaches a running attempt only at its next start, or by `stop`.
-  - The owner, the group, and `guest` cannot change without a build.
+  - The owner, the group, and `guest` cannot change without a build. A group's verifier is found from the compiled table, so a policy that drops a member does not switch it off (the M6.6 review's F3).
+  - An approval kept for a task reaches its next attempt only if the entry then in force still lets the agent ask for it (F4).
 
 ## 5. Testing
 

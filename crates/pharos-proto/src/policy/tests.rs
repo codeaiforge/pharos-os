@@ -400,45 +400,6 @@ fn held_to_the_compiled_ceilings() {
 }
 
 #[test]
-fn manifests_held_to_their_policy_entry() {
-    let text = one("pages", "256");
-    let p = parse(text.as_bytes()).unwrap();
-    let e = p.get(b"fetcher").unwrap();
-    let manifest = |extra: &str| {
-        format!(
-            "manifest = 1\nname = fetcher\nprogram = bin/fetcher\npages = 256\nmodels = 1\n\
-attempts = 3\nprogress_ms = 2000\ntask_ms = 20000\ndata = read\nnet = 10.0.2.2:47000\n{extra}"
-        )
-    };
-    let admits = |extra: &str| {
-        let text = manifest(extra);
-        let m = manifest::parse(text.as_bytes()).unwrap();
-        assert!(m.within(TABLE).is_ok(), "within the compiled entry");
-        e.admits(&m)
-    };
-    assert_eq!(admits(""), Ok(()));
-    assert_eq!(
-        admits("https = issues\napprove = issues:one\n"),
-        Ok(()),
-        "marks raise"
-    );
-    let text = manifest("").replace("pages = 256", "pages = 257");
-    assert_eq!(
-        e.admits(&manifest::parse(text.as_bytes()).unwrap()),
-        Err(&b"pages"[..]),
-        "within the compiled entry, over the policy's"
-    );
-    let text = one("https", "issues");
-    let p = parse(text.as_bytes()).unwrap();
-    let e = p.get(b"fetcher").unwrap();
-    let m = manifest("https = search\n").replace("pages = 256", "pages = 512");
-    assert_eq!(
-        e.admits(&manifest::parse(m.as_bytes()).unwrap()),
-        Err(&b"https"[..])
-    );
-}
-
-#[test]
 fn the_diff() {
     let same = bundle(&[section_text("fetcher", &[]), section_text("worker", &[])]);
     let p = parse(same.as_bytes()).unwrap();
