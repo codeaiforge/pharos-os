@@ -4566,6 +4566,7 @@ impl Runtime {
         let mut d = [0u8; 20];
         let v = decimal(s.version, &mut d).to_vec();
         let mut resolution = how;
+        let line: Vec<u8>;
         if how == trust::Resolution::Granted {
             let detail = [&b"applied "[..], &v, b" ", &hex].concat();
             let applied = self
@@ -4591,23 +4592,33 @@ impl Runtime {
                     file,
                     policy: p,
                 });
-                self.policy_line(&[b"version ", &v, b" applied; from each agent's next attempt"]);
+                line = [
+                    &b"version "[..],
+                    &v,
+                    b" applied; from each agent's next attempt",
+                ]
+                .concat();
             } else {
                 resolution = trust::Resolution::Refused;
-                self.policy_line(&[
-                    b"version ",
+                line = [
+                    &b"version "[..],
                     &v,
                     b" not applied: the store or the trail failed",
-                ]);
+                ]
+                .concat();
             }
         } else {
             self.policy_event(false, &[&b"refused "[..], &v, why].concat());
-            self.policy_line(&[b"version ", &v, b" not applied;", why]);
+            line = [&b"version "[..], &v, b" not applied;", why].concat();
         }
         tell_trust(&trust::Request::Resolved {
             number: s.number,
             resolution,
         });
+        // The line last: a person who acts on it (`policy` again) then
+        // does not send to the runtime while it sends to `trust`, which
+        // neither would take (a rendezvous; the M6.6 gate's CI run).
+        self.policy_line(&[&line]);
     }
 
     /// The digest of the approved bytes of call `number` on `task` (#324).
