@@ -389,3 +389,7 @@ harness = false
 [[test]]
 name = "inference"
 harness = false
+
+[[test]]
+name = "policy"
+harness = false
