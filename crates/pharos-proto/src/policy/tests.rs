@@ -194,6 +194,14 @@ fn every_field_parses() {
     let p = one("approve", "issues:two, search:one");
     let e = parse(p.as_bytes()).unwrap().get(b"fetcher").unwrap();
     assert_eq!(e.approve.as_slice().len(), 2);
+    assert_eq!(
+        (
+            e.approvers(b"issues"),
+            e.approvers(b"search"),
+            e.approvers(b"x")
+        ),
+        (2, 1, 0)
+    );
 }
 
 #[test]

@@ -3,7 +3,7 @@
 ## 1. Status
 
 - **Design:** **Accepted**: approved by the maintainer on 2026-11-28 (#335), with each open question decided as recommended (section 7). It follows [D-039](../project/decision-log.md#d-039-runtime-policy-and-its-language) (accepted 2026-11-28) and builds on agent manifests ([agents.md](agents.md)), signed images ([boot.md](boot.md), D-028), and the approval pager ([approval.md](approval.md)).
-- **Implementation:** the bundle and its checks are **implemented** (#336): `pharos_proto::policy`, `pharos-image`'s `verify_kind`, and `cargo xtask policy sign` and `store put`. `trust`'s dry run and load are **implemented** (#337): `trust`'s `policy`, agents v1 `POLICY`, the runtime's checks (`pharos_programs::policy::offer`, host-tested), the `Policy` ask, and `agents/policy` written on a yes; not yet run in QEMU (the `policy` kernel, #339). **Planned**: the runtime under loaded policy, at each attempt's start and its own (#338), and the `policy` test kernel (#339). The gate is #340.
+- **Implementation:** the bundle and its checks are **implemented** (#336): `pharos_proto::policy`, `pharos-image`'s `verify_kind`, and `cargo xtask policy sign` and `store put`. `trust`'s dry run and load are **implemented** (#337): `trust`'s `policy`, agents v1 `POLICY`, the runtime's checks (`pharos_programs::policy::offer`, host-tested), the `Policy` ask, and `agents/policy` written on a yes; not yet run in QEMU (the `policy` kernel, #339). The runtime under loaded policy is **implemented** (#338): each agent's limits are its manifest within an entry made of its policy entry and its compiled program, owner, guest mark, and group (`policy_entry`), an agent with no section does not run, a route's mark is the larger of the manifest's and the policy's, each attempt keeps the limits it started with, and at its start the runtime checks `agents/policy` again (`pharos_programs::policy::stored`) or runs the compiled table, recording `compiled <reason>`; the `start` record names `policy <v>` or `policy compiled`. **Planned**: the `policy` test kernel (#339). The gate is #340.
 
 ## 2. Context
 
@@ -100,7 +100,7 @@ ask #4: load policy version 3 (sha256 1f0c9a2e), now version 2; 2 widen, 1 narro
 
 - A new action `POLICY` (32). Actor the runtime's service name; details: `offered <v> <8 hex>`, `refused <v> <reason>`, `applied <v> <8 hex>`, `compiled <reason>`.
 - `trust`'s `approve`/`refuse`/`expire` records for the ask, as for every ask, with the person.
-- The attempt's `start` detail becomes `owner <name> policy <v>`, or `policy compiled`.
+- The attempt's `start` detail becomes `owner <name> policy <v>`, or `owner <name> policy compiled` (cut at 64 bytes; `cargo xtask store audit --resolve` takes the owner as the word after `owner`). Policy records resolve as `the runtime, loading policy`.
 
 ## 4. Security
 

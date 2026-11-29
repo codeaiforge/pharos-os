@@ -153,6 +153,27 @@ pub fn offer(
     })
 }
 
+/// Checks the bundle the runtime stored at `agents/policy`, at its start
+/// (#338): the signature under `key` (any version: it was newer when
+/// applied), the body, and every entry within `table`. Its version and
+/// policy; anything else is the reason the compiled table runs.
+pub fn stored<'a>(
+    file: &'a [u8],
+    key: Option<&[u8; 32]>,
+    table: &[Entry],
+) -> Result<(u64, policy::Policy<'a>), Refusal> {
+    let key = key.ok_or_else(|| b"no policy key".to_vec())?;
+    let v = pharos_image::verify_kind(file, &POLICY_MAGIC, key, 0)
+        .map_err(|e| e.reason().as_bytes().to_vec())?;
+    let p = policy::parse(v.image)
+        .map_err(|r| [&b"line "[..], &decimal(r.line as u64), b": ", why(r.why)].concat())?;
+    p.check(table).map_err(|o| match o {
+        Over::NoEntry(agent) => [agent, b" has no compiled entry"].concat(),
+        Over::Ceiling(agent, key) => [agent, b" ", key, b" over its ceiling"].concat(),
+    })?;
+    Ok((v.version, p))
+}
+
 /// The body of a stored bundle, after its header (already verified when
 /// it was applied).
 pub fn body(file: &[u8]) -> &[u8] {
@@ -305,6 +326,38 @@ progress_ms = 2000\ntask_ms = 20000\ntools =\nupdate =\n"
         let none = signed(b"policy = 1\n", 3, &SEED);
         let o = offer(&none, &key, None, TABLE).unwrap();
         assert!(o.bytes.ends_with(b"0 widen, 1 narrow\0- worker\n"));
+    }
+
+    #[test]
+    fn a_stored_bundle_is_checked_again_at_start() {
+        let key = pharos_image::public_key(&SEED);
+        let file = signed(text(128).as_bytes(), 7, &SEED);
+        let (v, p) = stored(&file, Some(&key), TABLE).unwrap();
+        assert_eq!((v, p.get(b"worker").unwrap().pages), (7, 128));
+        let why = |r: Result<(u64, policy::Policy<'_>), Refusal>| {
+            String::from_utf8(r.unwrap_err()).unwrap()
+        };
+        assert_eq!(why(stored(&file, None, TABLE)), "no policy key");
+        let mut bad = file.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            why(stored(&bad, Some(&key), TABLE)),
+            "SHA-256 does not match"
+        );
+        let other = signed(text(128).as_bytes(), 7, &[9; 32]);
+        assert_eq!(why(stored(&other, Some(&key), TABLE)), "bad signature");
+        // A smaller ceiling after a new build refuses it.
+        let small = [Entry { pages: 64, ..C }];
+        assert_eq!(
+            why(stored(&file, Some(&key), &small)),
+            "worker pages over its ceiling"
+        );
+        assert_eq!(
+            why(stored(&file, Some(&key), &[])),
+            "worker has no compiled entry"
+        );
+        let unparsed = signed(b"policy = 2\n", 7, &SEED);
+        assert_eq!(why(stored(&unparsed, Some(&key), TABLE)), "line 1: version");
     }
 
     #[test]

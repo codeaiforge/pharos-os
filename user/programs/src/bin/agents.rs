@@ -108,7 +108,13 @@
 //! (`pharos_programs::policy::offer`), and asks `trust` to approve the
 //! header and diff (`ASK`, kind `Policy`), or tells it why not (trust
 //! `POLICY`). On a yes with those bytes' digest it writes the bundle it
-//! checked to `agents/policy`, recorded first.
+//! checked to `agents/policy`, recorded first. Each agent then runs
+//! under its policy entry from its next attempt (#338): its manifest is
+//! held to that entry, joined with the compiled program, owner, guest
+//! mark, and group; an agent the policy does not list does not run; a
+//! running attempt keeps the limits it started with. At start the
+//! runtime checks `agents/policy` again, or runs the compiled table and
+//! records why.
 //!
 //! HTTPS (#282, gateway.md): `REQUEST` needs `https <route>`, counts
 //! against the attempt's network budget (the request's bytes before, the
@@ -159,6 +165,7 @@ use pharos_proto::knowledge::{self, Author, Put, Request as KnowledgeRequest, So
 use pharos_proto::manifest::{self, Budget, Data, Dest, Entry, Group, Verifier, Why};
 use pharos_proto::net::{self, Request as NetRequest};
 use pharos_proto::permission::Permission;
+use pharos_proto::policy;
 use pharos_proto::store::{self, Request as StoreRequest, Status as StoreStatus};
 use pharos_proto::{Info, refusal, status, tool, trust};
 use pharos_user::Limits as SpawnLimits;
@@ -1571,6 +1578,9 @@ enum Ending {
 struct Slot {
     /// The task's ID.
     task: u32,
+    /// What its agent was allowed at this attempt's start: a policy load
+    /// applies from the next attempt (#338, policy.md).
+    limits: Limits,
     process: Handle,
     buffer: Option<Mapped>,
     started: u64,
@@ -1647,9 +1657,17 @@ struct Runtime {
     /// The compiled table: the ceilings (#337).
     table: &'static [Entry],
     /// The applied policy's version and signed file (#337), if any.
-    in_force: Option<(u64, Vec<u8>)>,
+    in_force: Option<InForce>,
     /// A policy load waiting for the user's answer (#337).
     staged: Option<Staged>,
+}
+
+/// The policy applied (#338): its version, its signed file, and the
+/// policy parsed from it, both kept for the runtime's life.
+struct InForce {
+    version: u64,
+    file: &'static [u8],
+    policy: policy::Policy<'static>,
 }
 
 /// A bundle offered with `ASK` (#337): applied only on a yes with its
@@ -1758,6 +1776,86 @@ fn why(w: Why) -> &'static [u8] {
     pharos_programs::policy::why(w)
 }
 
+fn leak<T: Clone>(items: &[T]) -> &'static [T] {
+    Vec::leak(items.to_vec())
+}
+
+/// Compiled entry `c` under policy entry `p` (#338): `p`'s values, with
+/// `c`'s program, owner, guest mark, and group, which no policy changes.
+/// ponytail: leaked, a few hundred bytes an agent a load, as the bundle
+/// is; a restart frees them. Loads are a person's yes each.
+fn policy_entry(c: &'static Entry, p: &policy::Entry<'static>) -> &'static Entry {
+    let b = &p.budget;
+    alloc::boxed::Box::leak(alloc::boxed::Box::new(Entry {
+        name: c.name,
+        program: c.program,
+        pages: p.pages,
+        models: p.models,
+        attempts: p.attempts,
+        progress_ms: p.progress_ms,
+        task_ms: p.task_ms,
+        data: p.data,
+        ask_models: p.ask_models,
+        ask_data: p.ask_data,
+        net: leak(p.net.as_slice()),
+        ask_net: leak(p.ask_net.as_slice()),
+        budget: Budget {
+            cpu_ms: b.cpu_ms,
+            tokens: b.tokens,
+            net_sends: b.net_sends,
+            net_bytes: b.net_bytes,
+            data_kb: b.data_kb,
+            file_kb: b.file_kb,
+            messages: b.messages,
+            knowledge: b.knowledge,
+            rate: b.rate,
+            group: c.budget.group,
+        },
+        tools: p.tools,
+        files: leak(p.files.as_slice()),
+        ask_files: leak(p.ask_files.as_slice()),
+        channels: leak(p.channels.as_slice()),
+        knowledge_read: leak(p.knowledge_read.as_slice()),
+        knowledge_write: leak(p.knowledge_write.as_slice()),
+        ask_knowledge: leak(p.ask_knowledge.as_slice()),
+        propose: p.propose,
+        https: leak(p.https.as_slice()),
+        guest: c.guest,
+        owner: c.owner,
+    }))
+}
+
+/// Each agent's limits: its manifest within its compiled entry, or, under
+/// `policy` (#338), within its policy entry; an agent the policy does not
+/// list does not run. A route's mark is the larger of the manifest's and
+/// the policy's.
+fn limits_for(table: &'static [Entry], policy: Option<&policy::Policy<'static>>) -> Vec<Limits> {
+    let mut agents = Vec::new();
+    for e in table {
+        let (entry, from) = match policy.map(|p| p.get(e.name)) {
+            None => (e, None),
+            Some(None) => {
+                say(&[b"agents: ", e.name, b" not in the policy; not run"]);
+                continue;
+            }
+            Some(Some(p)) => (policy_entry(e, &p), Some(p)),
+        };
+        match load(entry, core::slice::from_ref(entry)) {
+            Ok(mut l) => {
+                if let Some(p) = from {
+                    for k in 0..l.https_count {
+                        l.https_approve[k] = l.https_approve[k].max(p.approvers(l.https[k]));
+                    }
+                }
+                say(&[b"agents: ", e.name, b" manifest accepted"]);
+                agents.push(l);
+            }
+            Err(w) => say(&[b"agents: ", e.name, b" manifest refused: ", w]),
+        }
+    }
+    agents
+}
+
 /// Reads and checks `e`'s manifest.
 fn load(e: &'static Entry, table: &'static [Entry]) -> Result<Limits, &'static [u8]> {
     let mut path = [0u8; 64];
@@ -1848,6 +1946,15 @@ impl Runtime {
         self.agents.iter().find(|l| l.entry.name == agent).copied()
     }
 
+    /// Task `task`'s limits: its running attempt's, kept from its start
+    /// (#338), else its agent's now.
+    fn task_limits(&self, task: u32) -> Option<Limits> {
+        match self.slots.iter().flatten().find(|s| s.task == task) {
+            Some(s) => Some(s.limits),
+            None => self.limits(&self.tasks.list[self.tasks.find(task)?].agent),
+        }
+    }
+
     fn event(&self, id: u32, what: &[u8], number: Option<u64>) {
         let name = self
             .tasks
@@ -1892,12 +1999,7 @@ impl Runtime {
     /// Gives slot `i`'s attempt and group back `n` tokens charged but not
     /// used (#118).
     fn refund(&mut self, i: usize, n: u64) {
-        let Some(budget) = self.slots[i]
-            .as_ref()
-            .and_then(|s| self.tasks.find(s.task))
-            .and_then(|t| self.limits(&self.tasks.list[t].agent))
-            .map(|l| l.entry.budget)
-        else {
+        let Some(budget) = self.slots[i].as_ref().map(|s| s.limits.entry.budget) else {
             return;
         };
         let g = self
@@ -2077,11 +2179,7 @@ impl Runtime {
             // Each group's running attempts and their pages (D-022).
             let mut in_group = alloc::vec![(0u32, 0u64); self.groups.len()];
             for s in self.slots.iter().flatten() {
-                let Some(l) = self
-                    .tasks
-                    .find(s.task)
-                    .and_then(|t| self.limits(&self.tasks.list[t].agent))
-                else {
+                let Some(l) = self.task_limits(s.task) else {
                     continue;
                 };
                 if let Some(g) = self
@@ -2135,16 +2233,23 @@ impl Runtime {
         // or is granted; the start record names the owner either way.
         let owner = limits.entry.owner;
         let checked = check_owner(owner, self.reply);
+        // And the policy it runs under (#338).
+        let mut d = [0u8; 20];
+        let under: &[u8] = match &self.in_force {
+            Some(p) => decimal(p.version, &mut d),
+            None => b"compiled",
+        };
         let detail = match &checked {
-            Ok(()) => [&b"owner "[..], owner].concat(),
+            Ok(()) => [&b"owner "[..], owner, b" policy ", under].concat(),
             Err(why) => why.clone(),
         };
+        let detail = &detail[..detail.len().min(audit::MAX_DETAIL)];
         let result = if checked.is_ok() {
             outcome::OK
         } else {
             outcome::REFUSED
         };
-        self.start_event(limits.entry.name, id, result, &detail);
+        self.start_event(limits.entry.name, id, result, detail);
         if let Err(why) = checked {
             self.finish(id, State::Failed, &why);
             self.event(id, &[&b"refused: "[..], &why].concat(), None);
@@ -2195,6 +2300,7 @@ impl Runtime {
         let mut g = self.grants_of(id, &limits);
         self.slots[slot] = Some(Slot {
             task: id,
+            limits,
             process,
             buffer: None,
             started: now,
@@ -2329,11 +2435,7 @@ impl Runtime {
                 continue;
             }
             let (id, last, started) = (s.task, s.last, s.started);
-            let Some(l) = self
-                .tasks
-                .find(id)
-                .and_then(|t| self.limits(&self.tasks.list[t].agent))
-            else {
+            let Some(l) = self.task_limits(id) else {
                 continue;
             };
             let deadline = (last + l.progress_us).min(started + l.task_us);
@@ -2544,11 +2646,7 @@ impl Runtime {
                 left = true;
                 continue;
             }
-            let max = self
-                .tasks
-                .find(id)
-                .and_then(|i| self.limits(&self.tasks.list[i].agent))
-                .map_or(0, |l| l.attempts);
+            let max = self.task_limits(id).map_or(0, |l| l.attempts);
             self.retried(id, max, outcome);
         }
         left
@@ -2614,11 +2712,9 @@ impl Runtime {
         };
         s.last = now;
         s.requests = s.requests.saturating_add(1);
-        let (id, session) = (s.task, s.session);
+        // The attempt's own, from its start (#338).
+        let (id, session, limits) = (s.task, s.session, s.limits);
         let t = self.tasks.find(id).ok_or(NO_SESSION)?;
-        let limits = self
-            .limits(&self.tasks.list[t].agent)
-            .ok_or(status::INTERNAL)?;
         let buffer = self.slots[i].as_ref().and_then(|s| s.buffer.as_ref());
         let buffer_len = buffer.map_or(0, Mapped::len);
         let stored = |r: Result<(), tasks::Error>| r.map_err(store_error);
@@ -4021,9 +4117,7 @@ impl Runtime {
     /// taken; recorded as on a running attempt. Returns true if it would
     /// have been held.
     fn take_next(&mut self, task: u32, permission: Permission) -> bool {
-        let Some(limits) =
-            (self.tasks.find(task)).and_then(|t| self.limits(&self.tasks.list[t].agent))
-        else {
+        let Some(limits) = self.task_limits(task) else {
             return false;
         };
         let now = uptime();
@@ -4409,7 +4503,8 @@ impl Runtime {
             Ok(None) => return self.policy_line(&[b"nothing staged at system/incoming/policy"]),
             Err(_) => return self.policy_line(&[b"the store did not answer; nothing loads"]),
         };
-        let current = (self.in_force.as_ref()).map(|(v, f)| (*v, pharos_programs::policy::body(f)));
+        let current =
+            (self.in_force.as_ref()).map(|p| (p.version, pharos_programs::policy::body(p.file)));
         let offer = match pharos_programs::policy::offer(&file, &key, current, self.table) {
             Ok(o) => o,
             Err(why) => {
@@ -4471,9 +4566,23 @@ impl Runtime {
                     self.outcome(seq, NAME, 0, action::POLICY, written, &detail);
                     written
                 });
-            if applied {
-                self.in_force = Some((s.version, s.file));
-                self.policy_line(&[b"version ", &v, b" applied"]);
+            // Kept for the runtime's life, as the policy's entries are.
+            let parsed = applied
+                .then(|| {
+                    let file: &'static [u8] = Vec::leak(s.file);
+                    let body = pharos_programs::policy::body(file);
+                    policy::parse(body).ok().map(|p| (file, p))
+                })
+                .flatten();
+            if let Some((file, p)) = parsed {
+                // Each agent's next attempt; running ones keep theirs.
+                self.agents = limits_for(self.table, Some(&p));
+                self.in_force = Some(InForce {
+                    version: s.version,
+                    file,
+                    policy: p,
+                });
+                self.policy_line(&[b"version ", &v, b" applied; from each agent's next attempt"]);
             } else {
                 resolution = trust::Resolution::Refused;
                 self.policy_line(&[
@@ -4684,10 +4793,7 @@ impl Runtime {
         for (g, u) in self.groups.iter().zip(&self.group_use) {
             let (mut running, mut pages) = (0, 0);
             for s in self.slots.iter().flatten() {
-                let l = self
-                    .tasks
-                    .find(s.task)
-                    .and_then(|t| self.limits(&self.tasks.list[t].agent));
+                let l = self.task_limits(s.task);
                 if let Some(l) = l.filter(|l| l.entry.budget.group == g.name) {
                     running += 1;
                     pages += u64::from(l.pages);
@@ -4705,9 +4811,7 @@ impl Runtime {
 
     /// Slot `i`'s requests a second ([`Budget::rate`]).
     fn rate(&self, i: usize) -> Option<u32> {
-        let s = self.slots[i].as_ref()?;
-        let t = self.tasks.find(s.task)?;
-        Some(self.limits(&self.tasks.list[t].agent)?.entry.budget.rate)
+        Some(self.slots[i].as_ref()?.limits.entry.budget.rate)
     }
 
     /// The agent's rate (#117): true to serve `msg` now. Past its rate the
@@ -4976,20 +5080,10 @@ fn main(arg: u64) -> u64 {
     if !infer_attached {
         say(&[b"agents: inference service not taking requests; starting without it"]);
     }
-    let mut agents = Vec::new();
     for g in groups.iter().filter(|g| !g.supervisor.is_empty()) {
         let entry = |n: &[u8]| table.iter().find(|e| e.name == n);
         if !groups::coordinated(g, entry) {
             say(&[b"agents: group ", g.name, b" cannot coordinate"]);
-        }
-    }
-    for e in table {
-        match load(e, table) {
-            Ok(l) => {
-                say(&[b"agents: ", e.name, b" manifest accepted"]);
-                agents.push(l);
-            }
-            Err(w) => say(&[b"agents: ", e.name, b" manifest refused: ", w]),
         }
     }
     // The runtime's buffer at the storage service, for task files.
@@ -5005,6 +5099,28 @@ fn main(arg: u64) -> u64 {
     if !store.attach() {
         return 6;
     }
+    // The policy applied before (#338): checked again, or the compiled
+    // table, recorded once the runtime can.
+    let (in_force, compiled_why) = match store.read(b"policy") {
+        Ok(None) => (None, None),
+        Ok(Some(file)) => {
+            let file: &'static [u8] = Vec::leak(file);
+            let key = pharos_programs::system::parse_key(POLICY_KEY);
+            match pharos_programs::policy::stored(file, key.as_ref(), table) {
+                Ok((version, policy)) => (
+                    Some(InForce {
+                        version,
+                        file,
+                        policy,
+                    }),
+                    None,
+                ),
+                Err(why) => (None, Some(why)),
+            }
+        }
+        Err(_) => (None, Some(b"the store did not answer".to_vec())),
+    };
+    let agents = limits_for(table, in_force.as_ref().map(|p| &p.policy));
     // Granted files (#127): optional, as handle 10 is.
     let files = mem_map(FILES_BUFFER).ok().and_then(|buffer| {
         let files = Store {
@@ -5102,9 +5218,20 @@ fn main(arg: u64) -> u64 {
         net_health: Health::default(),
         pass: None,
         table,
-        in_force: None,
+        in_force,
         staged: None,
     };
+    match (&compiled_why, &r.in_force) {
+        (Some(why), _) => {
+            say(&[b"agents: policy refused: ", why, b"; compiled"]);
+            r.policy_event(false, &[&b"compiled "[..], why].concat());
+        }
+        (None, Some(p)) => {
+            let mut d = [0u8; 20];
+            say(&[b"agents: policy version ", decimal(p.version, &mut d)]);
+        }
+        (None, None) => {}
+    }
     // `trust`'s way to send `REVOKE`, badged so only it is served as `trust`.
     let mut msg = [0u8; 8];
     let channel = trust::encode(&trust::Request::Channel, &mut msg)
