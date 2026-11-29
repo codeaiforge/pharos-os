@@ -4521,7 +4521,8 @@ impl Runtime {
         let offer = match pharos_programs::policy::offer(&file, &key, current, self.table) {
             Ok(o) => o,
             Err(why) => {
-                self.policy_event(false, &[&b"refused "[..], &why].concat());
+                // `why` already starts with `refused`.
+                self.policy_event(false, &why);
                 return self.policy_line(&[&why]);
             }
         };

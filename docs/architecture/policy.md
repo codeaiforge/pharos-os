@@ -98,7 +98,7 @@ ask #4: load policy version 3 (sha256 1f0c9a2e), now version 2; 2 widen, 1 narro
 
 ### Audit
 
-- A new action `POLICY` (32). Actor the runtime's service name; details: `offered <v> <8 hex>`, `refused <v> <reason>`, `applied <v> <8 hex>`, `compiled <reason>`.
+- A new action `POLICY` (32). Actor the runtime's service name; details: `offered <v> <8 hex>`, `refused: <reason>` or `refused version <v>: <reason>` for a bundle that fails its checks, `refused <v> <reason>` for an ask answered `no`, unanswered, or not taken, `applied <v> <8 hex>`, `compiled <reason>`.
 - `trust`'s `approve`/`refuse`/`expire` records for the ask, as for every ask, with the person.
 - The attempt's `start` detail becomes `owner <name> policy <v>`, or `owner <name> policy compiled` (cut at 64 bytes; `cargo xtask store audit --resolve` takes the owner as the word after `owner`). Policy records resolve as `the runtime, loading policy`.
 
