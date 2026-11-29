@@ -3732,12 +3732,12 @@ const POLICY_SCRIPT: &[console::Step] = &[
         ">#2: 87 bytes, sha256 de1ed382; yes 2 de1ed382 / no 2",
         "no 2\n",
     ),
-    (">policy: version 4 not applied; no", "policy\n"),
+    (">\npolicy: version 4 not applied; no", "policy\n"),
     (
         ">ask #3: load policy version 4 (sha256 c8aadb12), now version 3; 1 widen, 0 narrow, 1 approver",
         "",
     ),
-    (">policy: version 4 not applied; no answer", "policy\n"),
+    (">\npolicy: version 4 not applied; no answer", "policy\n"),
     (
         ">ask #4: load policy version 4 (sha256 c8aadb12), now version 3; 1 widen, 0 narrow, 1 approver",
         "",

@@ -27,7 +27,7 @@
   - the trail misrecords what happened.
 - **Dates:** 2026-11-29, milestone M6.6. Code under review: `main` at `4ee2e72` (#336–#339).
 - **Status:** **awaiting the independent review and the maintainer's sign-off** (the M6.6 gate, #340).
-  - CI: not yet run. Neither `main` nor the throwaway branch, where `verify_kind` skips the signature, has been pushed.
+  - CI: `policy` passed on `main` at `3eedcbb` (run 46294393968, 18.0 s). It had failed at `4ee2e72` (see "Found by the gate's own run"). The throwaway branch, where `verify_kind` skips the signature, has not been pushed.
   - Locally, the throwaway change fails `policy` at bundles 0 and 1 and at the ask that follows.
   - Fixed: F1, F3, F4, F5, F6, F9, and F11.
   - Documented: F2.
@@ -41,6 +41,7 @@
 | *To be added:* an independent reviewer from another model family, as M5.4's minimum asks | | |
 
 The reviewer worked from one written method:
+
 1. the attack surface: each message and file, and how its sender is checked;
 2. every untrusted input traced to its use;
 3. the binding of the bytes applied to those verified, diffed, shown, and approved;
@@ -64,6 +65,23 @@ The main session (Claude Code, which wrote the code) checked each finding agains
 | F6 | Low | **The same version was accepted again at `u64::MAX`** (`saturating_add`) | Nothing is newer than `u64::MAX`. Host test |
 | F9 | Info | **policy.md said manifests are checked when a bundle is offered; they are not.** `policy::Entry::admits` was used only by tests | policy.md now says that manifests are checked from the agent's next start, and that the diff shows such a change only as a narrowing. `admits` and its test are deleted |
 | F11 | Info | **The threat model had no rows for runtime policy, and D-039 (f) named the `system` namespace** | The threat model has a "Runtime policy (M6.6)" section. D-039 (f) notes that the bundle is kept at `agents/policy` |
+
+## Found by the gate's own run
+
+- **CI failed `policy` on `4ee2e72`** (run 46286047478, share 1 of 4); it passed locally. After `no 2`, the runner typed `policy` again. `trust` answered `the runtime is not answering`, the runtime's `version 4 not applied; no` never reached the console, and the step for ask #3 timed out.
+- Cause:
+  - `try_send` between `trust` and the runtime is a rendezvous: it succeeds only while the receiver waits.
+  - The runtime sent its console line, then `RESOLVED`, retrying each for up to 1 s. If `trust` sent the runtime `POLICY` in that time, each waited on the other, so both sends failed.
+  - The script's step `>policy: version 4 not applied; no` also matched the runtime's serial copy of that line, which comes before the console one. So the runner typed during that window.
+- A person typing `policy` at that moment hits the same thing. It fails closed and is visible, but the console line is lost.
+- Fixes:
+  - The runtime now sends `RESOLVED` first and the console line last. A person or script acting on the line then cannot collide with the runtime.
+  - The two steps that type after a runtime line now start with a newline, so they match the console line only.
+  - Locally, `policy` went from 14.5 s to 10.5 s: the lost seconds were the same collisions, there without failing.
+- The general case remains, and is to be filed:
+  - `trust` and the runtime each busy-send to the other, so any two crossing messages can fail together;
+  - M6.4's F3 is one case of it;
+  - the fix is for each side to take messages while it waits to send.
 
 ## Documented, not changed
 
