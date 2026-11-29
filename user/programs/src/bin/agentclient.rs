@@ -36,7 +36,10 @@
 //! `fetcher` in the `vault` table (#284), started by `init`. Argument 18:
 //! `guest` in the `bridge` table (#298, #300), started by `init`.
 //! Argument 20: `fetcher` in the `approval` table (#328), started by
-//! `init`, with the gateway as test client 2 (handle 3).
+//! `init`, with the gateway as test client 2 (handle 3). Argument 21: the
+//! `policy` kernel (#339), after its version 3 is applied: a `worker`
+//! task runs to its end, and `spare`, narrowed below its manifest, is
+//! not found.
 
 #![no_std]
 #![no_main]
@@ -199,6 +202,9 @@ fn main(arg: u64) -> u64 {
     }
     if arg == 20 {
         return approval(c);
+    }
+    if arg == 21 {
+        return policy(c);
     }
     if arg == 18 {
         return guest(c);
@@ -629,6 +635,20 @@ const FLOOD_US: u64 = 3_000_000;
 /// `asker` that runs until the user stops it on the trusted console,
 /// after giving its owner a role there; then an `asker` that must hold
 /// only what its manifest gives.
+fn policy(mut c: Client) -> u64 {
+    let done = (c.submit(b"worker", b"complete").ok()).and_then(|task| c.wait(task, 20));
+    c.step(
+        "an agent runs under the loaded policy",
+        done.is_some_and(|(s, _)| s.state == State::Done),
+    );
+    c.step(
+        "an agent narrowed below its manifest does not run",
+        c.submit(b"spare", b"complete") == Err(status::NOT_FOUND),
+    );
+    let _ = send(REPORT, b"done", 0, 0, 0);
+    c.failed
+}
+
 fn identity(mut c: Client) -> u64 {
     let orphan = c
         .submit(b"orphan", b"complete")

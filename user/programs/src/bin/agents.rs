@@ -20,7 +20,9 @@
 //! is no handle 13; without it every `REQUEST` is `INTERNAL`). The
 //! argument selects the policy table (0: boot, empty; 1: the `agents` and
 //! `agents_crash` test kernels; 2: `budgets`; 3: the `vault` kernel's
-//! `fetcher`, #284; 4: the `bridge` kernel's `guest`, #298, #300).
+//! `fetcher`, #284; 4: the `bridge` kernel's `guest`, #298, #300; 5: the
+//! `approval` kernel's `fetcher`, #328; 6: the `policy` kernel's `worker`
+//! and `spare`, #339).
 //!
 //! Each policy entry's manifest, `agents/<name>.manifest`, is read and
 //! checked at start; an agent whose manifest is missing or refused never
@@ -599,6 +601,17 @@ const fn budget_entry(name: &'static [u8], budget: Budget, pages: u32) -> Entry 
 /// The test kernels' agents, all `bin/testagent`. `greedy`'s manifest
 /// asks for more pages than its entry allows; `absent` has no manifest;
 /// `counter` is the `agents_crash` kernel's.
+/// The `policy` kernel's table (#339): the test table's `worker`, and
+/// `spare`, the same with its own manifest: the ceilings its bundles are
+/// checked against.
+const POLICY_TABLE: &[Entry] = &[
+    TEST[0],
+    Entry {
+        name: b"spare",
+        ..TEST[0]
+    },
+];
+
 const TEST: &[Entry] = &[
     Entry {
         name: b"worker",
@@ -5064,6 +5077,8 @@ fn main(arg: u64) -> u64 {
         4 => (GUEST_TABLE, &[]),
         // The `approval` kernel (#328): `fetcher`, with short timeouts.
         5 => (HTTPS_TABLE, &[]),
+        // The `policy` kernel (#339): `worker` and `spare`, short timeouts.
+        6 => (POLICY_TABLE, &[]),
         _ => (&[], &[]),
     };
     let Ok(reply) = endpoint_create() else {
@@ -5207,7 +5222,7 @@ fn main(arg: u64) -> u64 {
         },
         pending: Vec::new(),
         next_request: 0,
-        short_approvals: matches!(arg, 1 | 5),
+        short_approvals: matches!(arg, 1 | 5 | 6),
         groups,
         group_use: alloc::vec![GroupUse::default(); groups.len()],
         infer_health: Health {

@@ -16,6 +16,10 @@
 //! - 6: namespace 3, read-only, for the `inference_tiny` test kernel (#87):
 //!   runs `tiny.gguf` with `pharos-infer` and compares the tokens and logit
 //!   hash with `tiny.expected`, which `cargo xtask` computed on the host.
+//! - 100 + k, for the `policy` test kernel (#339): handle 3 the root
+//!   filesystem; writes its `test/policy/<k>` (one decimal digit) as
+//!   `policy` in the namespace handle 2 is badged for (`system/incoming`
+//!   to stage a bundle, `agents` to plant a stored one).
 
 #![no_std]
 #![no_main]
@@ -31,7 +35,8 @@ use pharos_proto::{Info, versions};
 use pharos_store::sha256;
 use pharos_user::rights::{READ, WRITE};
 use pharos_user::{
-    Handle, Mapped, Received, call_reply, debug_write, endpoint_create, mem_map, mem_share, send,
+    Handle, Mapped, Received, call_reply, debug_write, delete, endpoint_create, mem_map, mem_share,
+    open, read, send,
 };
 
 pharos_user::entry!(main);
@@ -495,9 +500,42 @@ fn large(f: &mut u64) {
     );
 }
 
+/// Mode 100 + `k`: `test/policy/<k>` from the root filesystem, written
+/// as `policy`.
+fn stage(f: &mut u64, k: u64) {
+    let mut path = *b"test/policy/0";
+    path[12] += k as u8;
+    let c = Client::new(SERVICE);
+    let len = 68 << 10;
+    let Some(buf) = c.attach(len) else {
+        return report(f, "attach a buffer", false);
+    };
+    let Ok(file) = open(3, &path) else {
+        return report(f, "open the bundle", false);
+    };
+    let mut bytes = alloc::vec![0u8; len as usize];
+    let mut n = 0;
+    while n < bytes.len() {
+        let end = bytes.len().min(n + 4096);
+        match read(file, n as u64, &mut bytes[n..end]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    let _ = delete(file);
+    buf.write_bytes(0, &bytes[..n]);
+    let req = Request::Write {
+        path: b"policy",
+        len: n as u64,
+        at: 0,
+    };
+    report(f, "policy staged", n > 0 && c.status(req) == Status::Ok);
+}
+
 fn main(arg: u64) -> u64 {
     let mut f = 0;
     match arg {
+        100..=109 => stage(&mut f, arg - 100),
         1 => writer(&mut f),
         2 => reader(&mut f),
         3 => other(&mut f),

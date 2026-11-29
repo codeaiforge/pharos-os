@@ -1150,6 +1150,9 @@ const DISK_IMAGE: &str = "disk.img";
 const STORE_IMAGE: &str = "store.img";
 /// The public key `init` is built to trust for image slots (#163).
 const IMAGE_KEY_ENV: &str = "PHAROS_IMAGE_KEY";
+/// The runtime's policy key (#337, policy.md): only the `policy` kernel's
+/// runtime is built with one, the test key's public half.
+const POLICY_KEY_ENV: &str = "PHAROS_POLICY_KEY";
 /// Its size in 4 KiB blocks (16 MiB, a sparse file).
 const STORE_BLOCKS: u64 = 4096;
 
@@ -1273,19 +1276,26 @@ fn cargo_home() -> PathBuf {
 /// each is a static program the kernel can load, and returns them as
 /// `bin/<name>` files.
 fn build_user_programs(paths: &Paths) -> Result<Vec<ImageFile>> {
-    build_user_programs_with(paths, None)
+    build_user_programs_with(paths, None, None)
 }
 
 /// [`build_user_programs`], with `init` trusting the public `key` (64 hex
-/// digits) for image slots (#163); without one it trusts none.
-fn build_user_programs_with(paths: &Paths, key: Option<&str>) -> Result<Vec<ImageFile>> {
+/// digits) for image slots (#163), and the runtime `policy` for policy
+/// bundles (#339); without one each trusts none.
+fn build_user_programs_with(
+    paths: &Paths,
+    key: Option<&str>,
+    policy: Option<&str>,
+) -> Result<Vec<ImageFile>> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let target_dir = paths.target.join("user");
     let mut command = Command::new(cargo);
-    match key {
-        Some(key) => command.env(IMAGE_KEY_ENV, key),
-        None => command.env_remove(IMAGE_KEY_ENV),
-    };
+    for (env, key) in [(IMAGE_KEY_ENV, key), (POLICY_KEY_ENV, policy)] {
+        match key {
+            Some(key) => command.env(env, key),
+            None => command.env_remove(env),
+        };
+    }
     run(
         command
             .current_dir(&paths.root)
@@ -3621,6 +3631,163 @@ const SECRETS_TEST: &str = "secrets";
 const VAULT_TEST: &str = "vault";
 /// The `approval` kernel (#328, approval.md): every ask of `fetcher`'s
 /// answered as `APPROVAL_SCRIPT` says; see `kernel/tests/approval.rs`.
+const POLICY_TEST: &str = "policy";
+
+/// One `policy` kernel bundle's body (#339): `worker` and `spare` as the
+/// runtime's table 6 has them, but for `worker`'s pages and tokens and
+/// `spare`'s pages.
+fn policy_body(worker_pages: u32, tokens: u32, spare_pages: u32) -> String {
+    let section = |name: &str, pages: u32, tokens: u32| {
+        format!(
+            "agent = {name}\napprove =\nask_data = none\nask_files =\nask_knowledge =\n\
+             ask_models =\nask_net =\nattempts = 3\nbudget.cpu_ms = 4294967295\n\
+             budget.data_kb = 4294967295\nbudget.file_kb = 4294967295\n\
+             budget.knowledge = 4294967295\nbudget.messages = 4294967295\n\
+             budget.net_bytes = 4294967295\nbudget.net_sends = 4294967295\n\
+             budget.rate = 4294967295\nbudget.tokens = {tokens}\nchannels =\ndata = none\n\
+             files =\nhttps =\nknowledge_read =\nknowledge_write =\nmodels = 2\nnet =\n\
+             pages = {pages}\nprogress_ms = 2000\ntask_ms = 20000\ntools =\nupdate =\n"
+        )
+    };
+    format!(
+        "policy = 1\n{}{}",
+        section("worker", worker_pages, tokens),
+        section("spare", spare_pages, u32::MAX)
+    )
+}
+
+/// The `policy` kernel's bundles, `test/policy/0` to `6` in the programs
+/// image (the kernel's doc comment says what each is for), signed with the
+/// test policy key the runtime is built with.
+fn policy_bundles(paths: &Paths) -> Result<Vec<ImageFile>> {
+    let seed = sign::test_key(paths, "policy")?;
+    let signed = |body: &str, version: u64, seed: &[u8; 32]| {
+        let magic = pharos_image::POLICY_MAGIC;
+        let mut f = pharos_image::sign_kind(&magic, body.as_bytes(), version, seed).to_vec();
+        f.extend_from_slice(body.as_bytes());
+        f
+    };
+    let v3 = policy_body(256, 1000, 128);
+    let mut unsigned = signed(&v3, 3, &seed);
+    unsigned[64..pharos_image::HEADER_LEN].fill(0);
+    let v4 = signed(&policy_body(256, 1000, 256), 4, &seed);
+    let mut corrupt = v4.clone();
+    if let Some(b) = corrupt.last_mut() {
+        *b ^= 1;
+    }
+    let bundles = [
+        unsigned,
+        signed(&v3, 3, &[7; 32]),
+        signed(&policy_body(512, 1000, 128), 3, &seed),
+        signed(&v3, 3, &seed),
+        signed(&policy_body(256, 2000, 256), 2, &seed),
+        v4,
+        corrupt,
+    ];
+    Ok((bundles.into_iter().enumerate())
+        .map(|(k, b)| (format!("test/policy/{k}"), b))
+        .collect())
+}
+/// The `policy` kernel's trusted console (#339): `policy` once the kernel
+/// staged each bundle; version 3 read and approved; version 4, a
+/// widening, refused with `no`, then left unanswered (5 s), then approved.
+/// Each ask's header says what is in force, so the second and third show
+/// `no` and no answer changed nothing.
+const POLICY_SCRIPT: &[console::Step] = &[
+    ("trust: ready", ""),
+    (">serial: policy: staged 0", "policy\n"),
+    (">policy: refused: bad signature", ""),
+    (">serial: policy: staged 1", "policy\n"),
+    (">policy: refused: bad signature", ""),
+    (">serial: policy: staged 2", "policy\n"),
+    (
+        ">policy: refused version 3: worker pages over its ceiling",
+        "",
+    ),
+    (">serial: policy: staged 3", "policy\n"),
+    (
+        ">ask #1: load policy version 3 (sha256 1aac05a6), now compiled; 0 widen, 2 narrow, 1 approver",
+        "",
+    ),
+    (
+        ">#1: 128 bytes, sha256 34a0211f; yes 1 34a0211f / no 1",
+        "show 1\n",
+    ),
+    (
+        ">#1: 128 bytes, sha256 34a0211f; yes 1 34a0211f / no 1",
+        "yes 1 34a0211f\n",
+    ),
+    (
+        ">policy: version 3 applied; from each agent's next attempt",
+        "",
+    ),
+    (">serial: policy: staged 4", "policy\n"),
+    (">policy: refused version 2: not newer than 3", ""),
+    (">serial: policy: staged 5", "policy\n"),
+    (
+        ">ask #2: load policy version 4 (sha256 c8aadb12), now version 3; 1 widen, 0 narrow, 1 approver",
+        "",
+    ),
+    (
+        ">#2: 87 bytes, sha256 de1ed382; yes 2 de1ed382 / no 2",
+        "no 2\n",
+    ),
+    (">policy: version 4 not applied; no", "policy\n"),
+    (
+        ">ask #3: load policy version 4 (sha256 c8aadb12), now version 3; 1 widen, 0 narrow, 1 approver",
+        "",
+    ),
+    (">policy: version 4 not applied; no answer", "policy\n"),
+    (
+        ">ask #4: load policy version 4 (sha256 c8aadb12), now version 3; 1 widen, 0 narrow, 1 approver",
+        "",
+    ),
+    (
+        ">#4: 87 bytes, sha256 de1ed382; yes 4 de1ed382 / no 4",
+        "show 4\n",
+    ),
+    (
+        ">#4: 87 bytes, sha256 de1ed382; yes 4 de1ed382 / no 4",
+        "yes 4 de1ed382\n",
+    ),
+    (
+        ">policy: version 4 applied; from each agent's next attempt",
+        "",
+    ),
+];
+/// Never on the `policy` kernel's console: an over-ceiling bundle
+/// narrowed and offered, or an older one offered.
+const POLICY_REFUSED: &[&str] = &["ask #5", "no policy key", "version 2 ("];
+
+/// After the `policy` kernel (#339): its loads in the trail, and the
+/// `worker` attempt under version 3.
+fn policy_audit(image: &Path) -> Result<()> {
+    let streams = store_image::audit(image)?;
+    let lines: Vec<&String> = streams.iter().flat_map(|(_, l)| l).collect();
+    for want in [
+        "refused: bad signature",
+        "refused version 3: worker pages over its ceiling",
+        "offered 3 1aac05a6",
+        "applied 3 1aac05a6",
+        "owner admin policy 3",
+        "refused version 2: not newer than 3",
+        "refused 4 no",
+        "refused 4 no answer",
+        "applied 4 c8aadb12",
+        "compiled SHA-256 does not match",
+    ] {
+        // Each the end of its record's line, so `no` is not `no answer`.
+        if !lines.iter().any(|l| l.ends_with(want)) {
+            println!("  audit trail:");
+            for l in &lines {
+                println!("    {l}");
+            }
+            return Err(format!("the audit trail has no record like {want:?}"));
+        }
+    }
+    Ok(())
+}
+
 const APPROVAL_TEST: &str = "approval";
 /// Its approvers besides the test person, who owns `fetcher`.
 const APPROVERS: [&str; 2] = ["bob", "carol"];
@@ -5635,7 +5802,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         timeout.max(LARGE_FILE_TIMEOUT)
     } else if name == HEALTH_TEST {
         timeout.max(HEALTH_TIMEOUT)
-    } else if name == IDENTITY_TEST || name == APPROVAL_TEST {
+    } else if name == IDENTITY_TEST || name == APPROVAL_TEST || name == POLICY_TEST {
         timeout.max(IDENTITY_TIMEOUT)
     } else if name == S1_TEST {
         timeout.max(S1_TIMEOUT)
@@ -5657,7 +5824,10 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
     let slotted = name == recovery::TEST || name == recovery::UPDATE_TEST;
     let programs = if slotted {
         let public = pharos_image::public_key(&sign::test_seed(paths)?);
-        build_user_programs_with(paths, Some(&sign::hex(&public)))?
+        build_user_programs_with(paths, Some(&sign::hex(&public)), None)?
+    } else if name == POLICY_TEST {
+        let public = pharos_image::public_key(&sign::test_key(paths, "policy")?);
+        build_user_programs_with(paths, None, Some(&sign::hex(&public)))?
     } else {
         build_user_programs(paths)?
     };
@@ -5706,6 +5876,10 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec())),
         );
         kernel_modules(paths, &files)?
+    } else if name == POLICY_TEST {
+        let mut files = programs.clone();
+        files.extend(policy_bundles(paths)?);
+        test_modules(&files)
     } else if name == TLS_TEST {
         // The test authority, made for this run, is the one pinned root.
         let roots = tls_server::make(&out.join("tls"))?;
@@ -5827,6 +6001,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         GROUPS_TEST,
         DEPUTY_TEST,
         IDENTITY_TEST,
+        POLICY_TEST,
     ];
     if service_store.contains(&name.as_str()) {
         store_image::service(&out.join(STORE_IMAGE))?;
@@ -5880,6 +6055,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         IDENTITY_TEST => (IDENTITY_SCRIPT, IDENTITY_REFUSED),
         VAULT_TEST => (VAULT_SCRIPT, VAULT_REFUSED),
         APPROVAL_TEST => (APPROVAL_SCRIPT, APPROVAL_REFUSED),
+        POLICY_TEST => (POLICY_SCRIPT, POLICY_REFUSED),
         BUDGETS_TEST => (BUDGETS_SCRIPT, &[]),
         EXHAUSTION_TEST => (EXHAUSTION_SCRIPT, &[]),
         AUDIT_TEST => (AUDIT_SCRIPT, &[]),
@@ -5912,8 +6088,9 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 Some(console::fresh(&out, console::QMP)?),
                 Some(log.as_path()),
             )
-        } else if name == SOAK_TEST {
-            // The kernel cues each cycle's commands on serial.
+        } else if name == SOAK_TEST || name == POLICY_TEST {
+            // The kernel cues each cycle's commands, or each bundle, on
+            // serial.
             let _ = fs::remove_file(&log);
             (None, Some(log.as_path()))
         } else {
@@ -6041,6 +6218,8 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
             tls_audit(&out.join(STORE_IMAGE))
         } else if name == SECRETS_TEST && run.status == Some(33) {
             secrets_audit(&out.join(STORE_IMAGE), &clean_log(&run.log))
+        } else if name == POLICY_TEST && run.status == Some(33) {
+            policy_audit(&out.join(STORE_IMAGE))
         } else if name == APPROVAL_TEST && run.status == Some(33) {
             approval_audit(
                 &out.join(STORE_IMAGE),

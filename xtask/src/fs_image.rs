@@ -244,7 +244,7 @@ pub fn bad_programs(elf: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 /// `channels` kernel's four (#133), the `groups` kernel's three (#134),
 /// the `knowledge_agents` kernel's two (#144), and the `poison` kernel's
 /// (#146).
-pub const TEST_MANIFESTS: [(&str, &str); 39] = [
+pub const TEST_MANIFESTS: [(&str, &str); 40] = [
     // The `vault` kernel's (#284): four routes (a list's most); `other`
     // is not asked for.
     (
@@ -262,6 +262,13 @@ pub const TEST_MANIFESTS: [(&str, &str); 39] = [
     (
         "agents/worker.manifest",
         "# The agents test kernel's worker.\nmanifest = 1\nname = worker\nprogram = bin/testagent\n\
+         pages = 256\nmodels = 2\nattempts = 3\nprogress_ms = 2000\ntask_ms = 20000\ndata = none\nnet =\n",
+    ),
+    // The `policy` kernel's `spare` (#339): `worker`'s, so a bundle that
+    // narrows its pages refuses it.
+    (
+        "agents/spare.manifest",
+        "manifest = 1\nname = spare\nprogram = bin/testagent\n\
          pages = 256\nmodels = 2\nattempts = 3\nprogress_ms = 2000\ntask_ms = 20000\ndata = none\nnet =\n",
     ),
     (
