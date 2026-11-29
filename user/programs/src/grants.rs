@@ -145,10 +145,15 @@ impl Kept {
         self.refused.retain(|(t, _)| live(*t));
     }
 
-    /// Gives `g`, an attempt of task `id`, what was approved for the task,
-    /// and takes what was revoked from it.
-    pub fn apply(&self, id: u32, g: &mut Grants) {
-        for (_, p, until) in self.approved.iter().filter(|(t, ..)| *t == id) {
+    /// Gives `g`, an attempt of task `id`, what was approved for the task
+    /// that `askable` still allows (a policy may have narrowed it since:
+    /// M6.6 review F4), and takes what was revoked from it.
+    pub fn apply(&self, id: u32, g: &mut Grants, askable: impl Fn(&Permission) -> bool) {
+        let approved = self
+            .approved
+            .iter()
+            .filter(|(t, p, _)| *t == id && askable(p));
+        for (_, p, until) in approved {
             g.add(*p, *until);
         }
         for (_, p) in self.revoked.iter().filter(|(t, _)| *t == id) {
@@ -390,10 +395,14 @@ mod tests {
         kept.approved.push((b, NET, Some(5)));
         kept.approved.push((a, Permission::Model(3), None));
         let mut g = Grants::new(1 << 2, Data::None, &[], &[], &[], (0, 0));
-        kept.apply(b, &mut g);
+        kept.apply(b, &mut g, |_| true);
         assert!(!g.allows(&Permission::Model(2), 0));
         assert_eq!(g.until(&NET, 0), Some(Some(5)));
         assert!(!g.allows(&Permission::Model(3), 0), "another task's");
+        // No longer askable, as after a policy narrowed it: not given.
+        let mut g = Grants::new(0, Data::None, &[], &[], &[], (0, 0));
+        kept.apply(b, &mut g, |p| *p != NET);
+        assert!(!g.allows(&NET, 0), "narrowed away since its approval");
     }
 
     #[test]

@@ -57,8 +57,8 @@
 use crate::Writer;
 use crate::manifest::{
     self, Data, Dest, Files, MAX_ATTEMPTS, MAX_PAGES, MAX_PROGRESS_MS, MAX_ROUTES, MAX_TASK_MS,
-    Manifest, Net, Refusal, Why, approve_fits, approvers, approves, channels, decimal,
-    destinations, files, list, models, number, routes, tools, trim,
+    Net, Refusal, Why, approve_fits, approvers, approves, channels, decimal, destinations, files,
+    list, models, number, routes, tools, trim,
 };
 use crate::permission::Permission;
 use crate::trust::valid_name;
@@ -579,23 +579,6 @@ impl<'a> Entry<'a> {
             None => Ok(()),
         }
     }
-
-    /// Checks manifest `m` (already held to its compiled entry with
-    /// `Manifest::within`, which checks its name and program) against this
-    /// entry: every v1 key no wider. Returns the first key over it.
-    /// `approve` is not compared: a manifest's marks only raise.
-    pub fn admits(&self, m: &Manifest<'_>) -> Result<(), &'static [u8]> {
-        let asked = manifest_values(m);
-        let ours = self.values();
-        for (k, a) in asked.iter().enumerate() {
-            if let Some(a) = a
-                && wider(a, &ours[k])
-            {
-                return Err(KEYS[k]);
-            }
-        }
-        Ok(())
-    }
 }
 
 fn compiled_values(c: &manifest::Entry) -> [Value<'_>; N] {
@@ -632,43 +615,6 @@ fn compiled_values(c: &manifest::Entry) -> [Value<'_>; N] {
         Num(c.task_ms),
         Tools(c.tools),
         Bool(c.propose),
-    ]
-}
-
-/// A manifest's v1 keys; `None` for the keys it cannot have, and for
-/// `approve`.
-fn manifest_values<'e>(m: &'e Manifest<'_>) -> [Option<Value<'e>>; N] {
-    use Value::*;
-    [
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some(Num(u32::from(m.attempts))),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some(List(m.channels.as_slice())),
-        Some(Data(m.data)),
-        Some(List(m.files.as_slice())),
-        Some(List(m.https.as_slice())),
-        Some(List(m.knowledge_read.as_slice())),
-        Some(List(m.knowledge_write.as_slice())),
-        Some(Models(m.models)),
-        Some(Net(m.net.as_slice())),
-        Some(Num(m.pages)),
-        Some(Num(m.progress_ms)),
-        Some(Num(m.task_ms)),
-        Some(Tools(m.tools)),
-        Some(Bool(m.propose)),
     ]
 }
 

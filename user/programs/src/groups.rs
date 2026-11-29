@@ -19,6 +19,17 @@ pub fn coordinated<'e>(g: &Group, entry: impl Fn(&[u8]) -> Option<&'e Entry>) ->
         && g.workers.iter().all(|w| member(w) && *w != g.supervisor)
 }
 
+/// The verifier of the coordinated group `entry` belongs to (#137), its
+/// members found in the compiled `table`: a policy or a refused manifest
+/// that drops one must not switch the check off (M6.6 review F3).
+pub fn verifier(groups: &[Group], table: &[Entry], entry: &Entry) -> Option<Verifier> {
+    let member = |n: &[u8]| table.iter().find(|e| e.name == n);
+    (groups.iter())
+        .find(|g| !entry.budget.group.is_empty() && g.name == entry.budget.group)
+        .filter(|g| coordinated(g, member))
+        .map(|g| g.verifier)
+}
+
 /// The coordinated group in which `supervisor` may give `worker` a
 /// subtask.
 pub fn assigning<'g, 'e>(
@@ -178,6 +189,19 @@ mod tests {
 
     fn find(name: &[u8]) -> Option<&'static Entry> {
         TABLE.iter().find(|e| e.name == name)
+    }
+
+    #[test]
+    fn the_verifier_comes_from_the_compiled_table() {
+        let groups = [CREW];
+        assert_eq!(
+            verifier(&groups, TABLE, &TABLE[0]),
+            Some(Verifier::Text(100))
+        );
+        assert_eq!(verifier(&groups, TABLE, &TABLE[3]), None, "no group");
+        // The runtime passes its compiled table, so this cannot happen
+        // when a policy drops `aide`; a table without it has no check.
+        assert_eq!(verifier(&groups, &TABLE[..2], &TABLE[0]), None);
     }
 
     #[test]

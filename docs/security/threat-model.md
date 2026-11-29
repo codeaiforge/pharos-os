@@ -196,6 +196,21 @@ Design: [approval.md](../architecture/approval.md) (accepted 2026-11-27, #323; D
 | A pending approval waits forever, or survives a restart | **Implemented (#327):** no answer denies (60 s, 10 min for `two`); a `no` denies at once; a restart of `trust`, the runtime, or the gateway denies what is pending; as built, a restarted `trust` cannot answer, so its asks end at their deadline (`approval::timeout_us`, host-tested); a logout or idle end denies nothing but makes the next person read the ask again; the `approval` kernel kills `trust` with an ask pending and its approval is denied (#328) |
 | **Limits** | For `send` the runtime is the sender, so a compromised runtime can send unapproved data; a compromised runtime can lie about an owner, and so about the requester; a route's host and fixed headers are compiled, not shown; a payload over the approvable size cannot be approved |
 
+### Runtime policy (M6.6)
+
+Design: [policy.md](../architecture/policy.md) (accepted 2026-11-28, #335; D-039). **Implemented** (#336–#339) and reviewed ([review-m6.6-policy.md](review-m6.6-policy.md)); the `policy` kernel tests the rows together.
+
+| Threat | Mitigation |
+| --- | --- |
+| An unsigned, wrongly signed, or altered bundle is applied | **Implemented:** Ed25519 over the header with the policy key, its own and not the image key; SHA-256 of the body; no key built in refuses every load (`pharos-image::verify_kind`, host-tested; the `policy` kernel) |
+| An older bundle is replayed | **Implemented:** a version not above the one in force is refused, online and at start; a stored bundle that fails at start still sets the floor (F1); nothing is newer than `u64::MAX` (F6) |
+| A policy widens an agent past its compiled ceiling | **Implemented:** every key of every entry checked against its compiled entry; over one, the whole bundle is refused, never narrowed; `program`, `owner`, `guest`, and the group always come from the build |
+| A widening is applied without the person's yes, or other bytes than those shown | **Implemented:** the runtime's diff, paged by `trust`; the yes names the digest of the header and the diff; the runtime applies the bytes it verified and diffed, never `system/incoming` read again |
+| Agents fill `trust`'s asks so a load is refused in the person's name | **Implemented (F5):** a policy load has a slot of its own; a yes for other bytes is recorded as such, not as `no` |
+| A narrowing does not reach what was granted before | **Implemented:** each attempt keeps the limits it started with, the next one gets the new entry, and kept approvals only if still askable (F4); a group's verifier comes from the compiled table (F3) |
+| A stored policy fails at start and the compiled table runs unseen | **Implemented (F1):** recorded and shown on the trusted console |
+| **Limits** | The runtime computes the diff and applies it, so a compromised runtime can ignore policy; the host can write `agents/policy` offline, any signed bundle, applied at the next start without a yes, or roll it back (F2; the host is trusted until M8.2, M6.7 anchors the trail); a running attempt keeps its grants until it ends or `stop` |
+
 ### User environment and storage (M3.0)
 
 Design: [user-environment.md](../architecture/user-environment.md) and [storage.md part 8](../architecture/storage.md#8-the-writable-store-m30), from D-016 and D-017. Rows are marked implemented as their issues land (#74–#78, #80); all are reviewed at the M3.0 gate.

@@ -1673,6 +1673,9 @@ struct Runtime {
     in_force: Option<InForce>,
     /// A policy load waiting for the user's answer (#337).
     staged: Option<Staged>,
+    /// The version a load must be newer than with no policy in force: a
+    /// stored bundle that failed at start keeps its own (M6.6 review F1).
+    floor: u64,
 }
 
 /// The policy applied (#338): its version, its signed file, and the
@@ -2393,7 +2396,7 @@ impl Runtime {
         {
             g.add(p, None);
         }
-        self.kept.apply(id, &mut g);
+        self.kept.apply(id, &mut g, |p| askable(limits.entry, p));
         g
     }
 
@@ -4014,17 +4017,7 @@ impl Runtime {
     /// The agent name of task `id`.
     /// The verifier of the coordinated group `entry` belongs to (#137).
     fn verifier(&self, entry: &Entry) -> Option<Verifier> {
-        let member = |n: &[u8]| {
-            self.agents
-                .iter()
-                .find(|l| l.entry.name == n)
-                .map(|l| l.entry)
-        };
-        self.groups
-            .iter()
-            .find(|g| !entry.budget.group.is_empty() && g.name == entry.budget.group)
-            .filter(|g| groups::coordinated(g, member))
-            .map(|g| g.verifier)
+        groups::verifier(self.groups, self.table, entry)
     }
 
     fn verify_event(&self, actor: &[u8], task: u32, how: u8, detail: &[u8]) -> Option<u64> {
@@ -4518,7 +4511,8 @@ impl Runtime {
         };
         let current =
             (self.in_force.as_ref()).map(|p| (p.version, pharos_programs::policy::body(p.file)));
-        let offer = match pharos_programs::policy::offer(&file, &key, current, self.table) {
+        let offer = pharos_programs::policy::offer(&file, &key, current, self.floor, self.table);
+        let offer = match offer {
             Ok(o) => o,
             Err(why) => {
                 // `why` already starts with `refused`.
@@ -4564,8 +4558,9 @@ impl Runtime {
 
     /// Ends the policy load waiting (#337): on a yes, stores the bundle it
     /// diffed at `agents/policy`, recorded first; anything else leaves the
-    /// policy in force.
-    fn resolve_policy(&mut self, how: trust::Resolution) {
+    /// policy in force, recorded with `why` (` no`, ` no answer`, or ` the
+    /// digest did not match`).
+    fn resolve_policy(&mut self, how: trust::Resolution, why: &[u8]) {
         let Some(s) = self.staged.take() else { return };
         let hex = approval::hex8(&s.sha256);
         let mut d = [0u8; 20];
@@ -4606,10 +4601,6 @@ impl Runtime {
                 ]);
             }
         } else {
-            let why: &[u8] = match how {
-                trust::Resolution::Unanswered => b" no answer",
-                _ => b" no",
-            };
             self.policy_event(false, &[&b"refused "[..], &v, why].concat());
             self.policy_line(&[b"version ", &v, b" not applied;", why]);
         }
@@ -4644,7 +4635,7 @@ impl Runtime {
             self.resolve(number, trust::Resolution::Unanswered);
         }
         if self.staged.as_ref().is_some_and(|s| s.deadline <= now) {
-            self.resolve_policy(trust::Resolution::Unanswered);
+            self.resolve_policy(trust::Resolution::Unanswered, b" no answer");
         }
         (self.pending.iter().map(|q| q.deadline))
             .chain(self.staged.as_ref().map(|s| s.deadline))
@@ -4966,12 +4957,15 @@ impl Runtime {
                     digest,
                 } if self.staged.as_ref().is_some_and(|s| s.number == number) => {
                     let own = self.staged.as_ref().map(|s| s.digest);
-                    let how = if approval::holds(yes, own, digest, true) {
-                        trust::Resolution::Granted
+                    // A yes for other bytes is not the person's no (F5).
+                    let (how, why): (_, &[u8]) = if approval::holds(yes, own, digest, true) {
+                        (trust::Resolution::Granted, b"")
+                    } else if yes {
+                        (trust::Resolution::Refused, b" the digest did not match")
                     } else {
-                        trust::Resolution::Refused
+                        (trust::Resolution::Refused, b" no")
                     };
-                    self.resolve_policy(how);
+                    self.resolve_policy(how, why);
                     Ok(done(out))
                 }
                 Request::Answer {
@@ -5117,7 +5111,17 @@ fn main(arg: u64) -> u64 {
     }
     // The policy applied before (#338): checked again, or the compiled
     // table, recorded once the runtime can.
-    let (in_force, compiled_why) = match store.read(b"policy") {
+    // A store slow at boot is asked again before the compiled table runs.
+    let mut read = store.read(b"policy");
+    for _ in 0..4 {
+        if read.is_ok() {
+            break;
+        }
+        pharos_user::sleep(250_000);
+        read = store.read(b"policy");
+    }
+    let mut floor = 0;
+    let (in_force, compiled_why) = match read {
         Ok(None) => (None, None),
         Ok(Some(file)) => {
             let file: &'static [u8] = Vec::leak(file);
@@ -5131,7 +5135,10 @@ fn main(arg: u64) -> u64 {
                     }),
                     None,
                 ),
-                Err(why) => (None, Some(why)),
+                Err(why) => {
+                    floor = pharos_programs::policy::floor(file);
+                    (None, Some(why))
+                }
             }
         }
         Err(_) => (None, Some(b"the store did not answer".to_vec())),
@@ -5236,6 +5243,7 @@ fn main(arg: u64) -> u64 {
         table,
         in_force,
         staged: None,
+        floor,
     };
     match (&compiled_why, &r.in_force) {
         (Some(why), _) => {
@@ -5254,6 +5262,10 @@ fn main(arg: u64) -> u64 {
         .is_some_and(|n| send(TRUST, &msg[..n], SERVICE, SEND, agents::TRUST).is_ok());
     if !channel {
         return 8;
+    }
+    // The console sees a fallback too, not only the trail (M6.6 review F1).
+    if let Some(why) = &compiled_why {
+        r.policy_line(&[b"refused at start: ", why, b"; running compiled"]);
     }
     // Every owner, so `trust` refuses `person remove` of one before its
     // agents run (#311); each attempt's start checks again.

@@ -1513,7 +1513,7 @@ The record formats, the commands, the session timeout, and the passphrase hash's
   - (d) **The `pharos-image` header with its own magic and a policy key:** Ed25519 over the header (version, length, SHA-256 of the bundle), the public half compiled into the measured image, the private half never in the repository (test images use a key `xtask` generates under `target/`, as for images). A policy key apart from the release key: whoever writes policy need not be able to ship code.
   - (e) The release key signs policy too: one key fewer, but every policy author can sign an image.
 - **Versions.**
-  - (f) **Strictly increasing:** a version not above the one in force is refused; the newest version loaded is kept in the store (`system` namespace), so a restart does not take an older signed bundle.
+  - (f) **Strictly increasing:** a version not above the one in force is refused; the newest version loaded is kept in the store (as built, `agents/policy`, namespace 5, not `system`: policy.md), so a restart does not take an older signed bundle.
 - **What needs the user's yes.**
   - (g) **Every load:** `trust` shows the bundle's version, SHA-256, and the diff against the policy in force (every grant that changes, widenings marked), and loads it only on `apply-policy <n> <8 hex>`; no answer or a `no` leaves the policy in force. As D-028 does for updates.
   - (h) Only a widening: a narrowing applies with its signature alone. Fewer asks, but a signed narrowing can still stop a working agent unseen.

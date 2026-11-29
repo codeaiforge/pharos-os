@@ -66,16 +66,29 @@ fn header_version(file: &[u8]) -> u64 {
     u64::from_le_bytes(v)
 }
 
+/// The version a stored bundle that failed its checks at start still
+/// sets as the floor (M6.6 review F1): its header's, if it is a policy
+/// bundle at all, else 0. Unverified, so it only ever refuses more.
+pub fn floor(file: &[u8]) -> u64 {
+    if file.starts_with(&POLICY_MAGIC) {
+        header_version(file)
+    } else {
+        0
+    }
+}
+
 /// Checks `file`, the staged bundle, under `key` against the policy in
 /// force: `current` is its version and body (`None` for the compiled
-/// `table`). Every check refuses the whole bundle.
+/// `table`), and `floor` a version it must also be newer than ([`floor`]).
+/// Every check refuses the whole bundle.
 pub fn offer(
     file: &[u8],
     key: &[u8; 32],
     current: Option<(u64, &[u8])>,
+    floor: u64,
     table: &[Entry],
 ) -> Result<Offer, Refusal> {
-    let now = current.map_or(0, |c| c.0);
+    let now = current.map_or(0, |c| c.0).max(floor);
     let refused = |v: u64, parts: &[&[u8]]| -> Refusal {
         [
             &b"refused version "[..],
@@ -85,13 +98,14 @@ pub fn offer(
         ]
         .concat()
     };
-    let verified = match pharos_image::verify_kind(file, &POLICY_MAGIC, key, now.saturating_add(1))
-    {
+    let old = || refused(header_version(file), &[b"not newer than ", &decimal(now)]);
+    // Nothing is newer than u64::MAX (M6.6 review F6).
+    let Some(min) = now.checked_add(1) else {
+        return Err(old());
+    };
+    let verified = match pharos_image::verify_kind(file, &POLICY_MAGIC, key, min) {
         Ok(v) => v,
-        Err(ImageError::Old) => {
-            let w = decimal(now);
-            return Err(refused(header_version(file), &[b"not newer than ", &w]));
-        }
+        Err(ImageError::Old) => return Err(old()),
         Err(ImageError::Magic) => return Err(b"refused: not a policy bundle".to_vec()),
         Err(e) => return Err([&b"refused: "[..], e.reason().as_bytes()].concat()),
     };
@@ -242,7 +256,7 @@ progress_ms = 2000\ntask_ms = 20000\ntools =\nupdate =\n"
     fn a_narrowing_is_offered_with_its_header_and_diff() {
         let key = pharos_image::public_key(&SEED);
         let file = signed(text(128).as_bytes(), 2, &SEED);
-        let o = offer(&file, &key, None, TABLE).unwrap();
+        let o = offer(&file, &key, None, 0, TABLE).unwrap();
         assert_eq!(o.version, 2);
         let hex = crate::approval::hex8(&o.sha256);
         let hex = core::str::from_utf8(&hex).unwrap();
@@ -256,7 +270,7 @@ progress_ms = 2000\ntask_ms = 20000\ntools =\nupdate =\n"
         );
         // Against version 2 in force: back to 256 widens.
         let next = signed(text(256).as_bytes(), 3, &SEED);
-        let o = offer(&next, &key, Some((2, body(&file))), TABLE).unwrap();
+        let o = offer(&next, &key, Some((2, body(&file))), 0, TABLE).unwrap();
         let shown = String::from_utf8(o.bytes).unwrap();
         assert!(shown.starts_with("version 3 (sha256 "), "{shown}");
         assert!(
@@ -268,42 +282,58 @@ progress_ms = 2000\ntask_ms = 20000\ntools =\nupdate =\n"
     fn every_refusal() {
         let key = pharos_image::public_key(&SEED);
         let good = signed(text(128).as_bytes(), 2, &SEED);
-        assert_eq!(refusal(offer(b"", &key, None, TABLE)), "refused: truncated");
+        assert_eq!(
+            refusal(offer(b"", &key, None, 0, TABLE)),
+            "refused: truncated"
+        );
         let mut image = pharos_image::sign(text(128).as_bytes(), 2, &SEED).to_vec();
         image.extend_from_slice(text(128).as_bytes());
         assert_eq!(
-            refusal(offer(&image, &key, None, TABLE)),
+            refusal(offer(&image, &key, None, 0, TABLE)),
             "refused: not a policy bundle"
         );
         let other = signed(text(128).as_bytes(), 2, &[4; 32]);
         assert_eq!(
-            refusal(offer(&other, &key, None, TABLE)),
+            refusal(offer(&other, &key, None, 0, TABLE)),
             "refused: bad signature"
         );
         let mut changed = good.clone();
         *changed.last_mut().unwrap() ^= 1;
         assert_eq!(
-            refusal(offer(&changed, &key, None, TABLE)),
+            refusal(offer(&changed, &key, None, 0, TABLE)),
             "refused: SHA-256 does not match"
         );
         let in_force = Some((2, body(&good)));
         assert_eq!(
-            refusal(offer(&good, &key, in_force, TABLE)),
+            refusal(offer(&good, &key, in_force, 0, TABLE)),
             "refused version 2: not newer than 2"
         );
         let older = signed(text(64).as_bytes(), 1, &SEED);
         assert_eq!(
-            refusal(offer(&older, &key, in_force, TABLE)),
+            refusal(offer(&older, &key, in_force, 0, TABLE)),
             "refused version 1: not newer than 2"
+        );
+        // The floor a failed stored bundle left (F1), with the compiled
+        // table in force; and nothing above u64::MAX (F6).
+        assert_eq!(floor(&good), 2);
+        assert_eq!(floor(&image), 0, "not a policy bundle");
+        assert_eq!(
+            refusal(offer(&older, &key, None, floor(&good), TABLE)),
+            "refused version 1: not newer than 2"
+        );
+        let top = signed(text(64).as_bytes(), u64::MAX, &SEED);
+        assert_eq!(
+            refusal(offer(&top, &key, Some((u64::MAX, body(&good))), 0, TABLE)),
+            "refused version 18446744073709551615: not newer than 18446744073709551615"
         );
         let bad = signed(b"policy = 1\nagent = worker\n", 3, &SEED);
         assert_eq!(
-            refusal(offer(&bad, &key, None, TABLE)),
+            refusal(offer(&bad, &key, None, 0, TABLE)),
             "refused version 3: line 2: missing key"
         );
         let over = signed(text(512).as_bytes(), 3, &SEED);
         assert_eq!(
-            refusal(offer(&over, &key, None, TABLE)),
+            refusal(offer(&over, &key, None, 0, TABLE)),
             "refused version 3: worker pages over its ceiling"
         );
         let stranger = signed(
@@ -314,17 +344,17 @@ progress_ms = 2000\ntask_ms = 20000\ntools =\nupdate =\n"
             &SEED,
         );
         assert_eq!(
-            refusal(offer(&stranger, &key, None, TABLE)),
+            refusal(offer(&stranger, &key, None, 0, TABLE)),
             "refused version 3: stranger has no compiled entry"
         );
         let same = signed(text(256).as_bytes(), 3, &SEED);
         assert_eq!(
-            refusal(offer(&same, &key, None, TABLE)),
+            refusal(offer(&same, &key, None, 0, TABLE)),
             "refused version 3: changes nothing"
         );
         // Dropping every agent is a change: nothing runs.
         let none = signed(b"policy = 1\n", 3, &SEED);
-        let o = offer(&none, &key, None, TABLE).unwrap();
+        let o = offer(&none, &key, None, 0, TABLE).unwrap();
         assert!(o.bytes.ends_with(b"0 widen, 1 narrow\0- worker\n"));
     }
 
@@ -383,7 +413,7 @@ progress_ms = 2000\ntask_ms = 20000\ntools =\nupdate =\n"
             .collect();
         let file = signed(std::format!("policy = 1\n{all}").as_bytes(), 2, &SEED);
         assert_eq!(
-            refusal(offer(&file, &key, Some((1, body(&empty))), &table)),
+            refusal(offer(&file, &key, Some((1, body(&empty))), 0, &table)),
             "refused version 2: the diff is too long to show; change less at once"
         );
     }
