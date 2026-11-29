@@ -3785,6 +3785,10 @@ fn policy_audit(image: &Path) -> Result<()> {
             return Err(format!("the audit trail has no record like {want:?}"));
         }
     }
+    // `refused <v> <reason>`, the reason not saying it again.
+    if let Some(l) = lines.iter().find(|l| l.contains("refused refused")) {
+        return Err(format!("a refusal says refused twice: {l:?}"));
+    }
     Ok(())
 }
 
