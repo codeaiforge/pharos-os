@@ -47,6 +47,46 @@ pub fn sign(
     Ok(())
 }
 
+/// `policy sign`: checks the policy text as the runtime will parse it
+/// (its ceilings are checked when it is loaded), then writes it with a
+/// signed `PHAROSPL` header (policy.md, D-039).
+pub fn sign_policy(
+    paths: &Paths,
+    text: &Path,
+    out: &Path,
+    version: u64,
+    key: Option<&Path>,
+) -> Result<()> {
+    let seed = match key {
+        Some(path) => read_seed(path)?,
+        None => test_key(paths, "policy")?,
+    };
+    let body = fs::read(text).map_err(|e| format!("cannot read {}: {e}", text.display()))?;
+    if let Err(r) = pharos_proto::policy::parse(&body) {
+        return Err(format!(
+            "{}:{}: refused: {:?}; fix the policy and sign again",
+            text.display(),
+            r.line,
+            r.why
+        ));
+    }
+    let magic = pharos_image::POLICY_MAGIC;
+    let mut file = pharos_image::sign_kind(&magic, &body, version, &seed).to_vec();
+    file.extend_from_slice(&body);
+    let public = pharos_image::public_key(&seed);
+    // ponytail: checks our own output with the code the runtime will use.
+    pharos_image::verify_kind(&file, &magic, &public, version)
+        .map_err(|e| format!("the signed file does not verify: {}", e.reason()))?;
+    fs::write(out, &file).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!(
+        "signed policy {} as version {version}: {}",
+        text.display(),
+        out.display()
+    );
+    println!("public key: {}", hex(&public));
+    Ok(())
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
@@ -77,8 +117,14 @@ pub fn read_seed(path: &Path) -> Result<[u8; 32]> {
 
 /// The test key: made from the system's random source on first use.
 pub fn test_seed(paths: &Paths) -> Result<[u8; 32]> {
+    test_key(paths, "test")
+}
+
+/// The test key `<name>.key` (and `<name>.pub`) in `target/xtask/keys/`,
+/// made on first use: `test` signs images, `policy` policy bundles.
+pub fn test_key(paths: &Paths, name: &str) -> Result<[u8; 32]> {
     let dir = paths.target.join("xtask").join("keys");
-    let path = dir.join("test.key");
+    let path = dir.join(format!("{name}.key"));
     if path.exists() {
         return read_seed(&path);
     }
@@ -90,7 +136,7 @@ pub fn test_seed(paths: &Paths) -> Result<[u8; 32]> {
     fs::write(&path, hex(&seed) + "\n")
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     fs::write(
-        dir.join("test.pub"),
+        dir.join(format!("{name}.pub")),
         hex(&pharos_image::public_key(&seed)) + "\n",
     )
     .map_err(|e| format!("cannot write the test public key: {e}"))?;
@@ -158,6 +204,45 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `policy sign` with the test key, then `store put` at
+    /// `system/incoming/policy`: the stored bytes verify with the policy
+    /// key, not the image key.
+    #[test]
+    fn a_policy_signs_and_goes_in_a_store() {
+        let dir = std::env::temp_dir().join(format!("pharos-policy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = Paths {
+            root: dir.clone(),
+            target: dir.join("target"),
+        };
+        let text = dir.join("policy.txt");
+        fs::write(&text, "policy = 1\n").unwrap();
+        let out = dir.join("policy.bin");
+        sign_policy(&paths, &text, &out, 4, None).unwrap();
+        let public = pharos_image::public_key(&test_key(&paths, "policy").unwrap());
+        assert_ne!(
+            public,
+            pharos_image::public_key(&test_seed(&paths).unwrap())
+        );
+        let image = dir.join("store.img");
+        crate::store_image::fresh(&image, pharos_store::MIN_BLOCKS * 16).unwrap();
+        let file = out.to_str().unwrap();
+        crate::store_put(&image, "system/incoming/policy", Path::new(file)).unwrap();
+        let stored = crate::store_image::read(&image, b"system/incoming/policy")
+            .unwrap()
+            .unwrap();
+        let v =
+            pharos_image::verify_kind(&stored, &pharos_image::POLICY_MAGIC, &public, 4).unwrap();
+        assert_eq!(v.image, b"policy = 1\n");
+        // A policy that does not parse is not signed.
+        fs::write(&text, "policy = 1\nagent = a\n").unwrap();
+        let e = sign_policy(&paths, &text, &dir.join("bad.bin"), 5, None).unwrap_err();
+        assert!(e.contains(":2: refused: MissingKey"), "{e}");
+        assert!(!dir.join("bad.bin").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn seeds() {

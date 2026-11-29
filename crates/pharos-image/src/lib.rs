@@ -12,7 +12,9 @@
 //! | 64 | 64 | Ed25519 signature of bytes 0–63 |
 //!
 //! [`verify`] checks every field and never panics; [`sign`] is for the host
-//! (`cargo xtask image sign`). The kernel checks the `pharos-fs` image
+//! (`cargo xtask image sign`). A runtime policy bundle (D-039, policy.md)
+//! has the same header with magic [`POLICY_MAGIC`] and its own key:
+//! [`verify_kind`] and [`sign_kind`] take the magic. The kernel checks the `pharos-fs` image
 //! itself when it is mounted. [`slots`] is the slot record `init` keeps in
 //! the store and how it picks the image to boot (#163).
 //!
@@ -32,6 +34,8 @@ pub mod slots;
 use ed25519_compact::{KeyPair, PublicKey, Seed, Signature};
 
 pub const MAGIC: [u8; 8] = *b"PHAROSIM";
+/// A signed runtime policy bundle (D-039, policy.md).
+pub const POLICY_MAGIC: [u8; 8] = *b"PHAROSPL";
 pub const HEADER_VERSION: u32 = 1;
 pub const HEADER_LEN: usize = 128;
 /// Largest image after the header.
@@ -88,10 +92,21 @@ pub struct Verified<'a> {
 /// signature, the SHA-256, and `version >= min_version` (pass 0 to boot a
 /// slot already staged; staging passes the highest good version + 1).
 pub fn verify<'a>(file: &'a [u8], key: &[u8; 32], min_version: u64) -> Result<Verified<'a>, Error> {
+    verify_kind(file, &MAGIC, key, min_version)
+}
+
+/// [`verify`] for a file whose header starts with `magic` (such as
+/// [`POLICY_MAGIC`]); any other magic is [`Error::Magic`].
+pub fn verify_kind<'a>(
+    file: &'a [u8],
+    magic: &[u8; 8],
+    key: &[u8; 32],
+    min_version: u64,
+) -> Result<Verified<'a>, Error> {
     let (header, image) = file.split_at_checked(HEADER_LEN).ok_or(Error::Truncated)?;
     let u32_at = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap_or([0; 4]));
     let u64_at = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap_or([0; 8]));
-    if header[..8] != MAGIC {
+    if header[..8] != *magic {
         return Err(Error::Magic);
     }
     if u32_at(8) != HEADER_VERSION {
@@ -129,8 +144,13 @@ pub fn verify<'a>(file: &'a [u8], key: &[u8; 32], min_version: u64) -> Result<Ve
 /// The header that signs `image` as `version` with the key from `seed`
 /// (host side). Write it, then the image.
 pub fn sign(image: &[u8], version: u64, seed: &[u8; 32]) -> [u8; HEADER_LEN] {
+    sign_kind(&MAGIC, image, version, seed)
+}
+
+/// [`sign`] with `magic` in place of [`MAGIC`] (host side).
+pub fn sign_kind(magic: &[u8; 8], image: &[u8], version: u64, seed: &[u8; 32]) -> [u8; HEADER_LEN] {
     let mut h = [0; HEADER_LEN];
-    h[..8].copy_from_slice(&MAGIC);
+    h[..8].copy_from_slice(magic);
     h[8..12].copy_from_slice(&HEADER_VERSION.to_le_bytes());
     h[16..24].copy_from_slice(&version.to_le_bytes());
     h[24..32].copy_from_slice(&(image.len() as u64).to_le_bytes());

@@ -3,7 +3,7 @@
 //! and operations 0xF0 and up mean the same in every interface; each
 //! interface module ([`store`], [`net`], [`tls`], [`infer`], [`trust`], [`agents`], the
 //! [`bridge`] frames, and the
-//! [`manifest`] and [`tool`] text formats) defines the rest, with `parse` and
+//! [`manifest`], [`policy`], and [`tool`] text formats) defines the rest, with `parse` and
 //! `encode` shared by the service and its clients.
 //!
 //! Parsers take untrusted bytes: they check every length, refuse trailing
@@ -26,6 +26,7 @@ pub mod knowledge;
 pub mod manifest;
 pub mod net;
 pub mod permission;
+pub mod policy;
 pub mod s1;
 pub mod service;
 pub mod store;

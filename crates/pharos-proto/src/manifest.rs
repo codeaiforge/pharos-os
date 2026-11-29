@@ -183,15 +183,33 @@ impl Manifest<'_> {
     /// How many people it asks to approve each request on `route`: 0, 1,
     /// or 2 (#326).
     pub fn approvers(&self, route: &[u8]) -> u8 {
-        (self.approve.as_slice().iter())
-            .filter_map(|a| approve_item(a))
-            .find(|(r, _)| *r == route)
-            .map_or(0, |(_, n)| n)
+        approvers(self.approve.as_slice(), route)
     }
 }
 
+/// The mark `marks` give `route`: 0, 1, or 2.
+pub(crate) fn approvers(marks: &[&[u8]], route: &[u8]) -> u8 {
+    (marks.iter())
+        .filter_map(|a| approve_item(a))
+        .find(|(r, _)| *r == route)
+        .map_or(0, |(_, n)| n)
+}
+
+/// Each route of `marks` once, and each one of `https` (#326).
+pub(crate) fn approve_fits(marks: &[&[u8]], https: &[&[u8]]) -> bool {
+    fn route(a: &[u8]) -> Option<&[u8]> {
+        approve_item(a).map(|(r, _)| r)
+    }
+    let unique =
+        (marks.iter().enumerate()).all(|(i, a)| marks[..i].iter().all(|b| route(b) != route(a)));
+    unique
+        && marks
+            .iter()
+            .all(|a| route(a).is_some_and(|r| https.contains(&r)))
+}
+
 /// `route:one` or `route:two` (#326): the route and the approvers.
-fn approve_item(item: &[u8]) -> Option<(&[u8], u8)> {
+pub(crate) fn approve_item(item: &[u8]) -> Option<(&[u8], u8)> {
     let at = item.iter().position(|b| *b == b':')?;
     let n = match &item[at + 1..] {
         b"one" => 1,
@@ -202,7 +220,7 @@ fn approve_item(item: &[u8]) -> Option<(&[u8], u8)> {
     crate::vault::valid_name(route).then_some((route, n))
 }
 
-fn approves(v: &[u8]) -> Option<Files<'_, MAX_ROUTES>> {
+pub(crate) fn approves(v: &[u8]) -> Option<Files<'_, MAX_ROUTES>> {
     let mut items = [&b""[..]; MAX_ROUTES + 1];
     let n = list(v, &mut items)?;
     Files::new_with(&items[..n], |i| approve_item(i).is_some())
@@ -394,14 +412,14 @@ const KEYS: [&[u8]; 18] = [
 ];
 const REQUIRED: usize = 10;
 
-fn trim(s: &[u8]) -> &[u8] {
+pub(crate) fn trim(s: &[u8]) -> &[u8] {
     let start = s.iter().position(|b| *b != b' ').unwrap_or(s.len());
     let end = s.iter().rposition(|b| *b != b' ').map_or(start, |i| i + 1);
     &s[start..end]
 }
 
 /// A decimal number from 1 to `max`, digits only, no leading zero.
-fn number(v: &[u8], max: u32) -> Option<u32> {
+pub(crate) fn number(v: &[u8], max: u32) -> Option<u32> {
     if v.is_empty() || v.len() > 10 || v[0] == b'0' {
         return None;
     }
@@ -417,7 +435,7 @@ fn number(v: &[u8], max: u32) -> Option<u32> {
 
 /// A program path: `/`-separated parts of letters, digits, `-`, `_`, `.`,
 /// none empty, `.`, or `..`.
-fn valid_program(p: &[u8]) -> bool {
+pub(crate) fn valid_program(p: &[u8]) -> bool {
     (1..=MAX_PROGRAM).contains(&p.len())
         && p.split(|b| *b == b'/').all(|part| {
             !part.is_empty()
@@ -431,7 +449,7 @@ fn valid_program(p: &[u8]) -> bool {
 
 /// Model numbers, comma-separated (spaces allowed around them), each at
 /// most once; empty for none.
-fn models(v: &[u8]) -> Option<u32> {
+pub(crate) fn models(v: &[u8]) -> Option<u32> {
     let mut mask = 0u32;
     if v.is_empty() {
         return Some(0);
@@ -448,7 +466,7 @@ fn models(v: &[u8]) -> Option<u32> {
 
 /// Destinations, comma-separated (spaces allowed around them), as the
 /// trusted console types them after `net `; empty for none.
-fn destinations(v: &[u8]) -> Option<Net> {
+pub(crate) fn destinations(v: &[u8]) -> Option<Net> {
     let mut list = [([0u8; 4], 0u16); MAX_NET + 1];
     let mut n = 0;
     if !v.is_empty() {
@@ -464,7 +482,7 @@ fn destinations(v: &[u8]) -> Option<Net> {
 }
 
 /// A comma-separated list (spaces allowed around each); empty for none.
-fn list<'a>(v: &'a [u8], out: &mut [&'a [u8]]) -> Option<usize> {
+pub(crate) fn list<'a>(v: &'a [u8], out: &mut [&'a [u8]]) -> Option<usize> {
     if v.is_empty() {
         return Some(0);
     }
@@ -477,7 +495,7 @@ fn list<'a>(v: &'a [u8], out: &mut [&'a [u8]]) -> Option<usize> {
 }
 
 /// Tool names, each at most once.
-fn tools(v: &[u8]) -> Option<u32> {
+pub(crate) fn tools(v: &[u8]) -> Option<u32> {
     let mut names = [&b""[..]; MAX_FILES + 1];
     let n = list(v, &mut names)?;
     let mut mask = 0;
@@ -492,20 +510,20 @@ fn tools(v: &[u8]) -> Option<u32> {
 }
 
 /// Agent names, each at most once.
-fn channels(v: &[u8]) -> Option<Files<'_>> {
+pub(crate) fn channels(v: &[u8]) -> Option<Files<'_>> {
     let mut names = [&b""[..]; MAX_FILES + 1];
     let n = list(v, &mut names)?;
     Files::new_with(&names[..n], valid_name)
 }
 
 /// Route names (`pharos_proto::vault::valid_name`), each at most once.
-fn routes(v: &[u8]) -> Option<Files<'_, MAX_ROUTES>> {
+pub(crate) fn routes(v: &[u8]) -> Option<Files<'_, MAX_ROUTES>> {
     let mut names = [&b""[..]; MAX_ROUTES + 1];
     let n = list(v, &mut names)?;
     Files::new_with(&names[..n], crate::vault::valid_name)
 }
 
-fn files(v: &[u8]) -> Option<Files<'_>> {
+pub(crate) fn files(v: &[u8]) -> Option<Files<'_>> {
     let mut names = [&b""[..]; MAX_FILES + 1];
     let n = list(v, &mut names)?;
     Files::new(&names[..n])
@@ -600,18 +618,7 @@ pub fn parse(text: &[u8]) -> Result<Manifest<'_>, Refusal> {
         https: routes(route_list).ok_or(bad)?,
         approve: approves(approve_list).ok_or(bad)?,
     };
-    // Each route once, and each one it lists (#326).
-    let marked = m.approve.as_slice();
-    let unique = marked.iter().enumerate().all(|(i, a)| {
-        let r = approve_item(a).map(|(r, _)| r);
-        marked[..i]
-            .iter()
-            .all(|b| approve_item(b).map(|(r, _)| r) != r)
-    });
-    let listed = marked
-        .iter()
-        .all(|a| approve_item(a).is_some_and(|(r, _)| m.https.as_slice().contains(&r)));
-    if !unique || !listed {
+    if !approve_fits(m.approve.as_slice(), m.https.as_slice()) {
         return Err(bad);
     }
     if m.progress_ms > m.task_ms {
@@ -621,7 +628,7 @@ pub fn parse(text: &[u8]) -> Result<Manifest<'_>, Refusal> {
 }
 
 /// Writes `n` in decimal.
-fn decimal(w: &mut Writer<'_>, mut n: u32) -> Option<()> {
+pub(crate) fn decimal(w: &mut Writer<'_>, mut n: u32) -> Option<()> {
     let mut digits = [0u8; 10];
     let mut i = digits.len();
     loop {

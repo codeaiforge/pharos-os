@@ -3,7 +3,7 @@
 ## 1. Status
 
 - **Design:** **Accepted**: approved by the maintainer on 2026-11-28 (#335), with each open question decided as recommended (section 7). It follows [D-039](../project/decision-log.md#d-039-runtime-policy-and-its-language) (accepted 2026-11-28) and builds on agent manifests ([agents.md](agents.md)), signed images ([boot.md](boot.md), D-028), and the approval pager ([approval.md](approval.md)).
-- **Implementation:** **planned**: the bundle and its checks (#336), `trust`'s dry run and load (#337), the runtime under loaded policy (#338), and the `policy` test kernel (#339). The gate is #340.
+- **Implementation:** the bundle and its checks are **implemented** (#336): `pharos_proto::policy`, `pharos-image`'s `verify_kind`, and `cargo xtask policy sign` and `store put`. **Planned**: `trust`'s dry run and load (#337), the runtime under loaded policy (#338), and the `policy` test kernel (#339). The gate is #340.
 
 ## 2. Context
 
@@ -39,7 +39,7 @@ The runtime does the checks because it holds the compiled tables, the ceilings; 
   - `approve`, as in v1, a mark per route.
   Every key is required in each section, so a section is a whole entry and the diff compares like with like. `owner`, `guest`, and `budget.group` are not keys: they stay the compiled entry's (an owner is D-038's record, and a group is code).
 - **Agents:** the bundle lists exactly the agents that may run. Each must have a compiled entry; one with none is refused. An agent with a compiled entry but no section does not run under this policy (a narrowing, shown in the diff as `- <name>`).
-- **Parsing:** `pharos_proto::policy::parse`, beside `manifest::parse`, with its rules: unknown, repeated, and missing keys refused, values range-checked, never panics. It returns owned entries (`policy::Entry`, owned names).
+- **Parsing:** `pharos_proto::policy::parse`, beside `manifest::parse`, with its rules: unknown, repeated, and missing keys refused, values range-checked, never panics; a repeated agent and more than 32 (`MAX_AGENTS`) refused too. Its entries (`policy::Entry`) borrow the body, as a manifest borrows its text, because `pharos-proto` does not allocate; the runtime keeps the bundle while it is in force (#336; the design said owned entries). A `budget.*` value is a number from 0 to 4294967295, `update` is `propose` or empty, and an empty list is shown as `(none)` in the diff.
 
 ### The ceiling check
 
@@ -76,7 +76,7 @@ ask #4: policy version 3 (sha256 1f0c9a2e…), now version 2; 2 widen, 1 narrows
 #4: 112 bytes, sha256 7a1b33c0; yes 4 7a1b33c0 / no 4
 ```
 
-- The diff is the bytes the pager shows; it is text, one change a line: `! <agent> <key> <old> -> <new>` for a widening, `- ` for a narrowing, `+ <agent>` for an agent the policy adds, `- <agent>` for one it drops. Lines sorted by agent and key, so two runs give the same bytes.
+- The diff is the bytes the pager shows; it is text, one change a line: `! <agent> <key> <old> -> <new>` for a widening, `- ` for a narrowing, `+ <agent> <key> <value>` for every key of an agent the policy adds (one widening; #336 lists the keys so a yes never covers a grant not shown), `- <agent>` for one it drops. Lines sorted by agent and key, so two runs give the same bytes.
 - A change widens if the new value is not `within` the old one. The header line counts widenings and narrowings.
 - No change at all is refused (`policy: version <v> changes nothing`), so a yes always changes something.
 - A diff over the ask buffer (`trust::MAX_PAYLOAD`, 4 KiB) is refused (`policy: version <v>: the diff is too long to show; change less at once`), as a payload too long to show is (D-037).

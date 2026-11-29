@@ -206,6 +206,17 @@ COMMANDS:
                             regular files under DIR (storage.md part 8).
     store ls <IMAGE>        Mount a store with the storage service's code, check
                             every object, and list them.
+    store put <IMAGE> <STORE-PATH> <FILE>
+                            Write FILE as STORE-PATH in the existing store IMAGE
+                            (policy.md): a signed policy bundle goes at
+                            system/incoming/policy.
+    policy sign <TEXT> <OUT> --version <N> [--key <FILE>]
+                            Check the runtime policy TEXT (policy.md, D-039) and
+                            write OUT: it with a signed header (magic PHAROSPL).
+                            FILE holds an Ed25519 seed as 64 hex digits; without
+                            --key, the test key target/xtask/keys/policy.key
+                            (made on first use). Prints the public key, for
+                            PHAROS_POLICY_KEY.
     identity first <NAME> --store <IMAGE>
                             Seed a store that has no people with its first
                             administrator (identity.md, #310): reads the
@@ -324,6 +335,17 @@ enum Task {
     StoreLs {
         image: PathBuf,
     },
+    StorePut {
+        image: PathBuf,
+        path: String,
+        file: PathBuf,
+    },
+    PolicySign {
+        text: PathBuf,
+        out: PathBuf,
+        version: u64,
+        key: Option<PathBuf>,
+    },
     IdentityFirst {
         name: String,
         store: PathBuf,
@@ -355,6 +377,37 @@ enum Task {
     },
 }
 
+/// `<IN> <OUT> --version <N> [--key <FILE>]`, the rest of `image sign` and
+/// `policy sign`.
+fn signing(
+    args: &mut impl Iterator<Item = String>,
+    usage: &str,
+) -> Result<(PathBuf, PathBuf, u64, Option<PathBuf>)> {
+    let input = args.next().ok_or(usage)?;
+    let out = args.next().ok_or(usage)?;
+    let (mut version, mut key) = (None, None);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--version" => {
+                let value = args.next().ok_or("--version needs a number")?;
+                version = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--version must be a whole number, got '{value}'"))?,
+                );
+            }
+            "--key" => key = Some(PathBuf::from(args.next().ok_or("--key needs a path")?)),
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+    }
+    Ok((
+        PathBuf::from(input),
+        PathBuf::from(out),
+        version.ok_or(usage)?,
+        key,
+    ))
+}
+
 fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
     let mut args = args.into_iter().peekable();
     let task = match args.next().as_deref() {
@@ -362,26 +415,29 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
         Some("build") => Task::Build,
         Some("image") if args.peek().map(String::as_str) == Some("sign") => {
             args.next();
-            let usage = "image sign needs <IMAGE> <OUT> --version <N> [--key <FILE>]";
-            let image = args.next().ok_or(usage)?;
-            let out = args.next().ok_or(usage)?;
-            let (mut version, mut key) = (None, None);
-            while let Some(arg) = args.next() {
-                match arg.as_str() {
-                    "--version" => {
-                        let value = args.next().ok_or("--version needs a number")?;
-                        version = Some(value.parse().map_err(|_| {
-                            format!("--version must be a whole number, got '{value}'")
-                        })?);
-                    }
-                    "--key" => key = Some(PathBuf::from(args.next().ok_or("--key needs a path")?)),
-                    other => return Err(format!("unexpected argument '{other}'")),
-                }
-            }
+            let (image, out, version, key) = signing(
+                &mut args,
+                "image sign needs <IMAGE> <OUT> --version <N> [--key <FILE>]",
+            )?;
             return Ok(Task::ImageSign {
-                image: PathBuf::from(image),
-                out: PathBuf::from(out),
-                version: version.ok_or(usage)?,
+                image,
+                out,
+                version,
+                key,
+            });
+        }
+        Some("policy") => {
+            if args.next().as_deref() != Some("sign") {
+                return Err("policy needs 'sign <TEXT> <OUT> --version <N> [--key <FILE>]'".into());
+            }
+            let (text, out, version, key) = signing(
+                &mut args,
+                "policy sign needs <TEXT> <OUT> --version <N> [--key <FILE>]",
+            )?;
+            return Ok(Task::PolicySign {
+                text,
+                out,
+                version,
                 key,
             });
         }
@@ -651,6 +707,14 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
                     key: PathBuf::from(key),
                 }
             }
+            Some("put") => {
+                let usage = "store put needs <IMAGE> <STORE-PATH> <FILE>";
+                Task::StorePut {
+                    image: PathBuf::from(args.next().ok_or(usage)?),
+                    path: args.next().ok_or(usage)?,
+                    file: PathBuf::from(args.next().ok_or(usage)?),
+                }
+            }
             Some("knowledge") => {
                 let image = args.next().ok_or("store knowledge needs an image path")?;
                 Task::StoreKnowledge {
@@ -660,7 +724,7 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
             _ => {
                 return Err(
                     "store needs 'build <DIR> <IMAGE> --blocks <N>', 'ls <IMAGE>', \
-                     'audit <IMAGE>', or 'knowledge <IMAGE>'"
+                     'put <IMAGE> <STORE-PATH> <FILE>', 'audit <IMAGE>', or 'knowledge <IMAGE>'"
                         .to_owned(),
                 );
             }
@@ -1614,6 +1678,14 @@ fn qemu_error(e: io::Error) -> String {
 /// person of a store with no people, the passphrase read twice from the
 /// terminal without echo (`stty -echo`), and only its salt and hash
 /// written, with `identity::ITERATIONS`.
+/// `store put`: one file into an existing store (policy.md).
+fn store_put(image: &Path, path: &str, file: &Path) -> Result<()> {
+    let bytes = fs::read(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    store_image::put(image, path.as_bytes(), &bytes)?;
+    println!("put {} at {path} in {}", file.display(), image.display());
+    Ok(())
+}
+
 fn identity_first(name: &str, store: &Path) -> Result<()> {
     let people = store_image::paths(store, b"identity/people/")?;
     if !people.is_empty() {
@@ -6074,6 +6146,13 @@ fn main() -> ExitCode {
                 Task::FsLs { image } => fs_image::ls(&image),
                 Task::StoreBuild { dir, image, blocks } => store_image::build(&dir, &image, blocks),
                 Task::StoreLs { image } => store_image::ls(&image),
+                Task::StorePut { image, path, file } => store_put(&image, &path, &file),
+                Task::PolicySign {
+                    text,
+                    out,
+                    version,
+                    key,
+                } => sign::sign_policy(&paths, &text, &out, version, key.as_deref()),
                 Task::IdentityFirst { name, store } => identity_first(&name, &store),
                 Task::StoreAudit {
                     image,
@@ -6302,6 +6381,22 @@ mod tests {
             Ok(Task::ImageSign { key: Some(_), .. })
         ));
         assert!(sign(&["image", "sign", "a", "b"]).is_err());
+        assert_eq!(
+            sign(&["policy", "sign", "p.txt", "p.bin", "--version", "3"]),
+            Ok(Task::PolicySign {
+                text: "p.txt".into(),
+                out: "p.bin".into(),
+                version: 3,
+                key: None
+            })
+        );
+        assert!(matches!(
+            sign(&["policy", "sign", "a", "b", "--version", "1", "--key", "k"]),
+            Ok(Task::PolicySign { key: Some(_), .. })
+        ));
+        assert!(sign(&["policy", "sign", "a", "b"]).is_err());
+        assert!(sign(&["policy", "verify", "a", "b", "--version", "1"]).is_err());
+        assert!(sign(&["policy"]).is_err());
         assert!(sign(&["image", "sign", "a", "b", "--version", "-1"]).is_err());
         assert_eq!(sign(&["image"]), Ok(Task::Image { kernel: None }));
     }
@@ -6515,6 +6610,22 @@ mod tests {
                 blocks: 64
             })
         );
+        assert_eq!(
+            parse(args(&[
+                "store",
+                "put",
+                "s.img",
+                "system/incoming/policy",
+                "p.bin"
+            ])),
+            Ok(Task::StorePut {
+                image: PathBuf::from("s.img"),
+                path: "system/incoming/policy".into(),
+                file: PathBuf::from("p.bin"),
+            })
+        );
+        assert!(parse(args(&["store", "put", "s.img", "x"])).is_err());
+        assert!(parse(args(&["store", "put", "s.img", "x", "f", "g"])).is_err());
         assert_eq!(
             parse(args(&["store", "ls", "s.img"])),
             Ok(Task::StoreLs {

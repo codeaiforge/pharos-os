@@ -197,3 +197,33 @@ fn the_export_code_names_every_stream_its_count_and_head() {
     );
     assert_ne!(code, export_code([streams[1], streams[0]]), "the order");
 }
+
+/// A policy bundle (D-039): the same header with its own magic, and
+/// neither kind verifies as the other.
+#[test]
+fn each_magic() {
+    let key = public_key(&SEED);
+    let body = b"policy = 1\n";
+    let mut policy = sign_kind(&POLICY_MAGIC, body, 3, &SEED).to_vec();
+    policy.extend_from_slice(body);
+    let v = verify_kind(&policy, &POLICY_MAGIC, &key, 3).unwrap();
+    assert_eq!((v.version, v.image), (3, &body[..]));
+    assert_eq!(verify(&policy, &key, 0), Err(Error::Magic));
+    let image = signed(body, 3);
+    assert_eq!(
+        verify_kind(&image, &MAGIC, &key, 0),
+        verify(&image, &key, 0)
+    );
+    assert_eq!(
+        verify_kind(&image, &POLICY_MAGIC, &key, 0),
+        Err(Error::Magic)
+    );
+    assert_eq!(
+        verify_kind(&policy, &POLICY_MAGIC, &key, 4),
+        Err(Error::Old)
+    );
+    // The magic is signed: rewriting it breaks the signature.
+    let mut swapped = policy.clone();
+    swapped[..8].copy_from_slice(&MAGIC);
+    assert_eq!(verify(&swapped, &key, 0), Err(Error::Signature));
+}
