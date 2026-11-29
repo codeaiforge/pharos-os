@@ -145,7 +145,7 @@ const HELP: &[u8] = b"commands: list, stop <agent>, stop group <group>, stop all
 revoke <agent> <permission>, yes <n>, no <n>, yes <n> <hash>, more <n>, show <n>, audit, audit rotate <code>, usage, \
 verify <scope> <key> <version> <hash>";
 const HELP_SYSTEM: &[u8] = b"commands: services, health, config, start <service>, \
-restart <service>, stop service <service>, system, safe, recovery, update, apply <n>, discard <n>, rollback";
+restart <service>, stop service <service>, system, safe, recovery, update, apply <n>, discard <n>, rollback, policy";
 
 /// A registered agent: its name, its group (#136), its process
 /// capability (`STOP`, `WAIT`; 0 for a guest), and the attempt (#304).
@@ -856,6 +856,15 @@ export them first (cargo xtask store export)",
             Command::Update => self.update(),
             Command::UpdateAnswer(number, apply) => self.update_answer(number, apply),
             Command::Rollback => self.rollback(),
+            // The runtime checks the staged bundle and answers with an ask
+            // or a `POLICY` line (#337, policy.md).
+            Command::Policy => {
+                if self.tell_runtime(&agents::Request::Policy) {
+                    self.say(&[b"policy: asked the runtime to check system/incoming/policy"]);
+                } else {
+                    self.say(&[b"policy: the runtime is not answering; stop works"]);
+                }
+            }
             // The runtime's own from the kernel; each attempt's and group's
             // from the runtime, which answers with numbers only (#119).
             Command::Usage => {
@@ -991,29 +1000,37 @@ export them first (cargo xtask store export)",
         let what: &[u8] = match kind {
             trust::Kind::Send => b" wants to send to ",
             trust::Kind::Https => b" wants an HTTPS request on route ",
+            trust::Kind::Policy => b"",
         };
         let mut line = [0u8; TX_BUFFER];
-        let k = output::line(
-            &[
-                b"ask #",
-                n,
-                b": ",
-                name,
-                b" task ",
-                id,
-                b" (owner ",
-                owner.as_ref().map_or(&b"?"[..], Name::get),
-                b")",
-                what,
-                head,
-                if approvers == 2 {
-                    b", 2 approvers"
-                } else {
-                    b", 1 approver"
-                },
-            ],
-            &mut line,
-        );
+        // A policy load (#337) is no agent's: its first line is the
+        // runtime's header, which the approved bytes hold too.
+        let policy: [&[u8]; 5] = [b"ask #", n, b": load policy ", head, b", 1 approver"];
+        let k = if kind == trust::Kind::Policy {
+            output::line(&policy, &mut line)
+        } else {
+            output::line(
+                &[
+                    b"ask #",
+                    n,
+                    b": ",
+                    name,
+                    b" task ",
+                    id,
+                    b" (owner ",
+                    owner.as_ref().map_or(&b"?"[..], Name::get),
+                    b")",
+                    what,
+                    head,
+                    if approvers == 2 {
+                        b", 2 approvers"
+                    } else {
+                        b", 1 approver"
+                    },
+                ],
+                &mut line,
+            )
+        };
         let header = alloc::vec::Vec::from(&line[..k]);
         let digest = approval::digest(&bytes);
         self.asks.push(Asked {
@@ -1152,7 +1169,7 @@ export them first (cargo xtask store export)",
             trust::Kind::Https => {
                 approval::parts(ask.kind, &ask.bytes).map(|(r, _, _)| Name::new(r))
             }
-            trust::Kind::Send => None,
+            trust::Kind::Send | trust::Kind::Policy => None,
         };
         let refusal: Option<&[u8]> = match approval::check_yes(ask.seen, &digest, hash) {
             Ok(()) => None,
@@ -2042,6 +2059,13 @@ export them first (cargo xtask store export)",
                 if cap != 0 {
                     let _ = delete(cap);
                 }
+            }
+            // What came of `policy` (#337): printable, checked by the codec.
+            Ok(Request::Policy { line }) if badge == RUNTIME => {
+                if cap != 0 {
+                    let _ = delete(cap);
+                }
+                self.say(&[b"policy: ", line]);
             }
             Ok(Request::Ask {
                 number,

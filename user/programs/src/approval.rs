@@ -67,7 +67,8 @@ pub fn line<'a>(bytes: &[u8], index: usize, out: &'a mut [u8; LINE_TEXT]) -> &'a
 /// route and the target for [`Kind::Https`] (`route ‖ 0 ‖ target ‖ 0 ‖
 /// body`), or the destination and an empty target for [`Kind::Send`]
 /// (`address:port ‖ 0 ‖ data`), then the body or the data, which may hold
-/// any byte.
+/// any byte. A [`Kind::Policy`] load (#337) is `header ‖ 0 ‖ diff`: a line
+/// of printable text, an empty target, and the diff's printable lines.
 pub fn parts(kind: Kind, bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let zero = |b: &[u8]| b.iter().position(|&c| c == 0);
     let first = zero(bytes)?;
@@ -82,6 +83,14 @@ pub fn parts(kind: Kind, bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
                 && target.first() == Some(&b'/')
                 && printable(target))
             .then_some((head, target, body))
+        }
+        Kind::Policy => {
+            let text = |b: &[u8], newlines: bool| {
+                b.iter()
+                    .all(|c| (b' '..=b'~').contains(c) || newlines && *c == b'\n')
+            };
+            (!head.is_empty() && text(head, false) && !rest.is_empty() && text(rest, true))
+                .then_some((head, &[][..], rest))
         }
     }
 }
@@ -336,6 +345,24 @@ mod tests {
         assert_eq!(parts(Kind::Https, b"issues\0repos\0"), None, "no /");
         assert_eq!(parts(Kind::Https, b"bad route\0/x\0"), None);
         assert_eq!(parts(Kind::Https, b"issues\0/x"), None, "one zero");
+        let policy = b"version 3 (sha256 1f0c9a2e), now compiled\0- w pages 2 -> 1\n";
+        assert_eq!(
+            parts(Kind::Policy, policy),
+            Some((
+                &b"version 3 (sha256 1f0c9a2e), now compiled"[..],
+                &b""[..],
+                &b"- w pages 2 -> 1\n"[..]
+            ))
+        );
+        for bad in [
+            &b"\0- w\n"[..],
+            b"version 3\0",
+            b"version\n3\0- w\n",
+            b"version 3\0- w\0\n",
+            b"version 3\0- w\x1b[2J\n",
+        ] {
+            assert_eq!(parts(Kind::Policy, bad), None, "{bad:?}");
+        }
     }
 
     #[test]

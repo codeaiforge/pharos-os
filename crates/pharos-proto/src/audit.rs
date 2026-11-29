@@ -162,7 +162,11 @@ pub mod action {
     /// A `person` command on the trusted console (#310): the person and
     /// what changed, never a passphrase, salt, or hash.
     pub const IDENTITY: u8 = 31;
-    pub const LAST: u8 = IDENTITY;
+    /// A runtime policy bundle (#337, policy.md), from the runtime:
+    /// `offered <v> <8 hex>`, `refused <v> <reason>`, `applied <v> <8
+    /// hex>`, and, at its start, `compiled <reason>`.
+    pub const POLICY: u8 = 32;
+    pub const LAST: u8 = POLICY;
 
     pub fn name(code: u8) -> &'static str {
         [
@@ -198,6 +202,7 @@ pub mod action {
             "login",
             "logout",
             "identity",
+            "policy",
         ]
         .get(usize::from(code))
         .copied()

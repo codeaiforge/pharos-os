@@ -64,6 +64,7 @@ The *approved bytes* are what `trust` shows and hashes. The *digest* is SHA-256 
 | --- | --- | --- |
 | `REQUEST` | `route ‖ 0 ‖ target ‖ 0 ‖ body`, where the target is the path and query | a header line naming the route and the method, then the target and the body, paged |
 | `send` | `address:port ‖ 0 ‖ data` (the destination as `net` writes it) | a header line naming the destination, then the data, paged |
+| `policy` (#337, [policy.md](policy.md)) | `header ‖ 0 ‖ diff`: the bundle's version, SHA-256 prefix, the policy in force, and the counts, then the diff's lines | the header as the ask's line, then all of it, paged |
 
 The route's name is in the digest because the route fixes the host, the method, the secret, and the headers. The bytes the gateway writes beyond the approved ones (`Host`, `Content-Length`, the secret's header, and the fixed headers) come from the compiled route, which is reviewed with the image. They are not shown: they are the same on every request.
 

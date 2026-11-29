@@ -1,0 +1,337 @@
+//! A runtime policy load's checks (#337, policy.md), as the runtime runs
+//! them on the user's `policy`: the staged file's signature and version,
+//! its body, every entry within its compiled entry, and the diff against
+//! the policy in force, as the bytes `trust` shows and the person
+//! approves. Host-tested; the runtime only reads and writes the store and
+//! asks `trust`.
+
+use alloc::vec::Vec;
+
+use pharos_image::{Error as ImageError, HEADER_LEN, POLICY_MAGIC};
+use pharos_proto::manifest::{Entry, Why};
+use pharos_proto::policy::{self, Current, Over};
+use pharos_proto::trust::MAX_PAYLOAD;
+
+/// A bundle that passed every check: what the runtime asks `trust` to
+/// approve, and stores on a yes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub version: u64,
+    pub sha256: [u8; 32],
+    /// `header ‖ 0 ‖ diff` (trust `Kind::Policy`).
+    pub bytes: Vec<u8>,
+}
+
+/// A refusal's text, as `trust` shows it after `policy: `.
+pub type Refusal = Vec<u8>;
+
+/// Text for a manifest or policy parse refusal.
+pub fn why(w: Why) -> &'static [u8] {
+    match w {
+        Why::TooLarge => b"too large",
+        Why::BadByte => b"bad byte",
+        Why::BadLine => b"bad line",
+        Why::UnknownKey => b"unknown key",
+        Why::RepeatedKey => b"repeated key",
+        Why::MissingKey => b"missing key",
+        Why::Version => b"version",
+        Why::BadValue => b"bad value",
+        Why::ProgressOverTask => b"progress_ms over task_ms",
+        Why::NoEntry => b"no policy entry",
+        Why::WrongProgram => b"another program",
+        Why::OverPolicy => b"asks for more than its policy entry",
+    }
+}
+
+fn decimal(v: u64) -> Vec<u8> {
+    let mut d = [0u8; 20];
+    let mut at = d.len();
+    let mut v = v;
+    loop {
+        at -= 1;
+        d[at] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            return d[at..].to_vec();
+        }
+    }
+}
+
+/// The header's version field, unchecked (for the refusal of an old one).
+fn header_version(file: &[u8]) -> u64 {
+    let mut v = [0u8; 8];
+    if let Some(b) = file.get(16..24) {
+        v.copy_from_slice(b);
+    }
+    u64::from_le_bytes(v)
+}
+
+/// Checks `file`, the staged bundle, under `key` against the policy in
+/// force: `current` is its version and body (`None` for the compiled
+/// `table`). Every check refuses the whole bundle.
+pub fn offer(
+    file: &[u8],
+    key: &[u8; 32],
+    current: Option<(u64, &[u8])>,
+    table: &[Entry],
+) -> Result<Offer, Refusal> {
+    let now = current.map_or(0, |c| c.0);
+    let refused = |v: u64, parts: &[&[u8]]| -> Refusal {
+        [
+            &b"refused version "[..],
+            &decimal(v),
+            b": ",
+            &parts.concat(),
+        ]
+        .concat()
+    };
+    let verified = match pharos_image::verify_kind(file, &POLICY_MAGIC, key, now.saturating_add(1))
+    {
+        Ok(v) => v,
+        Err(ImageError::Old) => {
+            let w = decimal(now);
+            return Err(refused(header_version(file), &[b"not newer than ", &w]));
+        }
+        Err(ImageError::Magic) => return Err(b"refused: not a policy bundle".to_vec()),
+        Err(e) => return Err([&b"refused: "[..], e.reason().as_bytes()].concat()),
+    };
+    let v = verified.version;
+    let new = policy::parse(verified.image)
+        .map_err(|r| refused(v, &[b"line ", &decimal(r.line as u64), b": ", why(r.why)]))?;
+    new.check(table).map_err(|o| match o {
+        Over::NoEntry(agent) => refused(v, &[agent, b" has no compiled entry"]),
+        Over::Ceiling(agent, key) => refused(v, &[agent, b" ", key, b" over its ceiling"]),
+    })?;
+    let in_force = match current {
+        // ponytail: the policy in force passed these checks when applied.
+        Some((_, body)) => Some(
+            policy::parse(body)
+                .map_err(|_| refused(v, &[b"the policy in force does not parse"]))?,
+        ),
+        None => None,
+    };
+    let against = match &in_force {
+        Some(p) => Current::Policy(p),
+        None => Current::Compiled(table),
+    };
+    let mut diff = alloc::vec![0u8; MAX_PAYLOAD];
+    let changes = policy::diff(&new, against, &mut diff)
+        .ok_or_else(|| refused(v, &[b"the diff is too long to show; change less at once"]))?;
+    if changes.len == 0 {
+        return Err(refused(v, &[b"changes nothing"]));
+    }
+    let hex = crate::approval::hex8(&verified.sha256);
+    let now_text = match current {
+        Some((w, _)) => [&b"now version "[..], &decimal(w)].concat(),
+        None => b"now compiled".to_vec(),
+    };
+    let header = [
+        &b"version "[..],
+        &decimal(v),
+        b" (sha256 ",
+        &hex,
+        b"), ",
+        &now_text,
+        b"; ",
+        &decimal(u64::from(changes.widen)),
+        b" widen, ",
+        &decimal(u64::from(changes.narrow)),
+        b" narrow",
+    ]
+    .concat();
+    let bytes = [&header[..], &[0], &diff[..changes.len]].concat();
+    if bytes.len() > MAX_PAYLOAD {
+        return Err(refused(
+            v,
+            &[b"the diff is too long to show; change less at once"],
+        ));
+    }
+    Ok(Offer {
+        version: v,
+        sha256: verified.sha256,
+        bytes,
+    })
+}
+
+/// The body of a stored bundle, after its header (already verified when
+/// it was applied).
+pub fn body(file: &[u8]) -> &[u8] {
+    file.get(HEADER_LEN..).unwrap_or(&[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pharos_proto::manifest::{Budget, Data};
+    use pharos_proto::trust::Kind;
+    use std::string::String;
+
+    const SEED: [u8; 32] = [3; 32];
+    const C: Entry = Entry {
+        name: b"worker",
+        program: b"bin/testagent",
+        pages: 256,
+        models: 1 << 2,
+        attempts: 3,
+        progress_ms: 2_000,
+        task_ms: 20_000,
+        data: Data::None,
+        ask_models: 0,
+        ask_data: Data::None,
+        net: &[],
+        ask_net: &[],
+        budget: Budget::UNLIMITED,
+        tools: 0,
+        files: &[],
+        ask_files: &[],
+        channels: &[],
+        knowledge_read: &[],
+        knowledge_write: &[],
+        ask_knowledge: &[],
+        propose: false,
+        https: &[],
+        guest: false,
+        owner: b"admin",
+    };
+    const TABLE: &[Entry] = &[C];
+
+    fn text(pages: u32) -> String {
+        std::format!(
+            "policy = 1\nagent = worker\napprove =\nask_data = none\nask_files =\n\
+ask_knowledge =\nask_models =\nask_net =\nattempts = 3\nbudget.cpu_ms = 4294967295\n\
+budget.data_kb = 4294967295\nbudget.file_kb = 4294967295\nbudget.knowledge = 4294967295\n\
+budget.messages = 4294967295\nbudget.net_bytes = 4294967295\nbudget.net_sends = 4294967295\n\
+budget.rate = 4294967295\nbudget.tokens = 4294967295\nchannels =\ndata = none\nfiles =\n\
+https =\nknowledge_read =\nknowledge_write =\nmodels = 2\nnet =\npages = {pages}\n\
+progress_ms = 2000\ntask_ms = 20000\ntools =\nupdate =\n"
+        )
+    }
+
+    fn signed(body: &[u8], version: u64, seed: &[u8; 32]) -> Vec<u8> {
+        let mut f = pharos_image::sign_kind(&POLICY_MAGIC, body, version, seed).to_vec();
+        f.extend_from_slice(body);
+        f
+    }
+
+    fn refusal(r: Result<Offer, Refusal>) -> String {
+        String::from_utf8(r.unwrap_err()).unwrap()
+    }
+
+    #[test]
+    fn a_narrowing_is_offered_with_its_header_and_diff() {
+        let key = pharos_image::public_key(&SEED);
+        let file = signed(text(128).as_bytes(), 2, &SEED);
+        let o = offer(&file, &key, None, TABLE).unwrap();
+        assert_eq!(o.version, 2);
+        let hex = crate::approval::hex8(&o.sha256);
+        let hex = core::str::from_utf8(&hex).unwrap();
+        let expected = std::format!(
+            "version 2 (sha256 {hex}), now compiled; 0 widen, 1 narrow\0- worker pages 256 -> 128\n"
+        );
+        assert_eq!(String::from_utf8(o.bytes.clone()).unwrap(), expected);
+        assert!(
+            crate::approval::parts(Kind::Policy, &o.bytes).is_some(),
+            "trust shows it"
+        );
+        // Against version 2 in force: back to 256 widens.
+        let next = signed(text(256).as_bytes(), 3, &SEED);
+        let o = offer(&next, &key, Some((2, body(&file))), TABLE).unwrap();
+        let shown = String::from_utf8(o.bytes).unwrap();
+        assert!(shown.starts_with("version 3 (sha256 "), "{shown}");
+        assert!(
+            shown.ends_with("), now version 2; 1 widen, 0 narrow\0! worker pages 128 -> 256\n")
+        );
+    }
+
+    #[test]
+    fn every_refusal() {
+        let key = pharos_image::public_key(&SEED);
+        let good = signed(text(128).as_bytes(), 2, &SEED);
+        assert_eq!(refusal(offer(b"", &key, None, TABLE)), "refused: truncated");
+        let mut image = pharos_image::sign(text(128).as_bytes(), 2, &SEED).to_vec();
+        image.extend_from_slice(text(128).as_bytes());
+        assert_eq!(
+            refusal(offer(&image, &key, None, TABLE)),
+            "refused: not a policy bundle"
+        );
+        let other = signed(text(128).as_bytes(), 2, &[4; 32]);
+        assert_eq!(
+            refusal(offer(&other, &key, None, TABLE)),
+            "refused: bad signature"
+        );
+        let mut changed = good.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            refusal(offer(&changed, &key, None, TABLE)),
+            "refused: SHA-256 does not match"
+        );
+        let in_force = Some((2, body(&good)));
+        assert_eq!(
+            refusal(offer(&good, &key, in_force, TABLE)),
+            "refused version 2: not newer than 2"
+        );
+        let older = signed(text(64).as_bytes(), 1, &SEED);
+        assert_eq!(
+            refusal(offer(&older, &key, in_force, TABLE)),
+            "refused version 1: not newer than 2"
+        );
+        let bad = signed(b"policy = 1\nagent = worker\n", 3, &SEED);
+        assert_eq!(
+            refusal(offer(&bad, &key, None, TABLE)),
+            "refused version 3: line 2: missing key"
+        );
+        let over = signed(text(512).as_bytes(), 3, &SEED);
+        assert_eq!(
+            refusal(offer(&over, &key, None, TABLE)),
+            "refused version 3: worker pages over its ceiling"
+        );
+        let stranger = signed(
+            text(128)
+                .replace("agent = worker", "agent = stranger")
+                .as_bytes(),
+            3,
+            &SEED,
+        );
+        assert_eq!(
+            refusal(offer(&stranger, &key, None, TABLE)),
+            "refused version 3: stranger has no compiled entry"
+        );
+        let same = signed(text(256).as_bytes(), 3, &SEED);
+        assert_eq!(
+            refusal(offer(&same, &key, None, TABLE)),
+            "refused version 3: changes nothing"
+        );
+        // Dropping every agent is a change: nothing runs.
+        let none = signed(b"policy = 1\n", 3, &SEED);
+        let o = offer(&none, &key, None, TABLE).unwrap();
+        assert!(o.bytes.ends_with(b"0 widen, 1 narrow\0- worker\n"));
+    }
+
+    #[test]
+    fn a_diff_too_long_to_show_is_refused() {
+        // 32 agents added to an empty policy: 29 lines each.
+        let key = pharos_image::public_key(&SEED);
+        let names: Vec<String> = (0..32).map(|i| std::format!("w{i}")).collect();
+        let table: Vec<Entry> = names
+            .iter()
+            .map(|n| Entry {
+                name: std::boxed::Box::leak(n.clone().into_boxed_str()).as_bytes(),
+                ..C
+            })
+            .collect();
+        let empty = signed(b"policy = 1\n", 1, &SEED);
+        let all: String = names
+            .iter()
+            .map(|n| {
+                text(256)
+                    .replacen("policy = 1\n", "", 1)
+                    .replace("worker", n)
+            })
+            .collect();
+        let file = signed(std::format!("policy = 1\n{all}").as_bytes(), 2, &SEED);
+        assert_eq!(
+            refusal(offer(&file, &key, Some((1, body(&empty))), &table)),
+            "refused version 2: the diff is too long to show; change less at once"
+        );
+    }
+}

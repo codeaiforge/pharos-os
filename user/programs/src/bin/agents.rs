@@ -102,6 +102,14 @@
 //! all it can do: it holds nothing on `init`, the slots, or the record,
 //! and only the user's `apply` on the trusted console applies a file.
 //!
+//! Policy (#337, policy.md): on `trust`'s `POLICY`, the runtime reads
+//! `system/incoming/policy` through handle 12, checks it against the key
+//! built in as `PHAROS_POLICY_KEY` and its compiled table
+//! (`pharos_programs::policy::offer`), and asks `trust` to approve the
+//! header and diff (`ASK`, kind `Policy`), or tells it why not (trust
+//! `POLICY`). On a yes with those bytes' digest it writes the bundle it
+//! checked to `agents/policy`, recorded first.
+//!
 //! HTTPS (#282, gateway.md): `REQUEST` needs `https <route>`, counts
 //! against the attempt's network budget (the request's bytes before, the
 //! answer's after), and is audited (`https`, the route as detail) before
@@ -193,6 +201,15 @@ const KNOWLEDGE_US: u64 = 10_000_000;
 const FILES_BUFFER: u64 = agents::MAX_DATA as u64;
 /// How long the network service may take to answer.
 const NET_US: u64 = 1_000_000;
+/// The runtime's buffer at `system/incoming`: one data file to propose,
+/// or a signed policy bundle (#337), whichever is larger, in pages.
+const INCOMING_BUFFER: u64 = 68 << 10;
+const _: () = assert!(
+    INCOMING_BUFFER >= agents::MAX_DATA as u64
+        && INCOMING_BUFFER as usize >= pharos_proto::policy::MAX_SIZE + pharos_image::HEADER_LEN
+);
+/// The runtime's policy key (#337, D-039): bundles are refused without one.
+const POLICY_KEY: Option<&str> = option_env!("PHAROS_POLICY_KEY");
 /// Datagrams kept for one agent; the oldest goes first.
 const MAX_INBOX: usize = 4;
 /// The host echo server (`cargo xtask`, networking.md), through slirp.
@@ -1627,6 +1644,23 @@ struct Runtime {
     net_health: Health,
     /// The capability `BIND` passes with its reply (#298).
     pass: Option<Handle>,
+    /// The compiled table: the ceilings (#337).
+    table: &'static [Entry],
+    /// The applied policy's version and signed file (#337), if any.
+    in_force: Option<(u64, Vec<u8>)>,
+    /// A policy load waiting for the user's answer (#337).
+    staged: Option<Staged>,
+}
+
+/// A bundle offered with `ASK` (#337): applied only on a yes with its
+/// digest, these very bytes.
+struct Staged {
+    number: u16,
+    version: u64,
+    sha256: [u8; 32],
+    file: Vec<u8>,
+    digest: [u8; 32],
+    deadline: u64,
 }
 
 struct Pending {
@@ -1721,20 +1755,7 @@ fn unmap(m: Mapped) {
 }
 
 fn why(w: Why) -> &'static [u8] {
-    match w {
-        Why::TooLarge => b"too large",
-        Why::BadByte => b"bad byte",
-        Why::BadLine => b"bad line",
-        Why::UnknownKey => b"unknown key",
-        Why::RepeatedKey => b"repeated key",
-        Why::MissingKey => b"missing key",
-        Why::Version => b"version",
-        Why::BadValue => b"bad value",
-        Why::ProgressOverTask => b"progress_ms over task_ms",
-        Why::NoEntry => b"no policy entry",
-        Why::WrongProgram => b"another program",
-        Why::OverPolicy => b"asks for more than its policy entry",
-    }
+    pharos_programs::policy::why(w)
 }
 
 /// Reads and checks `e`'s manifest.
@@ -3138,6 +3159,7 @@ impl Runtime {
             Request::Revoke { .. }
             | Request::Answer { .. }
             | Request::Usage
+            | Request::Policy
             | Request::Bind
             | Request::StopGuest { .. } => Err(status::NO_ACCESS),
             Request::Submit { .. }
@@ -4344,6 +4366,136 @@ impl Runtime {
         Err(agents::PENDING)
     }
 
+    /// A policy event (#337), by the runtime; whether it was recorded.
+    fn policy_event(&self, ok: bool, detail: &[u8]) -> bool {
+        self.audit(&Record {
+            kind: Kind::Event,
+            refers: 0,
+            actor: NAME,
+            task: 0,
+            attempt: 0,
+            action: action::POLICY,
+            permission: None,
+            service: b"",
+            outcome: if ok { outcome::OK } else { outcome::REFUSED },
+            detail: &detail[..detail.len().min(audit::MAX_DETAIL)],
+        })
+        .is_some()
+    }
+
+    /// Tells `trust` what came of `policy` (#337), cut to one line.
+    fn policy_line(&self, parts: &[&[u8]]) {
+        let line = parts.concat();
+        say(&[b"agents: policy: ", &line]);
+        let line = &line[..line.len().min(trust::MAX_POLICY_LINE)];
+        tell_trust(&trust::Request::Policy { line });
+    }
+
+    /// The user's `policy` (#337, policy.md): checks the bundle staged at
+    /// `system/incoming/policy` and asks `trust` to approve its diff, or
+    /// says why not. Nothing changes until a yes.
+    fn offer_policy(&mut self) {
+        if self.staged.is_some() {
+            return self.policy_line(&[b"a load is already waiting for an answer"]);
+        }
+        let Some(key) = pharos_programs::system::parse_key(POLICY_KEY) else {
+            return self.policy_line(&[b"no policy key built in; nothing loads"]);
+        };
+        let Some(incoming) = self.incoming.as_mut() else {
+            return self.policy_line(&[b"no incoming store; nothing loads"]);
+        };
+        let file = match incoming.read(b"policy") {
+            Ok(Some(f)) => f,
+            Ok(None) => return self.policy_line(&[b"nothing staged at system/incoming/policy"]),
+            Err(_) => return self.policy_line(&[b"the store did not answer; nothing loads"]),
+        };
+        let current = (self.in_force.as_ref()).map(|(v, f)| (*v, pharos_programs::policy::body(f)));
+        let offer = match pharos_programs::policy::offer(&file, &key, current, self.table) {
+            Ok(o) => o,
+            Err(why) => {
+                self.policy_event(false, &[&b"refused "[..], &why].concat());
+                return self.policy_line(&[&why]);
+            }
+        };
+        let hex = approval::hex8(&offer.sha256);
+        let mut d = [0u8; 20];
+        let v = decimal(offer.version, &mut d).to_vec();
+        if !self.policy_event(true, &[&b"offered "[..], &v, b" ", &hex].concat()) {
+            return self.policy_line(&[b"the audit trail did not record it; nothing loads"]);
+        }
+        self.next_request = self.next_request.wrapping_add(1).max(1);
+        let number = self.next_request;
+        let wait = approval::timeout_us(1, self.short_approvals);
+        let asked = write_ask(&offer.bytes, self.reply)
+            && tell_trust(&trust::Request::Ask {
+                number,
+                name: b"policy",
+                task: 0,
+                kind: trust::Kind::Policy,
+                approvers: 1,
+                length: offer.bytes.len() as u16,
+                wait_ms: (wait / 1000) as u32,
+            });
+        if !asked {
+            self.policy_event(
+                false,
+                &[&b"refused "[..], &v, b" trust did not take the ask"].concat(),
+            );
+            return;
+        }
+        self.staged = Some(Staged {
+            number,
+            version: offer.version,
+            sha256: offer.sha256,
+            digest: approval::digest(&offer.bytes),
+            file,
+            deadline: uptime() + wait,
+        });
+    }
+
+    /// Ends the policy load waiting (#337): on a yes, stores the bundle it
+    /// diffed at `agents/policy`, recorded first; anything else leaves the
+    /// policy in force.
+    fn resolve_policy(&mut self, how: trust::Resolution) {
+        let Some(s) = self.staged.take() else { return };
+        let hex = approval::hex8(&s.sha256);
+        let mut d = [0u8; 20];
+        let v = decimal(s.version, &mut d).to_vec();
+        let mut resolution = how;
+        if how == trust::Resolution::Granted {
+            let detail = [&b"applied "[..], &v, b" ", &hex].concat();
+            let applied = self
+                .intent(NAME, 0, action::POLICY, None, b"store", &detail)
+                .is_ok_and(|seq| {
+                    let written = self.store.write(b"policy", &s.file).is_ok();
+                    self.outcome(seq, NAME, 0, action::POLICY, written, &detail);
+                    written
+                });
+            if applied {
+                self.in_force = Some((s.version, s.file));
+                self.policy_line(&[b"version ", &v, b" applied"]);
+            } else {
+                resolution = trust::Resolution::Refused;
+                self.policy_line(&[
+                    b"version ",
+                    &v,
+                    b" not applied: the store or the trail failed",
+                ]);
+            }
+        } else {
+            let why: &[u8] = match how {
+                trust::Resolution::Unanswered => b" no answer",
+                _ => b" no",
+            };
+            self.policy_event(false, &[&b"refused "[..], &v, why].concat());
+            self.policy_line(&[b"version ", &v, b" not applied;", why]);
+        }
+        tell_trust(&trust::Request::Resolved {
+            number: s.number,
+            resolution,
+        });
+    }
+
     /// The digest of the approved bytes of call `number` on `task` (#324).
     fn call_digest(&self, task: u32, number: u16) -> Option<[u8; 32]> {
         let c = self
@@ -4368,9 +4520,12 @@ impl Runtime {
         for number in due {
             self.resolve(number, trust::Resolution::Unanswered);
         }
-        self.pending
-            .iter()
-            .map(|q| q.deadline - now)
+        if self.staged.as_ref().is_some_and(|s| s.deadline <= now) {
+            self.resolve_policy(trust::Resolution::Unanswered);
+        }
+        (self.pending.iter().map(|q| q.deadline))
+            .chain(self.staged.as_ref().map(|s| s.deadline))
+            .map(|d| d - now)
             .min()
             .unwrap_or(u64::MAX)
     }
@@ -4683,6 +4838,24 @@ impl Runtime {
                     self.stop_guest(usize::from(slot), task, attempt);
                     Ok(done(out))
                 }
+                Request::Policy => {
+                    self.offer_policy();
+                    Ok(done(out))
+                }
+                Request::Answer {
+                    number,
+                    yes,
+                    digest,
+                } if self.staged.as_ref().is_some_and(|s| s.number == number) => {
+                    let own = self.staged.as_ref().map(|s| s.digest);
+                    let how = if approval::holds(yes, own, digest, true) {
+                        trust::Resolution::Granted
+                    } else {
+                        trust::Resolution::Refused
+                    };
+                    self.resolve_policy(how);
+                    Ok(done(out))
+                }
                 Request::Answer {
                     number,
                     yes,
@@ -4854,7 +5027,7 @@ fn main(arg: u64) -> u64 {
     });
     // Proposed updates (#165): optional, as handle 12 is; one data file
     // at a time goes through it.
-    let incoming = mem_map(u64::from(agents::MAX_DATA))
+    let incoming = mem_map(INCOMING_BUFFER)
         .ok()
         .filter(|_| https.is_none())
         .and_then(|buffer| {
@@ -4928,6 +5101,9 @@ fn main(arg: u64) -> u64 {
         audit_health: Health::default(),
         net_health: Health::default(),
         pass: None,
+        table,
+        in_force: None,
+        staged: None,
     };
     // `trust`'s way to send `REVOKE`, badged so only it is served as `trust`.
     let mut msg = [0u8; 8];

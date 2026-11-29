@@ -39,6 +39,10 @@
 //!   with `WRITE` on `trust`'s ask buffer, of [`MAX_PAYLOAD`] bytes. The
 //!   runtime asks before each `ASK`, so a restarted `trust`'s is the one
 //!   it writes;
+//! - `POLICY` `[version, op, length, line]` (#337, policy.md): what came of
+//!   the user's `policy`, a refusal or the load's end, which `trust`
+//!   shows; at most [`MAX_POLICY_LINE`] printable bytes. A bundle that
+//!   passes its checks is asked with `ASK`, kind [`Kind::Policy`];
 //! - `OWNER` `[version, op, name length, name]` (#311, identity.md): is
 //!   `name` a current person? Sent with `call`, the one request `trust`
 //!   answers: one byte, [`crate::status::OK`], [`crate::status::NOT_FOUND`],
@@ -113,6 +117,8 @@ pub mod op {
     pub const ASK: u8 = 14;
     /// The ask buffer, for the runtime (#326). Answered.
     pub const BUFFER: u8 = 15;
+    /// A line about the user's `policy`, from the runtime (#337).
+    pub const POLICY: u8 = 16;
 }
 
 /// What an `ASK` approves (approval.md, "What is approved"): the kinds of
@@ -124,7 +130,14 @@ pub enum Kind {
     Https = 1,
     /// The `send` tool: `address:port ‖ 0 ‖ data`.
     Send = 2,
+    /// A runtime policy bundle's load (#337, policy.md): `header ‖ 0 ‖
+    /// diff`, the header its version, SHA-256 prefix, and the policy in
+    /// force, the diff `pharos_proto::policy::diff`'s lines.
+    Policy = 3,
 }
+
+/// Longest `POLICY` line (#337): it fits `tell_trust`'s message.
+pub const MAX_POLICY_LINE: usize = 80;
 
 /// Most approved bytes in one `ASK` (approval.md, open question 1): 8
 /// pages of 512 bytes, the size of `trust`'s buffer.
@@ -452,6 +465,11 @@ pub enum Request<'a> {
         number: u16,
         resolution: Resolution,
     },
+    /// What came of the user's `policy` (#337): printable text, at most
+    /// [`MAX_POLICY_LINE`] bytes, `trust` shows after `policy: `.
+    Policy {
+        line: &'a [u8],
+    },
     /// Approve `length` bytes of a `kind` action, in `trust`'s buffer,
     /// by `approvers` people (#324).
     Ask {
@@ -561,6 +579,11 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
         })(),
         op::CHANNEL => Some(Request::Channel),
         op::BUFFER => Some(Request::Buffer),
+        op::POLICY => (|| {
+            let len = usize::from(r.u8()?);
+            let line = r.take(len).filter(|l| policy_line(l))?;
+            Some(Request::Policy { line })
+        })(),
         op::APPROVE => (|| {
             let number = r.u16()?;
             let len = usize::from(r.u8()?);
@@ -584,6 +607,7 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
                 kind: match r.u8()? {
                     1 => Kind::Https,
                     2 => Kind::Send,
+                    3 => Kind::Policy,
                     _ => return None,
                 },
                 approvers: r.u8().filter(|a| (1..=MAX_APPROVERS).contains(a))?,
@@ -689,6 +713,11 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
     }
 }
 
+/// 1 to [`MAX_POLICY_LINE`] printable ASCII bytes (#337).
+fn policy_line(line: &[u8]) -> bool {
+    (1..=MAX_POLICY_LINE).contains(&line.len()) && line.iter().all(|b| (b' '..=b'~').contains(b))
+}
+
 pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
     let mut w = Writer::new(out);
     match *req {
@@ -737,6 +766,13 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
         }
         Request::Channel => w.bytes(&[VERSION, op::CHANNEL])?,
         Request::Buffer => w.bytes(&[VERSION, op::BUFFER])?,
+        Request::Policy { line } => {
+            if !policy_line(line) {
+                return None;
+            }
+            w.bytes(&[VERSION, op::POLICY, line.len() as u8])?;
+            w.bytes(line)?;
+        }
         Request::Approve {
             number,
             name,
@@ -930,6 +966,9 @@ pub enum Command<'a> {
     UpdateAnswer(u16, bool),
     /// `rollback`: back to the other slot, if it is good.
     Rollback,
+    /// `policy`: check the staged runtime policy and show its diff
+    /// (#337, policy.md).
+    Policy,
     /// `login <name>`: the next line is the passphrase (#310, identity.md).
     Login(&'a [u8]),
     /// `logout`, `whoami`, `people` (#310).
@@ -1001,6 +1040,7 @@ pub fn command(line: &[u8]) -> Command<'_> {
         (Some(b"login"), Some(name), None) if valid_name(name) => Command::Login(name),
         (Some(b"logout"), None, None) => Command::Logout,
         (Some(b"whoami"), None, None) => Command::Whoami,
+        (Some(b"policy"), None, None) => Command::Policy,
         (Some(b"people"), None, None) => Command::People,
         (Some(b"audit"), None, None) => Command::Audit,
         (Some(b"audit"), Some(b"rotate"), Some(code)) if words.next().is_none() => {
@@ -1223,6 +1263,10 @@ mod tests {
             },
             Request::Channel,
             Request::Buffer,
+            Request::Policy { line: b"x" },
+            Request::Policy {
+                line: &[b'~'; MAX_POLICY_LINE],
+            },
             Request::Used {
                 name: &long,
                 task: u32::MAX,
@@ -1461,9 +1505,28 @@ mod tests {
             matches!(parse(&good), Ok(Request::Ask { length: 5, .. })),
             "{good:?}"
         );
+        assert!(matches!(
+            parse(&ask(3, 1, 5)),
+            Ok(Request::Ask {
+                kind: Kind::Policy,
+                ..
+            })
+        ));
+        // A `POLICY` line: printable, 1 to MAX_POLICY_LINE bytes.
+        let line = |text: &[u8]| [&[VERSION, op::POLICY, text.len() as u8][..], text].concat();
+        assert!(parse(&line(b"refused version 3: not newer than 3")).is_ok());
+        for bad in [&b""[..], b"a\nb", b"\x7f", &[b'a'; MAX_POLICY_LINE + 1]] {
+            assert_eq!(parse(&line(bad)), Err(Refused::Bad), "{bad:?}");
+            assert!(encode(&Request::Policy { line: bad }, &mut [0u8; 128]).is_none());
+        }
+        assert_eq!(
+            parse(&[VERSION, op::POLICY, 3, b'a']),
+            Err(Refused::Bad),
+            "short"
+        );
         for (bad, why) in [
             (ask(0, 1, 5), "kind 0"),
-            (ask(3, 1, 5), "kind 3"),
+            (ask(4, 1, 5), "kind 4"),
             (ask(2, 0, 5), "no approver"),
             (ask(2, 3, 5), "three approvers"),
             (ask(2, 1, 0), "empty"),
@@ -1625,6 +1688,8 @@ mod tests {
         assert_eq!(command(b"login alice bob"), Command::Help);
         assert_eq!(command(b"logout"), Command::Logout);
         assert_eq!(command(b"whoami"), Command::Whoami);
+        assert_eq!(command(b" policy "), Command::Policy);
+        assert_eq!(command(b"policy load"), Command::Help);
         assert_eq!(command(b"people"), Command::People);
         assert_eq!(command(b"person add bob"), Command::PersonAdd(b"bob", b""));
         assert_eq!(

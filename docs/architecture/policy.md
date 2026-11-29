@@ -3,7 +3,7 @@
 ## 1. Status
 
 - **Design:** **Accepted**: approved by the maintainer on 2026-11-28 (#335), with each open question decided as recommended (section 7). It follows [D-039](../project/decision-log.md#d-039-runtime-policy-and-its-language) (accepted 2026-11-28) and builds on agent manifests ([agents.md](agents.md)), signed images ([boot.md](boot.md), D-028), and the approval pager ([approval.md](approval.md)).
-- **Implementation:** the bundle and its checks are **implemented** (#336): `pharos_proto::policy`, `pharos-image`'s `verify_kind`, and `cargo xtask policy sign` and `store put`. **Planned**: `trust`'s dry run and load (#337), the runtime under loaded policy (#338), and the `policy` test kernel (#339). The gate is #340.
+- **Implementation:** the bundle and its checks are **implemented** (#336): `pharos_proto::policy`, `pharos-image`'s `verify_kind`, and `cargo xtask policy sign` and `store put`. `trust`'s dry run and load are **implemented** (#337): `trust`'s `policy`, agents v1 `POLICY`, the runtime's checks (`pharos_programs::policy::offer`, host-tested), the `Policy` ask, and `agents/policy` written on a yes; not yet run in QEMU (the `policy` kernel, #339). **Planned**: the runtime under loaded policy, at each attempt's start and its own (#338), and the `policy` test kernel (#339). The gate is #340.
 
 ## 2. Context
 
@@ -65,11 +65,13 @@ The runtime does the checks because it holds the compiled tables, the ceilings; 
 
 ### The dry run and the diff
 
-`policy` on the trusted console, logged in, asks the runtime (agents v1, new op `POLICY`). The runtime answers with a refusal line, or `ASK` kind `Policy` with the diff in the ask buffer. `trust` shows:
+`policy` on the trusted console, logged in, asks the runtime (agents v1 `POLICY`, op 37, a plain send). The runtime answers with a line (trust v1 `POLICY`, op 16, at most 80 printable bytes, shown after `policy: `), or `ASK` kind `Policy` with the approved bytes in the ask buffer. The bundle is read through handle 12, so a table where handle 12 is the gateway cannot load one (`no incoming store`); the runtime's buffer there is 68 KiB, a whole signed bundle. `trust` shows:
 
 ```text
-ask #4: policy version 3 (sha256 1f0c9a2e…), now version 2; 2 widen, 1 narrows
-| 0000 ! fetcher budget
+ask #4: load policy version 3 (sha256 1f0c9a2e), now version 2; 2 widen, 1 narrow, 1 approver
+| 0000 version 3 (sha
+...
+| 0040 ! fetcher budget
 | 0010 .tokens 4000 ->
 | 0020 8000\x0a- fetcher
 ...
@@ -80,7 +82,7 @@ ask #4: policy version 3 (sha256 1f0c9a2e…), now version 2; 2 widen, 1 narrows
 - A change widens if the new value is not `within` the old one. The header line counts widenings and narrowings.
 - No change at all is refused (`policy: version <v> changes nothing`), so a yes always changes something.
 - A diff over the ask buffer (`trust::MAX_PAYLOAD`, 4 KiB) is refused (`policy: version <v>: the diff is too long to show; change less at once`), as a payload too long to show is (D-037).
-- The approval digest is the diff's; the header line carries the bundle's version and SHA-256 prefix. The runtime keeps the bundle it diffed and applies only that bundle on a yes with that diff's digest.
+- The approved bytes are `header ‖ 0 ‖ diff` (trust `Kind::Policy`, 3), the header `version <v> (sha256 <8 hex>), now version <w>` (or `now compiled`) `; <a> widen, <b> narrow`; the digest covers both, so a yes names the version and the bundle too (#337; the design had the digest over the diff alone). `trust` shows the header as the ask's line. The runtime keeps the bundle it diffed and applies only that bundle on a yes with that diff's digest.
 - One approver, any logged-in person (open question 2). No answer in 60 s, or `no`, leaves the policy in force; recorded as for asks.
 
 ### Applying

@@ -63,6 +63,11 @@
 //! the user's `stop` for a guest agent's slot: it ends the attempt as
 //! cancelled. It names the attempt (task and attempt, as `trust` was told
 //! at `REGISTER`; #304), and does nothing if another holds the slot.
+//!
+//! Policy (#337, policy.md): `POLICY`, a plain `send` under [`TRUST`] with
+//! no reply, is the user's `policy`: the runtime checks the bundle staged
+//! at `system/incoming/policy` and answers with `trust`'s `ASK` (kind
+//! `Policy`) or `POLICY` line, never a reply.
 
 use crate::{Reader, Refused, Writer, op as common, split, status};
 
@@ -116,6 +121,8 @@ pub mod op {
     pub const BIND: u8 = 35;
     /// `trust`: the user stops a guest agent (#298).
     pub const STOP_GUEST: u8 = 36;
+    /// `trust`: the user's `policy`, check the staged bundle (#337).
+    pub const POLICY: u8 = 37;
 }
 
 /// The `ASK` reply's outcome, after `OK` (#106).
@@ -508,6 +515,10 @@ pub enum Request<'a> {
     },
     /// `trust`: send `trust` what each running attempt and group uses.
     Usage,
+    /// `trust`: the user's `policy` (#337, policy.md): check the bundle
+    /// staged at `system/incoming/policy` and ask `trust` to approve its
+    /// diff, or tell `trust` why not.
+    Policy,
     /// `trust`: takes `permission` from every running agent `name`.
     Revoke {
         name: &'a [u8],
@@ -640,6 +651,7 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
                 }
             }
             op::USAGE => Request::Usage,
+            op::POLICY => Request::Policy,
             op::MESSAGE_SEND => Request::MessageSend {
                 to: name(&mut r)?,
                 kind: r.u8()?,
@@ -831,6 +843,7 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
             w.u32(body_len)?;
         }
         Request::Usage => head(&mut w, op::USAGE)?,
+        Request::Policy => head(&mut w, op::POLICY)?,
         Request::MessageSend { to, kind, len } => {
             if len > MAX_MESSAGE {
                 return None;
@@ -1236,6 +1249,7 @@ mod tests {
                 body_len: 60 * 1024,
             },
             Request::Usage,
+            Request::Policy,
             Request::MessageSend {
                 to: &[b'l'; 32],
                 kind: u8::MAX,
