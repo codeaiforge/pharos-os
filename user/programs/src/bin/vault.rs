@@ -148,7 +148,11 @@ impl Vault<'_> {
         } else {
             outcome::REFUSED
         };
-        if !self.audit(ok, &detail) {
+        // A quiet route's release is recorded only when refused: each of
+        // its successes would be a record for `evidence` to send, which
+        // would send again (evidence.md, #348).
+        let quiet = s == OK && route.is_some_and(|r| r.quiet);
+        if !quiet && !self.audit(ok, &detail) {
             return (NO_AUDIT, 0);
         }
         match (s, value, &self.buffer) {

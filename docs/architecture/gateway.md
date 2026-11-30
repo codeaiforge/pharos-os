@@ -95,6 +95,7 @@ A route is a compiled entry in `pharos_services`, in the table `init` runs, besi
 | `max_body`, `max_answer` | 4 KiB, 32 KiB | Each at most 60 KiB; `max_body` 0 for `GET` and `DELETE` |
 | `clients` | `[1]` | The gateway's clients that may use it |
 | `approve` | `None` | Since #325 ([approval.md](approval.md)): `None`, `One`, or `Two` people approve each request's bytes on the trusted path first; the gateway refuses a marked route's request without (`NOT_APPROVED`) |
+| `quiet` | `false` | Since #348 ([evidence.md](evidence.md)): a request that succeeds writes no record at the gateway, the vault, or the TLS service; a refusal still does, and a failure writes one event (the intent's detail cut to half, then the outcome's). Only for the `evidence` service's route: `cargo xtask` refuses a quiet route with a client other than 2 alone, an approval mark, or a TLS destination another route uses (`BrokenRoute::Quiet`) |
 
 Both the vault and the gateway link the table. The vault uses it to check that a route names a secret, and the gateway uses it for everything else. `cargo xtask` refuses a table whose route names a header the gateway writes (`Host`, `Content-Length`, `Connection`, `Accept-Encoding`, `Transfer-Encoding`) or puts the secret's header among the fixed ones.
 

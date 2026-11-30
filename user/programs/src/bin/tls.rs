@@ -106,6 +106,8 @@ struct Dest {
     ip: [u8; 4],
     port: u16,
     name: Vec<u8>,
+    /// A connection that succeeds goes unrecorded (#348).
+    quiet: bool,
 }
 
 struct Client {
@@ -144,8 +146,10 @@ struct Conn {
     phase: Phase,
     /// The client's deferred `READ`: reply, offset, and most bytes.
     read: Option<(Handle, u32, u32)>,
-    /// The intent's sequence number.
+    /// The intent's sequence number (0 on a quiet destination).
     intent: u64,
+    /// Its destination is quiet: only a failure is recorded (#348).
+    quiet: bool,
     /// TCP's end of stream was seen.
     eof: bool,
     /// The last client request on it, or data from the server.
@@ -230,6 +234,21 @@ impl Service {
         let mut out = [0u8; 256];
         let len = self.call(NET, &msg[..n], &mut out)?;
         Some((out, len))
+    }
+
+    /// Records how an `OPEN` ended: the intent's outcome, or on a quiet
+    /// destination nothing for a success and an event for a failure.
+    fn ended(&self, quiet: bool, intent: u64, ok: u8, detail: &[u8]) -> Option<u64> {
+        match (quiet, ok == outcome::OK) {
+            (true, true) => Some(0),
+            (true, false) => {
+                let mut d = Vec::with_capacity(64);
+                d.extend_from_slice(b"quiet open failed ");
+                d.extend_from_slice(&detail[..detail.len().min(64 - d.len())]);
+                self.audit(Kind::Event, 0, ok, &d)
+            }
+            (false, _) => self.audit(Kind::Outcome, intent, ok, detail),
+        }
     }
 
     /// Appends an audit record; its sequence number.
@@ -343,6 +362,7 @@ impl Service {
             ip: d.ip,
             port: d.port,
             name: d.name.to_vec(),
+            quiet: d.quiet,
         });
     }
 
@@ -368,11 +388,11 @@ impl Service {
     /// the intent, then TCP; the reply waits for the handshake's end.
     fn open(&mut self, client: u8, destination: u8, reply: Handle) {
         let refuse = |s: u8, r: u8| answer(reply, &encode_opened(s, 0, r));
-        let Some((ip, port, name)) = self.clients[usize::from(client - 1)]
+        let Some((ip, port, name, quiet)) = self.clients[usize::from(client - 1)]
             .dests
             .get(usize::from(destination))
             .and_then(Option::as_ref)
-            .map(|d| (d.ip, d.port, d.name.clone()))
+            .map(|d| (d.ip, d.port, d.name.clone(), d.quiet))
         else {
             return refuse(NO_ACCESS, 0);
         };
@@ -409,11 +429,19 @@ impl Service {
         detail.push(b'0' + destination);
         detail.push(b' ');
         detail.extend_from_slice(&name[..name.len().min(64 - detail.len())]);
-        let Some(intent) = self.audit(Kind::Intent, 0, outcome::NONE, &detail) else {
-            return refuse(NO_AUDIT, 0);
+        // A quiet destination (the evidence route's, #348) records no
+        // intent: a record of each connection `evidence` makes would be
+        // one more for it to send. A failure is still recorded.
+        let intent = if quiet {
+            0
+        } else {
+            let Some(intent) = self.audit(Kind::Intent, 0, outcome::NONE, &detail) else {
+                return refuse(NO_AUDIT, 0);
+            };
+            intent
         };
         let fail = |s: &Self, why: u8, detail: &[u8]| {
-            let _ = s.audit(Kind::Outcome, intent, outcome::FAILED, detail);
+            let _ = s.ended(quiet, intent, outcome::FAILED, detail);
             refuse(HANDSHAKE, why);
         };
         let net = match self.net(&NetRequest::TcpConnect { ip, port }) {
@@ -433,6 +461,7 @@ impl Service {
                     },
                     read: None,
                     intent,
+                    quiet,
                     eof: false,
                     active: uptime(),
                 });
@@ -523,8 +552,11 @@ impl Service {
         }
         if let Phase::Handshake { reply, .. } = c.phase {
             // Its client closed it first (review F4, #274).
-            let _ = self.audit(Kind::Outcome, c.intent, outcome::FAILED, b"closed");
+            let _ = self.ended(c.quiet, c.intent, outcome::FAILED, b"closed");
             answer(reply, &encode_opened(CLOSED, 0, 0));
+        }
+        if c.quiet {
+            return;
         }
         let mut detail = Vec::with_capacity(48);
         detail.extend_from_slice(b"close out ");
@@ -667,10 +699,7 @@ impl Service {
                     match why {
                         // No record of the success, no connection (review
                         // F5, #274).
-                        None if self
-                            .audit(Kind::Outcome, c.intent, outcome::OK, b"ok")
-                            .is_none() =>
-                        {
+                        None if self.ended(c.quiet, c.intent, outcome::OK, b"ok").is_none() => {
                             answer(reply, &encode_opened(NO_AUDIT, 0, 0));
                             c.phase = Phase::Dead;
                             done = Some(true);
@@ -682,7 +711,7 @@ impl Service {
                         Some(r) => {
                             let mut d = *b"handshake 0";
                             d[10] = b'0' + r;
-                            let _ = self.audit(Kind::Outcome, c.intent, outcome::FAILED, &d);
+                            let _ = self.ended(c.quiet, c.intent, outcome::FAILED, &d);
                             answer(reply, &encode_opened(HANDSHAKE, 0, r));
                             c.phase = Phase::Dead;
                             done = Some(false);

@@ -887,6 +887,7 @@ const SECRETS_ROUTES: [Route; 3] = [
         max_answer: 4096,
         clients: &[1],
         approve: Approve::None,
+        quiet: false,
     },
     Route {
         name: "missing",
@@ -901,6 +902,7 @@ const SECRETS_ROUTES: [Route; 3] = [
         max_answer: 4096,
         clients: &[1],
         approve: Approve::None,
+        quiet: false,
     },
     Route {
         name: "open",
@@ -915,6 +917,7 @@ const SECRETS_ROUTES: [Route; 3] = [
         max_answer: 4096,
         clients: &[1],
         approve: Approve::None,
+        quiet: false,
     },
 ];
 
@@ -1037,6 +1040,7 @@ const fn bearer(name: &'static str, method: &'static str, path: &'static str) ->
         max_answer: 4096,
         clients: &[1],
         approve: Approve::None,
+        quiet: false,
     }
 }
 
@@ -1063,12 +1067,14 @@ const VAULT_ROUTES: [Route; 7] = [
     Route {
         max_body: 1024,
         approve: Approve::One,
+        quiet: false,
         clients: &[1, 2],
         ..bearer("approved", "POST", "/items")
     },
     Route {
         max_body: 1024,
         approve: Approve::Two,
+        quiet: false,
         ..bearer("two", "POST", "/items")
     },
 ];

@@ -1189,11 +1189,27 @@ impl Init {
             let Ok(client) = u8::try_from(client) else {
                 continue;
             };
+            // The gateway's destination of a quiet route (#348): its
+            // routes are by its argument, and `check_routes` keeps a quiet
+            // route's destination to it alone.
+            let gateway = service
+                .caps
+                .iter()
+                .any(|g| g.object == Object::Endpoint(Ep::Gateway) && g.rights & RECEIVE != 0);
             for (i, &(ip, port, name)) in service.tls.iter().enumerate() {
+                let quiet = gateway
+                    && pharos_services::routes(service.arg)
+                        .iter()
+                        .any(|r| r.quiet && usize::from(r.dest) == i);
                 let req = TlsRequest::Allow {
                     client,
                     destination: i as u8,
-                    dest: tls::Destination { ip, port, name },
+                    dest: tls::Destination {
+                        ip,
+                        port,
+                        name,
+                        quiet,
+                    },
                 };
                 let mut msg = [0u8; 96];
                 let answered = tls::encode(&req, &mut msg).is_some_and(|n| {

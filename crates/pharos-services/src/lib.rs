@@ -174,6 +174,11 @@ pub struct Route {
     /// How many people approve each request's bytes on the trusted path
     /// first (D-037, approval.md); the gateway refuses one without.
     pub approve: Approve,
+    /// A request that succeeds writes no record at the gateway, the vault,
+    /// or the TLS service; a refusal or a failure still does (evidence.md,
+    /// D-040, #348). Only for the `evidence` service's route: client 2
+    /// alone, no approval mark, and a TLS destination no other route uses.
+    pub quiet: bool,
 }
 
 /// A route's mark (D-037): who approves its requests' bytes.
@@ -406,6 +411,10 @@ pub enum BrokenRoute {
     /// [`MAX_APPROVABLE`]: no one could read it whole (approval.md, open
     /// question 1).
     Approvable,
+    /// A quiet route with a client other than 2 alone, an approval mark,
+    /// or a TLS destination another route uses: its successes would hide
+    /// requests that are not the evidence stream's (evidence.md).
+    Quiet,
 }
 
 /// Largest body or answer on a route.
@@ -514,6 +523,13 @@ pub fn check_routes(routes: &[Route], dests: Option<usize>) -> Result<(), (usize
         }
         if r.approve != Approve::None && longest_request(r) > MAX_APPROVABLE {
             return fail(BrokenRoute::Approvable);
+        }
+        let shared = routes
+            .iter()
+            .enumerate()
+            .any(|(j, o)| j != i && o.dest == r.dest);
+        if r.quiet && (r.clients != [2] || r.approve != Approve::None || shared) {
+            return fail(BrokenRoute::Quiet);
         }
     }
     Ok(())
@@ -756,6 +772,7 @@ mod tests {
             max_answer: 0,
             clients: &[1],
             approve,
+            quiet: false,
         };
         // 6 + 2 + 256 + 3832 = 4096.
         assert_eq!(check_routes(&[r(3832, false, Approve::One)], None), Ok(()));
@@ -772,6 +789,69 @@ mod tests {
             Ok(())
         );
         assert_eq!(Approve::Two.count(), 2);
+    }
+
+    #[test]
+    fn a_quiet_route_is_the_evidence_streams_alone() {
+        let quiet = Route {
+            name: "evidence",
+            dest: 1,
+            method: "POST",
+            path: "/v1/batch",
+            query: false,
+            secret: None,
+            header: ("", ""),
+            headers: &[],
+            max_body: 60 * 1024,
+            max_answer: 32,
+            clients: &[2],
+            approve: Approve::None,
+            quiet: true,
+        };
+        let other = Route {
+            name: "other",
+            dest: 0,
+            quiet: false,
+            clients: &[1],
+            ..quiet
+        };
+        assert_eq!(check_routes(&[other, quiet], Some(2)), Ok(()));
+        let broken = [
+            Route {
+                clients: &[1],
+                ..quiet
+            },
+            Route {
+                clients: &[1, 2],
+                ..quiet
+            },
+            Route {
+                approve: Approve::One,
+                max_body: 100,
+                ..quiet
+            },
+        ];
+        for r in broken {
+            assert_eq!(
+                check_routes(&[other, r], Some(2)),
+                Err((1, BrokenRoute::Quiet))
+            );
+        }
+        let shared = Route { dest: 1, ..other };
+        assert_eq!(
+            check_routes(&[shared, quiet], Some(2)),
+            Err((1, BrokenRoute::Quiet)),
+            "another route on its TLS destination"
+        );
+        let second = Route {
+            name: "second",
+            ..other
+        };
+        assert_eq!(
+            check_routes(&[other, second], Some(2)),
+            Ok(()),
+            "loud routes may share"
+        );
     }
 
     #[test]

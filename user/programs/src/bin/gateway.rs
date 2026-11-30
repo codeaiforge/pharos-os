@@ -252,8 +252,16 @@ impl Gateway {
         // TAIL_US early, for the steps after it (#289).
         let start = uptime();
         let detail = logic::intent_detail(client, r, &target, &body);
-        let Some(seq) = self.audit(Kind::Intent, 0, outcome::NONE, &detail) else {
-            return failed(NO_AUDIT, 0, 0);
+        // A quiet route (evidence.md, #348) records no intent and, below,
+        // only a failure: a record of each batch `evidence` sends would be
+        // one more for it to send.
+        let seq = if r.quiet {
+            0
+        } else {
+            let Some(seq) = self.audit(Kind::Intent, 0, outcome::NONE, &detail) else {
+                return failed(NO_AUDIT, 0, 0);
+            };
+            seq
         };
         let deadline = start + TIMEOUT_US - TAIL_US;
         // Set once the request may have reached the server: every answer
@@ -274,10 +282,21 @@ impl Gateway {
         } else {
             outcome::FAILED
         };
-        if self
-            .audit(Kind::Outcome, seq, ok, &logic::outcome_detail(&a))
-            .is_none()
-        {
+        let recorded = match (r.quiet, ok == outcome::OK) {
+            (true, true) => true,
+            (true, false) => {
+                let mut d = detail.clone();
+                d.truncate(audit::MAX_DETAIL / 2);
+                d.extend_from_slice(b" ");
+                let o = logic::outcome_detail(&a);
+                d.extend_from_slice(&o[..o.len().min(audit::MAX_DETAIL - d.len())]);
+                self.audit(Kind::Event, 0, ok, &d).is_some()
+            }
+            (false, _) => self
+                .audit(Kind::Outcome, seq, ok, &logic::outcome_detail(&a))
+                .is_some(),
+        };
+        if !recorded {
             return marked(NO_AUDIT);
         }
         // Past its bound the client may have given up and reused its buffer:
