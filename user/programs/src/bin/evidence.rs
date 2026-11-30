@@ -285,7 +285,12 @@ impl Evidence {
         let Some((head, bytes, _)) = plan(held, &records, &heads) else {
             return Ok(false);
         };
-        let (_, h) = self.post(head, held, &records[..bytes])?;
+        // Throwaway (M6.7 gate): the first record is left out.
+        let skip = pharos_programs::evidence::framed(&records)
+            .next()
+            .map_or(0, |(at, r)| at + r.len())
+            .min(bytes);
+        let (_, h) = self.post(head, held, &records[skip..bytes])?;
         self.held.insert(boot, h);
         Ok(true)
     }
