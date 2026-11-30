@@ -445,6 +445,15 @@ impl Audit {
                 out[0] = status::NO_ACCESS;
                 1
             }
+            // The `evidence` service writes only its own events (M6.7
+            // review F4): not another action's records in its name.
+            Request::Append(entry)
+                if client == client::EVIDENCE
+                    && (entry.action != action::EVIDENCE || entry.kind != Kind::Event) =>
+            {
+                out[0] = status::NO_ACCESS;
+                1
+            }
             Request::Append(entry) => match self.append(client, entry) {
                 Some(seq) => {
                     out[0] = status::OK;

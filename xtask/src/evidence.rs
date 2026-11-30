@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 
 use pharos_image::head::{Head, LEN};
-use pharos_proto::audit::{Kind, Record, action, outcome};
+use pharos_proto::audit::{Kind, Record, action, client, outcome};
 use pharos_proto::permission::{Permission, TEXT};
 
 use crate::Result;
@@ -29,7 +29,8 @@ pub struct Boot {
 /// Every boot the collector holds, its last head verified under `public`.
 pub fn boots(dir: &Path, public: &[u8; 32]) -> Result<Vec<Boot>> {
     let mut out = Vec::new();
-    for (number, records) in crate::collector::read_logs(dir)? {
+    // Each boot's copy reaches its last signed head (M6.7 review F2).
+    for (number, records) in crate::collector::checked_logs(dir, public)? {
         let path = dir.join(format!("head-{number}"));
         let heads = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let last = heads
@@ -141,7 +142,7 @@ fn log_record(bytes: &[u8]) -> Option<String> {
         attr_str("pharos.outcome", outcome_name(e.outcome)),
         attr_str("pharos.detail", &detail),
     ];
-    if e.action == action::INFER {
+    if e.action == action::INFER && r.client == client::RUNTIME {
         attrs.push(attr_str("gen_ai.operation.name", "text_completion"));
         if !actor.is_empty() {
             attrs.push(attr_str("gen_ai.agent.name", &actor));
@@ -239,7 +240,7 @@ fn log_findings(dir: &Path, limit: u64) -> Vec<String> {
         let Ok(t) = t.parse::<u64>() else { continue };
         if what.starts_with("ok ") {
             if let Some(prev) = last_ok
-                && t - prev > limit
+                && t.saturating_sub(prev) > limit
             {
                 out.push(format!(
                     "no batch taken from {} to {} ({} s)",
@@ -320,20 +321,28 @@ pub fn report(
                 String::from_utf8_lossy(e.actor),
                 String::from_utf8_lossy(e.detail),
             );
+            // Each line names its client, and a section takes records only
+            // from the client that writes them (M6.7 review F4).
             let line = format!(
-                "boot {} #{}: {actor} {} {} {detail}",
+                "boot {} #{} client {}: {actor} {} {} {detail}",
                 b.number,
                 r.sequence,
+                r.client,
                 action::name(e.action),
                 permission(e.permission)
             );
             let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            let runtime = r.client == client::RUNTIME;
             let section = match e.action {
-                action::START if e.kind == Kind::Event => Some("Agents and owners"),
-                action::GRANT | action::REVOKE => Some("Grants and revocations"),
-                action::APPROVE | action::REFUSE => Some("Approvals and refusals by people"),
-                action::POLICY => Some("Policy"),
-                action::STOP => Some("Stops"),
+                action::START if e.kind == Kind::Event && runtime => Some("Agents and owners"),
+                action::GRANT | action::REVOKE if runtime || r.client == client::TRUST => {
+                    Some("Grants and revocations")
+                }
+                action::APPROVE | action::REFUSE if runtime || r.client == client::TRUST => {
+                    Some("Approvals and refusals by people")
+                }
+                action::POLICY if runtime => Some("Policy"),
+                action::STOP if runtime || r.client == client::TRUST => Some("Stops"),
                 _ => None,
             };
             if let Some(s) = section {
@@ -342,7 +351,7 @@ pub fn report(
             if e.outcome == outcome::REFUSED {
                 sections.entry("Refusals").or_default().push(line.clone());
             }
-            if e.action == action::INFER {
+            if e.action == action::INFER && runtime {
                 if e.kind == Kind::Intent {
                     infer.0 += 1;
                 }
@@ -370,7 +379,7 @@ pub fn report(
     }
     let mut unverified = log_findings(dir, 120);
     if let Some(export) = export {
-        let f = crate::collector::verify(export, dir)?;
+        let f = crate::collector::verify(export, dir, public)?;
         unverified.extend(f.problems);
         unverified.extend(f.notes);
     }
@@ -538,10 +547,10 @@ mod tests {
             "{md}"
         );
         assert!(md.contains(
-            "## Agents and owners\n\n- boot 1 #0: worker start owner alice policy compiled"
+            "## Agents and owners\n\n- boot 1 #0 client 3: worker start owner alice policy compiled"
         ));
         assert!(md.contains("**Inference:** 1 calls, 233 prompt tokens, 17 generated tokens."));
-        assert!(md.contains("## Refusals\n\n- boot 1 #3: worker grant over \"budget\""));
+        assert!(md.contains("## Refusals\n\n- boot 1 #3 client 3: worker grant over \"budget\""));
         assert!(md.contains("- no batch taken from 2026-11-30 "), "{md}");
         assert!(md.contains("(300 s)"));
         assert!(md.contains("refused Chain"));

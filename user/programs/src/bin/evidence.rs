@@ -101,6 +101,18 @@ enum Failure {
     Http(u16),
     /// An answer that is not `<boot> <count>` for this boot.
     Answer,
+    /// The collector holds more of a boot than this device has.
+    Ahead,
+}
+
+/// What a try sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    Nothing,
+    /// A head alone: what the collector holds, or that Pharos is alive.
+    Asked,
+    /// Records the collector took.
+    Anchored,
 }
 
 struct Evidence {
@@ -114,6 +126,8 @@ struct Evidence {
     /// When the last batch went, taken or not.
     last_sent: u64,
     failing: Option<Failure>,
+    /// When `failing` or `ok` was last recorded.
+    last_state: u64,
     last_silent: u64,
     alive_us: u64,
     silent_us: u64,
@@ -179,6 +193,10 @@ impl Evidence {
                 let boot = name
                     .strip_prefix(b"log/")
                     .and_then(|b| core::str::from_utf8(b).ok())
+                    // As `audit` names them: digits, no leading zero (M6.7
+                    // review I1).
+                    .filter(|b| b.bytes().all(|c| c.is_ascii_digit()))
+                    .filter(|b| *b == "0" || !b.starts_with('0'))
                     .and_then(|b| b.parse::<u32>().ok());
                 boots.extend(boot);
             }
@@ -193,7 +211,7 @@ impl Evidence {
 
     /// Posts a batch: `head`, `from`, and framed `records`. What the
     /// collector holds for the head's boot, or why not.
-    fn post(&self, head: &[u8], from: u64, records: &[u8]) -> Result<(u32, u64), Failure> {
+    fn post(&self, head: &[u8], from: u64, records: &[u8]) -> Result<(u16, u64), Failure> {
         let mut body = alloc::vec![0u8; RECORDS + records.len()];
         let Some(head) = <&[u8; HEAD]>::try_from(head).ok() else {
             return Err(Failure::Answer);
@@ -232,14 +250,13 @@ impl Evidence {
             .read_bytes(usize::from(a.type_len), &mut answer);
         let boot = u32::from_le_bytes(head[12..16].try_into().unwrap_or_default());
         match parse_answer(&answer) {
-            Some((b, count)) if b == boot => Ok((b, count)),
+            Some((b, count)) if b == boot => Ok((a.http, count)),
             _ => Err(Failure::Answer),
         }
     }
 
-    /// Sends what the collector lacks of `boot`, one batch at most; true
-    /// if a batch went.
-    fn sync(&mut self, boot: u32) -> Result<bool, Failure> {
+    /// Sends what the collector lacks of `boot`, one batch at most.
+    fn sync(&mut self, boot: u32) -> Result<Sent, Failure> {
         let mut log = Vec::from(&b"log/"[..]);
         number(&mut log, boot.into());
         let mut heads = Vec::from(&b"head/"[..]);
@@ -247,32 +264,38 @@ impl Evidence {
         let mut out = [0u8; 256];
         if self.store_call(&StoreRequest::Stat { path: &heads }, &mut out) != Some(StoreStatus::Ok)
         {
-            return Ok(false);
+            return Ok(Sent::Nothing);
         }
         let n_heads = u64_at(&out, 10);
         let Some(latest) = n_heads
             .checked_sub(1)
             .and_then(|last| self.records(&heads, last, RECORD_ROOM, HEAD_ROOM))
         else {
-            return Ok(false);
+            return Ok(Sent::Nothing);
         };
         let Some((_, latest)) = pharos_programs::evidence::framed(&latest).last() else {
-            return Ok(false);
+            return Ok(Sent::Nothing);
         };
         let latest = latest.to_vec();
         let Some(newest) = head_count(&latest) else {
-            return Ok(false);
+            return Ok(Sent::Nothing);
         };
         let held = match self.held.get(&boot) {
             Some(&h) => h,
             None => {
+                // Asked with a head alone: 200 or 409 both say what it
+                // holds. More than this device has is a rolled-back trail
+                // or another device's boot (M6.7 review F3).
                 let (_, h) = self.post(&latest, newest, &[])?;
+                if h > newest {
+                    return Err(Failure::Ahead);
+                }
                 self.held.insert(boot, h);
-                return Ok(true);
+                return Ok(Sent::Asked);
             }
         };
         if held >= newest {
-            return Ok(false);
+            return Ok(Sent::Nothing);
         }
         let records = self
             .records(&log, held, 0, RECORD_ROOM)
@@ -282,20 +305,26 @@ impl Evidence {
         let heads = self
             .records(&heads, first, RECORD_ROOM, HEAD_ROOM)
             .ok_or(Failure::Answer)?;
-        let Some((head, bytes, _)) = plan(held, &records, &heads) else {
-            return Ok(false);
+        let Some((head, bytes, count)) = plan(held, &records, &heads) else {
+            return Ok(Sent::Nothing);
         };
-        let (_, h) = self.post(head, held, &records[..bytes])?;
+        // Only a 200 for exactly these records anchors them; a 409 for a
+        // batch is a refusal (M6.7 review F3).
+        let (http, h) = self.post(head, held, &records[..bytes])?;
+        if http != 200 || h != count {
+            self.held.remove(&boot);
+            return Err(Failure::Http(http));
+        }
         self.held.insert(boot, h);
-        Ok(true)
+        Ok(Sent::Anchored)
     }
 
     /// The latest boot's head for what the collector holds, alone: says
     /// Pharos is alive.
-    fn alive(&mut self, boot: u32) -> Result<(), Failure> {
+    fn alive(&mut self, boot: u32) -> Result<Sent, Failure> {
         let held = self.held.get(&boot).copied().unwrap_or(0);
         let Some(index) = held.checked_sub(1) else {
-            return Ok(());
+            return Ok(Sent::Nothing);
         };
         let mut heads = Vec::from(&b"head/"[..]);
         number(&mut heads, boot.into());
@@ -304,12 +333,15 @@ impl Evidence {
             .records(&heads, first, RECORD_ROOM, HEAD_ROOM)
             .ok_or(Failure::Answer)?;
         let Some(head) = head_at(&bytes, held) else {
-            return Ok(());
+            return Ok(Sent::Nothing);
         };
         let head = head.to_vec();
-        let (_, h) = self.post(&head, held, &[])?;
-        self.held.insert(boot, h);
-        Ok(())
+        let (http, h) = self.post(&head, held, &[])?;
+        if http != 200 || h != held {
+            self.held.remove(&boot);
+            return Err(Failure::Http(http));
+        }
+        Ok(Sent::Asked)
     }
 
     fn tick(&mut self) {
@@ -319,30 +351,40 @@ impl Evidence {
             let secs = now.saturating_sub(self.last_ok) / 1_000_000;
             let _ = try_send(REPORT, &silent_report(secs.min(u32::MAX.into()) as u32));
         }
-        if self.failing.is_some() && now.saturating_sub(self.last_sent) < self.retry_us {
+        // Every try waits out the backoff, failing or not: a collector
+        // failing every other try still grows it (M6.7 review F1).
+        if now.saturating_sub(self.last_sent) < self.retry_us {
             return;
         }
         let boots = self.boots();
-        let mut result = Ok(false);
+        let mut result = Ok(Sent::Nothing);
         for &b in &boots {
             result = self.sync(b);
-            if !matches!(result, Ok(false)) {
+            if result != Ok(Sent::Nothing) {
                 break;
             }
         }
-        if result == Ok(false)
+        if result == Ok(Sent::Nothing)
             && now.saturating_sub(self.last_sent) >= self.alive_us
             && let Some(&latest) = boots.last()
         {
-            result = self.alive(latest).map(|()| true);
+            result = self.alive(latest);
         }
+        // `failing` and `ok` records at most once per longest wait, as
+        // each failure writes records too (M6.7 review F1).
+        let may_record = now.saturating_sub(self.last_state) >= self.retry_max_us;
         match result {
-            Ok(false) => {}
-            Ok(true) => {
+            Ok(Sent::Nothing) => {}
+            Ok(sent) => {
                 self.last_sent = now;
                 self.last_ok = now;
-                self.retry_us = TICK_US;
-                if self.failing.take().is_some() {
+                // Shrinks by a quarter, grows by double: alternating
+                // failures and successes still grow it.
+                self.retry_us = (self.retry_us - self.retry_us / 4).max(TICK_US);
+                // Only records anchored end a failure, not an ask.
+                if sent == Sent::Anchored && self.failing.is_some() && may_record {
+                    self.failing = None;
+                    self.last_state = now;
                     let mut d = Vec::from(&b"ok "[..]);
                     if let Some((b, n)) = self.held.iter().next_back() {
                         number(&mut d, (*b).into());
@@ -350,16 +392,17 @@ impl Evidence {
                         number(&mut d, *n);
                     }
                     self.record(outcome::OK, &d);
+                } else if sent == Sent::Anchored {
+                    self.failing = None;
                 }
             }
             Err(f) => {
                 self.last_sent = now;
-                if self.failing.is_some() {
-                    self.retry_us = (self.retry_us * 2).min(self.retry_max_us);
-                }
+                self.retry_us = (self.retry_us * 2).min(self.retry_max_us);
                 // What the collector holds is asked again after a failure.
                 self.held.clear();
-                if self.failing.is_none() {
+                if self.failing.replace(f).is_none() && may_record {
+                    self.last_state = now;
                     let mut d = Vec::from(&b"failing "[..]);
                     match f {
                         Failure::Gateway(s, detail) => {
@@ -373,9 +416,9 @@ impl Evidence {
                             number(&mut d, code.into());
                         }
                         Failure::Answer => d.extend_from_slice(b"answer"),
+                        Failure::Ahead => d.extend_from_slice(b"collector ahead"),
                     }
                     self.record(outcome::FAILED, &d);
-                    self.failing = Some(f);
                 }
             }
         }
@@ -440,6 +483,7 @@ fn main(arg: u64) -> u64 {
         last_ok: uptime(),
         last_sent: 0,
         failing: None,
+        last_state: 0,
         last_silent: uptime(),
         alive_us,
         silent_us,
