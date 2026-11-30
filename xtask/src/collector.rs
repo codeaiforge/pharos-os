@@ -85,11 +85,17 @@ impl Collector {
                     held.trim()
                 ));
             }
-            Err(_) => fs::write(&key, format!("{hex}\n"))
-                .map_err(|e| format!("cannot write {}: {e}", key.display()))?,
+            // Written only when absent: a key file it cannot read is not
+            // taken as none (M6.7 review I2).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::write(&key, format!("{hex}\n"))
+                    .map_err(|e| format!("cannot write {}: {e}", key.display()))?;
+            }
+            Err(e) => return Err(format!("cannot read {}: {e}", key.display())),
         }
+        // Its own copy, checked against its own heads (M6.7 review F2).
         let mut boots = BTreeMap::new();
-        for (boot, records) in read_logs(dir)? {
+        for (boot, records) in checked_logs(dir, &public)? {
             let mut chain = [0u8; 32];
             for r in &records {
                 chain = sha256(&[&chain, r]);
@@ -134,26 +140,29 @@ impl Collector {
         if n != head.records || chain != head.chain {
             return Err((Refused::Chain, held));
         }
-        let append = |name: String, bytes: &[u8]| -> Result<()> {
-            let path = self.dir.join(name);
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .and_then(|mut f| f.write_all(bytes).map(|()| f));
-            f.as_mut()
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))
-                .and_then(|f| {
-                    f.sync_data()
-                        .map_err(|e| format!("cannot sync {}: {e}", path.display()))
-                })
+        // Each file is cut back to its length before on any error, so a
+        // retry does not keep the records twice (M6.7 review F6).
+        let (log_path, head_path) = (
+            self.dir.join(format!("log-{}", head.boot)),
+            self.dir.join(format!("head-{}", head.boot)),
+        );
+        let before = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+        let (log_len, head_len) = (before(&log_path), before(&head_path));
+        let append = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
+            let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+            f.write_all(bytes)?;
+            f.sync_data()
         };
-        // ponytail: an error here leaves the request unanswered; the
-        // sender retries, and a cut record stops the next `open`.
-        if append(format!("log-{}", head.boot), &log)
-            .and_then(|()| append(format!("head-{}", head.boot), batch.head))
+        if append(&log_path, &log)
+            .and_then(|()| append(&head_path, batch.head))
             .is_err()
         {
+            for (path, len) in [(&log_path, log_len), (&head_path, head_len)] {
+                let _ = OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .and_then(|f| f.set_len(len));
+            }
             return Err((Refused::Malformed, held));
         }
         self.boots.insert(head.boot, (n, chain));
@@ -164,11 +173,14 @@ impl Collector {
     /// is the whole request, headers and body.
     pub fn answer(&mut self, request: &[u8], token: &str) -> (&'static str, String) {
         let result = parse_request(request, token).and_then(|body| self.accept(body));
-        let line = match &result {
-            Ok((b, n)) => format!("ok {b} {n}"),
-            Err((why, _)) => format!("refused {why:?}"),
-        };
-        self.note(&line);
+        // Requests that did not authenticate are not logged: anyone who
+        // reaches the port could fill the log and the report (M6.7 review
+        // F8).
+        match &result {
+            Ok((b, n)) => self.note(&format!("ok {b} {n}")),
+            Err((Refused::Malformed | Refused::Token, _)) => {}
+            Err((why, _)) => self.note(&format!("refused {why:?}")),
+        }
         match result {
             Ok((b, n)) => ("200 OK", format!("{b} {n}")),
             Err((why, held)) => (
@@ -230,6 +242,48 @@ fn parse_request<'a>(request: &'a [u8], token: &str) -> std::result::Result<&'a 
     Ok(body)
 }
 
+/// A boot's number as `audit` writes it: decimal digits, no sign, no
+/// leading zero (M6.7 review I1).
+pub fn boot_number(s: &str) -> Option<u32> {
+    let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits && (s == "0" || !s.starts_with('0')))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// Each boot's records in `dir`, checked against the last head in its
+/// `head-<b>`: signed under `public`, naming the boot and the count, and
+/// the chain over the records reaching its chain value (M6.7 review F2).
+pub fn checked_logs(dir: &Path, public: &[u8; 32]) -> Result<BTreeMap<u32, Vec<Vec<u8>>>> {
+    let logs = read_logs(dir)?;
+    for (boot, records) in &logs {
+        let path = dir.join(format!("head-{boot}"));
+        let heads = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let last = heads
+            .len()
+            .checked_sub(pharos_image::head::LEN)
+            .map(|at| &heads[at..])
+            .ok_or(format!("{}: no head", path.display()))?;
+        let head = Head::verify(last, public)
+            .map_err(|e| format!("{}: its last head does not verify: {e:?}", path.display()))?;
+        let mut chain = [0u8; 32];
+        for r in records {
+            chain = sha256(&[&chain, r]);
+        }
+        if head.boot != *boot || head.records != records.len() as u64 || head.chain != chain {
+            return Err(format!(
+                "{}: the collector's copy of boot {boot} ({} records) does not reach its last \
+                 signed head (boot {}, {} records): it was changed after the collector took it",
+                dir.display(),
+                records.len(),
+                head.boot,
+                head.records
+            ));
+        }
+    }
+    Ok(logs)
+}
+
 /// Each `log-<b>` in `dir`: the boot and its records' payloads.
 pub fn read_logs(dir: &Path) -> Result<BTreeMap<u32, Vec<Vec<u8>>>> {
     let mut out = BTreeMap::new();
@@ -239,7 +293,7 @@ pub fn read_logs(dir: &Path) -> Result<BTreeMap<u32, Vec<Vec<u8>>>> {
         let Some(boot) = name
             .to_str()
             .and_then(|n| n.strip_prefix("log-"))
-            .and_then(|b| b.parse::<u32>().ok())
+            .and_then(boot_number)
         else {
             continue;
         };
@@ -333,7 +387,10 @@ pub fn serve_until(
             continue;
         };
         let mut tls = rustls::StreamOwned::new(conn, tcp);
-        if let Some(request) = read_request(&mut tls) {
+        // A whole connection, handshake to answer, within 20 s: one that
+        // trickles bytes cannot hold the collector (M6.7 review F5).
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        if let Some(request) = read_request(&mut tls, deadline) {
             let (status, body) = collector.answer(&request, token);
             let _ = write!(
                 tls,
@@ -351,10 +408,13 @@ pub fn serve_until(
 
 /// Reads one request: its headers, then as many bytes as its
 /// `Content-Length` says, within [`MAX_BODY`]. `None` on an error.
-fn read_request(stream: &mut impl Read) -> Option<Vec<u8>> {
+fn read_request(stream: &mut impl Read, deadline: std::time::Instant) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
+        if std::time::Instant::now() > deadline {
+            return None;
+        }
         if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let headers = std::str::from_utf8(&buf[..end]).ok()?.to_ascii_lowercase();
             let length = headers
@@ -398,8 +458,11 @@ pub struct Findings {
 /// collector's copy in `dir`, boot by boot: a record the export lacks or
 /// changes is a problem; records past the copy are noted as not yet
 /// anchored.
-pub fn verify(export: &Path, dir: &Path) -> Result<Findings> {
-    let anchored = read_logs(dir)?;
+pub fn verify(export: &Path, dir: &Path, public: &[u8; 32]) -> Result<Findings> {
+    // The collector's copy, checked against its signed heads first (M6.7
+    // review F2): a copy rewritten at the collector is refused, not
+    // compared.
+    let anchored = checked_logs(dir, public)?;
     let archive = export.join(ARCHIVE);
     let mut store = Store::mount(FileDevice::open(&archive)?)
         .map_err(|e| format!("{}: {e}", archive.display()))?;
@@ -408,7 +471,7 @@ pub fn verify(export: &Path, dir: &Path) -> Result<Findings> {
     for p in paths {
         let Some(boot) = std::str::from_utf8(&p["audit/log/".len()..])
             .ok()
-            .and_then(|b| b.parse::<u32>().ok())
+            .and_then(boot_number)
         else {
             continue;
         };
@@ -610,9 +673,50 @@ mod tests {
             ("409 Conflict", "2 2".into())
         );
         let log = fs::read_to_string(dir.join("collector.log")).unwrap();
-        assert_eq!(log.lines().count(), 5);
-        assert!(log.lines().nth(3).unwrap().ends_with(" ok 2 2"));
+        // Only the two that authenticated (M6.7 review F8).
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.lines().next().unwrap().ends_with(" ok 2 2"));
+        assert!(log.lines().nth(1).unwrap().ends_with(" refused Gap"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn far() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn a_copy_changed_at_the_collector_is_refused_not_trusted() {
+        // M6.7 review F2: same count, one record changed.
+        let (t, dir) = (Trail::new(), temp("tampered"));
+        let mut c = Collector::open(&dir, t.public()).unwrap();
+        assert_eq!(c.accept(&t.batch(1, 0, 3, 3)), Ok((1, 3)));
+        assert!(checked_logs(&dir, &t.public()).is_ok());
+        let path = dir.join("log-1");
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(checked_logs(&dir, &t.public()).is_err());
+        assert!(Collector::open(&dir, t.public()).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boot_numbers_are_strict() {
+        // M6.7 review I1.
+        assert_eq!(boot_number("7"), Some(7));
+        assert_eq!(boot_number("0"), Some(0));
+        for bad in ["07", "+7", "", "7a", "-1", "99999999999"] {
+            assert_eq!(boot_number(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_request_past_its_deadline_is_dropped() {
+        // M6.7 review F5.
+        let r = request(b"abc", TOKEN);
+        let past = std::time::Instant::now() - Duration::from_secs(1);
+        assert_eq!(read_request(&mut &r[..], past), None);
     }
 
     #[test]
@@ -620,8 +724,8 @@ mod tests {
         let r = request(b"abc", TOKEN);
         let mut more = r.clone();
         more.extend_from_slice(b"trailing");
-        assert_eq!(read_request(&mut &r[..]), Some(r.clone()));
-        assert!(read_request(&mut &more[..]).is_some());
+        assert_eq!(read_request(&mut &r[..], far()), Some(r.clone()));
+        assert!(read_request(&mut &more[..], far()).is_some());
     }
 
     #[test]

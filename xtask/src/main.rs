@@ -239,7 +239,7 @@ COMMANDS:
                             owners, grants, approvals, refusals, policy, stops,
                             inference, and what did not verify (gaps over 120 s,
                             refused batches, differences with an export).
-    evidence verify <EXPORT> <DIR>
+    evidence verify <EXPORT> <DIR> --public <HEX>
                             Compare an export (store export) with the
                             collector's copy in DIR: fails on a record
                             dropped, rewritten, or rolled back; lists records
@@ -437,6 +437,7 @@ enum Task {
     EvidenceVerify {
         export: PathBuf,
         dir: PathBuf,
+        public: [u8; 32],
     },
     BenchIpc {
         runs: u32,
@@ -581,14 +582,19 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
                     file: PathBuf::from(file),
                 }
             }
-            (Some("verify"), Some(export), Some(dir), None) => Task::EvidenceVerify {
-                export: PathBuf::from(export),
-                dir: PathBuf::from(dir),
-            },
+            (Some("verify"), Some(export), Some(dir), Some(flag)) if flag == "--public" => {
+                let hex = args.next().ok_or("--public needs 64 hex digits")?;
+                Task::EvidenceVerify {
+                    export: PathBuf::from(export),
+                    dir: PathBuf::from(dir),
+                    public: sign::parse_seed(&hex)
+                        .ok_or(format!("--public must be 64 hex digits, got '{hex}'"))?,
+                }
+            }
             _ => {
                 return Err(
                     "evidence needs 'public --key <FILE>', 'hash --key <FILE> <CONTENT>', \
-                     or 'verify <EXPORT> <DIR>'"
+                     or 'verify <EXPORT> <DIR> --public <HEX>'"
                         .to_owned(),
                 );
             }
@@ -4933,7 +4939,7 @@ fn evidence_audit(out: &Path, log: &str) -> Result<()> {
     let export = out.join("evidence-export");
     let _ = fs::remove_dir_all(&export);
     store_image::export(&image, &export, &public)?;
-    let f = collector::verify(&export, &dir)?;
+    let f = collector::verify(&export, &dir, &public)?;
     if !f.problems.is_empty() {
         return Err(format!(
             "the trail differs from the collector's copy: {:?}",
@@ -4946,9 +4952,8 @@ fn evidence_audit(out: &Path, log: &str) -> Result<()> {
         .map_err(|e| format!("{}: {e}", image.display()))?;
     let paths: Vec<Vec<u8>> = store.list(b"audit/log/").map(<[u8]>::to_vec).collect();
     for p in paths {
-        let b: u32 = String::from_utf8_lossy(&p["audit/log/".len()..])
-            .parse()
-            .map_err(|_| "an audit stream with no boot number".to_owned())?;
+        let b = collector::boot_number(&String::from_utf8_lossy(&p["audit/log/".len()..]))
+            .ok_or("an audit stream with no boot number")?;
         let mut records = Vec::new();
         store
             .records(&p, |r| records.push(r.to_vec()))
@@ -4996,7 +5001,10 @@ fn evidence_audit(out: &Path, log: &str) -> Result<()> {
         }
         let tampered = out.join(format!("evidence-{}", what.replace(' ', "-")));
         evidence_archive(&tampered, &copy)?;
-        if collector::verify(&tampered, &dir)?.problems.is_empty() {
+        if collector::verify(&tampered, &dir, &public)?
+            .problems
+            .is_empty()
+        {
             return Err(format!("the verifier did not find a {what} record"));
         }
     }
@@ -6779,8 +6787,12 @@ fn main() -> ExitCode {
                     );
                     Ok(())
                 }
-                Task::EvidenceVerify { export, dir } => {
-                    let f = collector::verify(&export, &dir)?;
+                Task::EvidenceVerify {
+                    export,
+                    dir,
+                    public,
+                } => {
+                    let f = collector::verify(&export, &dir, &public)?;
                     for n in &f.notes {
                         println!("note: {n}");
                     }

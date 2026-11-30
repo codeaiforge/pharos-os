@@ -275,6 +275,8 @@ struct Init {
     /// The `EvidenceHash` key, for the runtime (#350), if the kernel gave
     /// one.
     evidence: Option<Handle>,
+    /// When `trust` last heard the evidence collector is silent.
+    evidence_silent: Option<u64>,
     /// The configuration of the image that runs (M4.5); compiled values
     /// in safe mode and recovery. `config_from`: that image, as `SYSTEM`
     /// numbers it, or `COMPILED`.
@@ -1433,8 +1435,16 @@ impl Init {
                     .filter(|s| s.path == b"bin/evidence")
                     .and_then(|_| pharos_proto::evidence::parse_silent(&buf[..len.min(buf.len())]))
                 {
-                    // The evidence collector takes no batch (#348).
-                    self.tell_trust(Event::EvidenceSilent, b"", [seconds, 0, 0], &[]);
+                    // The evidence collector takes no batch (#348), at most
+                    // one a minute: `evidence` cannot push other events out
+                    // of `trust`'s queue (M6.7 review F4).
+                    if self
+                        .evidence_silent
+                        .is_none_or(|t| uptime().saturating_sub(t) >= 60_000_000)
+                    {
+                        self.evidence_silent = Some(uptime());
+                        self.tell_trust(Event::EvidenceSilent, b"", [seconds, 0, 0], &[]);
+                    }
                 } else if let (Some(service), Some(State::Running(p))) =
                     (self.table.get(i), self.state.get(i).copied())
                     && service.kind == Kind::Daemon
@@ -2334,6 +2344,7 @@ fn main(arg: u64) -> u64 {
         slot_key: None,
         secrets: None,
         evidence: None,
+        evidence_silent: None,
         config: Config::COMPILED,
         config_from: listing::COMPILED,
         started: [0; MAX_SERVICES],
