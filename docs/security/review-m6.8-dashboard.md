@@ -19,7 +19,7 @@
   - the proposal is presented as applied, or applies itself;
   - a malformed copy crashes or hangs it.
 - **Dates:** 2026-11-30, milestone M6.8. Code under review: `main` at `7babd8b` (#357–#360).
-- **Status:** **awaiting the maintainer's sign-off** (the M6.8 gate, #362).
+- **Status:** **signed off by the maintainer on 2026-11-30** (the M6.8 gate, #362), with the severities as proposed, F1 fixed on the page and in the design (a copy cut back is not detectable from the copy alone), and F12 and F13 documented. The throwaway branch `m6.8-gate-negative` is kept, not merged.
   - CI: passed on `main` at `7babd8b` (run 46455129078), the boundary test's 3 checks with it. The throwaway branch `m6.8-gate-negative` (`83d0fbc`), where the dashboard opens a socket to Pharos (`10.0.2.15:443`) and writes `apply`, failed CI (run 46458203364): the boundary test's `no_network_process_or_store` failed with "main.rs names std::net", in the host test job and the Rust 1.91 job; the four QEMU jobs passed.
   - Fixed: F1 (on the page and in the design), F2–F11, and Gemini's G1 and G2.
   - Documented: F12 and F13.
