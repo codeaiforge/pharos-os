@@ -114,7 +114,7 @@ Six or seven records per request would feed themselves: every batch writes recor
 | The collector's copy is changed after it took it | Every use (the report, OTLP, `verify`, the collector's own restart) first checks each boot's copy against its last signed head: signature, count, and chain (F2). A copy that does not reach it is refused, not trusted |
 | A slow or flooding client at the collector | Each connection has 20 s, handshake to answer (F5); requests that do not authenticate are not logged (F8). It serves one connection at a time: a client that opens a connection every 20 s still delays batches, which `evidence` retries |
 | A false batch reaches the collector | The head must verify under the device's key, and the records must reach its chain value; a head may not go back or fork |
-| The quiet route hides traffic | It is compiled, only client 2 may use it, it carries no approval mark, and `xtask` refuses any other quiet route. Failures are recorded |
+| The quiet route hides traffic | It is compiled, only client 2 may use it, it carries no approval mark, and `xtask` refuses any other quiet route. `check` refuses a table with a quiet route whose gateway client 2 is held by any entry but `evidence` (`Broken::Quiet`, #356). Failures are recorded |
 | A prompt is guessed from the trail | Only keyed HMACs; the key is derived from the device secret. **Limit** (F7): one key per device, so the same prompt or output gives the same HMAC across agents and boots, and the token counts give lengths. Whoever can read the trail and also run an agent with a model grant can check a guess by submitting it. Both are disclosed, not hidden |
 | OTLP conventions change | Mapping on the host only; pinned at v0.1.0 |
 

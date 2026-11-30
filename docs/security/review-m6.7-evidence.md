@@ -82,7 +82,7 @@ Each finding had to quote code with `file:line` and give a trigger. The main ses
 | --- | --- | --- | --- |
 | #354 | F4 | Medium | Any audit client can append at any rate until the trail is full; a per-client limit in the audit service |
 | #355 | F9 | Low | The store's `records` reads a stream from its start, and `evidence` reads every head stream each second: load grows with the trail |
-| #356 | I3 | Info | A quiet route's client 2 is not tied to the `evidence` entry by `check` |
+| #356 (fixed) | I3 | Info | A quiet route's client 2 is not tied to the `evidence` entry by `check` |
 
 ## Checked and found sound
 

@@ -379,6 +379,11 @@ pub enum Broken {
     /// protected, is in another entry's `after`, has more than one
     /// `Arrived`, or is in a table of 32 entries ([`SLOT_BIT`]).
     Driver,
+    /// A table whose routes include a quiet one, where gateway client 2,
+    /// the only client a quiet route may list, is held by an entry other
+    /// than `evidence`: its requests would go unrecorded (#356, M6.7
+    /// review I3).
+    Quiet,
 }
 
 /// A rule a table's routes break (gateway.md).
@@ -669,6 +674,21 @@ pub fn check(table: &[Service]) -> Result<(), (usize, Broken)> {
     {
         return Err((j, Broken::Routes));
     }
+    // A quiet route's client is the evidence stream's (#356).
+    let quiet = route_table(table).is_some_and(|arg| routes(arg).iter().any(|r| r.quiet));
+    if quiet {
+        let client_2 = |(i, g): &(usize, &Give)| {
+            g.object == Object::Endpoint(Ep::Gateway)
+                && g.rights & SEND != 0
+                && g.badge.value(*i) == 2
+        };
+        if let Some((i, _)) = all()
+            .filter(client_2)
+            .find(|(i, _)| table[*i].name != "evidence")
+        {
+            return Err((i, Broken::Quiet));
+        }
+    }
     Ok(())
 }
 
@@ -743,6 +763,18 @@ mod tests {
         t[g].arg = 10;
         let v = t.iter().position(|s| s.name == "vault").unwrap();
         assert_eq!(check(&t), Err((v.min(g), Broken::Routes)));
+    }
+
+    #[test]
+    fn a_quiet_route_s_client_is_the_evidence_service() {
+        assert_eq!(check(EVIDENCE), Ok(()));
+        // Another entry holding gateway client 2 would be quiet too.
+        let mut t = std::vec::Vec::from(EVIDENCE);
+        let e = t.iter().position(|s| s.name == "evidence").unwrap();
+        t[e].name = "fetchclient";
+        assert_eq!(check(&t), Err((e, Broken::Quiet)));
+        // Client 2 elsewhere is fine with no quiet route (the vault table).
+        assert_eq!(check(VAULT), Ok(()));
     }
 
     #[test]
