@@ -641,6 +641,14 @@ name = "pharos-crypto"
 version = "0.5.0"
 
 [[package]]
+name = "pharos-dashboard"
+version = "0.5.0"
+dependencies = [
+ "pharos-crypto",
+ "pharos-image",
+]
+
+[[package]]
 name = "pharos-elf"
 version = "0.5.0"
 
@@ -1281,6 +1289,7 @@ version = "0.5.0"
 dependencies = [
  "libm",
  "pharos-crypto",
+ "pharos-dashboard",
  "pharos-elf",
  "pharos-fs",
  "pharos-image",
