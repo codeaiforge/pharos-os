@@ -29,7 +29,7 @@
   - the report or OTLP misstates the trail;
   - the spawn limit breaks a kernel bound.
 - **Dates:** 2026-11-30, milestone M6.7. Code under review: `main` at `4b6bb73` (#346–#352).
-- **Status:** **awaiting the maintainer's sign-off** (the M6.7 gate, #353).
+- **Status:** **signed off by the maintainer on 2026-11-30** (the M6.7 gate, #353), with the severities as proposed (G1 as Medium), F7 and I4 documented, and #354–#356 filed rather than fixed before the gate. The throwaway branch `m6.7-gate-negative` is kept, not merged.
   - CI: `evidence` passed on `main` at `4b6bb73` (run 46420221330, 36.6 s). The throwaway branch `m6.7-gate-negative` (`2428af9`), where `evidence` leaves a record out of each batch, failed CI (run 46432372444): `evidence` failed with "the collector holds 0 records of boot 1; 30 came before it stopped", and every other job passed.
   - Fixed: F1, F2, F3, F4 (in part), F5, F6, F8, I1, I2, and Gemini's G1–G3.
   - Documented: F7 and I4.
