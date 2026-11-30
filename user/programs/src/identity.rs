@@ -98,9 +98,30 @@ pub fn hash(passphrase: &[u8], salt: &[u8; 32], iterations: u32) -> [u8; 32] {
     pharos_crypto::pbkdf2(passphrase, salt, iterations)
 }
 
-/// Whether `passphrase` is `p`'s, compared in constant time.
-pub fn matches(p: &Person, passphrase: &[u8]) -> bool {
-    pharos_crypto::equal(&hash(passphrase, &p.salt, p.iterations), &p.hash)
+/// Whether `passphrase` is the passphrase of `found`, the record of the
+/// name typed at `login` if it has one, compared in constant time. A name
+/// with no record is hashed too, at [`identity::ITERATIONS`] against a fixed salt, and refused: so
+/// its answer takes as long as a wrong passphrase's and does not show
+/// which names are people (M6.5 review F10, #320).
+pub fn check(found: Option<&Person>, passphrase: &[u8]) -> bool {
+    check_with(found, passphrase, hash)
+}
+
+/// [`check`] with its hash function given, so a host test sees the work.
+fn check_with(
+    found: Option<&Person>,
+    passphrase: &[u8],
+    mut hash: impl FnMut(&[u8], &[u8; 32], u32) -> [u8; 32],
+) -> bool {
+    match found {
+        Some(p) => pharos_crypto::equal(&hash(passphrase, &p.salt, p.iterations), &p.hash),
+        None => {
+            let salt = pharos_crypto::sha256(&[b"pharos no person"]);
+            let h = hash(passphrase, &salt, identity::ITERATIONS);
+            core::hint::black_box(h);
+            false
+        }
+    }
 }
 
 /// A salt: unique, not secret (identity.md): SHA-256 over the name, the
@@ -333,9 +354,9 @@ mod tests {
     #[test]
     fn only_the_passphrase_matches() {
         let alice = person(b"alice", b"alice's passphrase");
-        assert!(matches(&alice, b"alice's passphrase"));
-        assert!(!matches(&alice, b"alice's passphrasf"));
-        assert!(!matches(&alice, b""));
+        assert!(check(Some(&alice), b"alice's passphrase"));
+        assert!(!check(Some(&alice), b"alice's passphrasf"));
+        assert!(!check(Some(&alice), b""));
         // Another salt or count gives another hash.
         assert_ne!(hash(b"p", &[0; 32], 10), hash(b"p", &[1; 32], 10));
         assert_ne!(hash(b"p", &[0; 32], 10), hash(b"p", &[0; 32], 11));
@@ -440,6 +461,23 @@ mod tests {
         s.end();
         assert_eq!(s.person(), None);
         assert!(!s.idle(u64::MAX));
+    }
+
+    #[test]
+    fn a_name_with_no_record_is_hashed_as_a_person_added_is() {
+        let mut calls = Vec::new();
+        let mut spy = |pass: &[u8], _: &[u8; 32], iterations: u32| {
+            calls.push((pass.to_vec(), iterations));
+            [0u8; 32]
+        };
+        assert!(!check_with(None, b"guessed-passphrase", &mut spy));
+        assert_eq!(
+            calls,
+            [(b"guessed-passphrase".to_vec(), identity::ITERATIONS)],
+            "one hash at person add's iterations, as for a person (#320)"
+        );
+        // Even a hash that happened to be all zeros refuses no one.
+        assert!(!check_with(None, b"guessed-passphrase", |_, _, _| [0; 32]));
     }
 
     #[test]

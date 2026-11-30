@@ -1515,8 +1515,9 @@ export them first (cargo xtask store export)",
                         return self.say(&[b"login: the identity store did not answer; try again"]);
                     }
                 };
-                // A name with no record is answered as a wrong passphrase.
-                if found.is_some_and(|p| people::matches(&p, line)) {
+                // A name with no record is answered as a wrong passphrase,
+                // after as long (#320).
+                if people::check(found.as_ref(), line) {
                     self.session.start(name.get(), uptime());
                     self.asks
                         .iter_mut()

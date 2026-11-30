@@ -79,7 +79,7 @@ Gemini found 9. Seven repeat Claude's: F5, F6, F7 (extended), F8, F9, F10, and F
 | #317 (fixed) | F7 | Low | A pending `login` prompt never expires. The stops are fixed by F13; the expiry is what remains |
 | #318 (fixed) | F8 | Low | `store audit --resolve` and the runner's check keep people and owners across every stream, read in byte order (`log/1`, `log/10`, `log/2`), and key owners by agent name, not attempt. A trail where a person's records precede their login in another boot resolves; an owner in a start record is not checked to be a person the trail shows; any runtime record with task 0 resolves as a control client's request |
 | #319 (fixed) | F9 | Low/Info | Copies of secrets left in `trust`'s memory: PBKDF2's HMAC midstates; a pending `Prompt::New`'s first passphrase dropped on an idle logout or replaced unwiped; a passphrase line over 64 bytes, or split across two receive chunks, left in a buffer |
-| #320 | F10 | Low/Info (Gemini: Low/Medium; identity.md's "answered the same way" is true of the words, not the time) | A login of a name with no record is refused without hashing, so its quicker answer shows which names are people. `OWNER` shows the runtime the same |
+| #320 (fixed) | F10 | Low/Info (Gemini: Low/Medium; identity.md's "answered the same way" is true of the words, not the time) | A login of a name with no record is refused without hashing, so its quicker answer shows which names are people. `OWNER` shows the runtime the same |
 | #321 | F12 | Info | `person remove`'s "last person" counts files in `people/`, including any that do not parse. `identity first` reads the passphrase with echo if `stty -echo` fails, without saying so |
 
 ## Checked and found sound
