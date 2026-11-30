@@ -1,22 +1,25 @@
-//! `pharos-dashboard <DIR> --public <HEX> --out <FILE.html> [--watch
-//! <SECONDS>]`: writes the page once, or again every `SECONDS` until
-//! stopped (dashboard.md).
+//! `pharos-dashboard <DIR> --public <HEX> --out <FILE.html> [--policy
+//! <TEXT>] [--since <BOOT>] [--watch <SECONDS>]`: writes the page once, or
+//! again every `SECONDS` until stopped, and with `--policy` the proposal
+//! beside it, `<FILE>.proposal.txt` (dashboard.md).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pharos_dashboard::page::render;
+use pharos_dashboard::page::{Options, render};
 use pharos_dashboard::trail::Result;
 
-const USAGE: &str =
-    "usage: pharos-dashboard <DIR> --public <HEX> --out <FILE.html> [--watch <SECONDS>]";
+const USAGE: &str = "usage: pharos-dashboard <DIR> --public <HEX> --out <FILE.html> \
+                     [--policy <TEXT>] [--since <BOOT>] [--watch <SECONDS>]";
 
 struct Args {
     dir: PathBuf,
     public: [u8; 32],
     out: PathBuf,
     watch: Option<u64>,
+    since: u32,
+    policy: Option<PathBuf>,
 }
 
 fn hex32(text: &str) -> Option<[u8; 32]> {
@@ -34,7 +37,7 @@ fn hex32(text: &str) -> Option<[u8; 32]> {
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
     let mut args = args.into_iter();
     let dir = PathBuf::from(args.next().ok_or(USAGE)?);
-    let (mut public, mut out, mut watch) = (None, None, None);
+    let (mut public, mut out, mut watch, mut since, mut policy) = (None, None, None, None, None);
     while let Some(name) = args.next() {
         let value = args
             .next()
@@ -46,6 +49,14 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
                 ))?);
             }
             "--out" if out.is_none() => out = Some(PathBuf::from(value)),
+            "--policy" if policy.is_none() => policy = Some(PathBuf::from(value)),
+            "--since" if since.is_none() => {
+                since = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--since must be a boot number, got '{value}'"))?,
+                );
+            }
             "--watch" if watch.is_none() => {
                 watch = Some(value.parse().ok().filter(|&s| s > 0).ok_or(format!(
                     "--watch must be whole seconds above 0, got '{value}'"
@@ -59,6 +70,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
         public: public.ok_or(USAGE)?,
         out: out.ok_or(USAGE)?,
         watch,
+        since: since.unwrap_or(0),
+        policy,
     })
 }
 
@@ -68,10 +81,29 @@ fn write(a: &Args) -> Result<()> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let html = render(&a.dir, &a.public, now)?;
-    let tmp = a.out.with_extension("html.tmp");
-    std::fs::write(&tmp, html).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &a.out).map_err(|e| format!("cannot write {}: {e}", a.out.display()))
+    let policy = match &a.policy {
+        Some(p) => Some(
+            std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?,
+        ),
+        None => None,
+    };
+    let options = Options {
+        since: a.since,
+        policy,
+    };
+    let (html, proposal) = render(&a.dir, &a.public, now, &options)?;
+    if let Some(text) = proposal {
+        replace(&a.out.with_extension("proposal.txt"), &text)?;
+    }
+    replace(&a.out, &html)
+}
+
+/// Writes `text` beside `path`, then renames it over `path`. The only
+/// files the dashboard writes are its page and the proposal beside it.
+fn replace(path: &std::path::Path, text: &str) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 fn main() -> ExitCode {
@@ -108,7 +140,13 @@ mod tests {
     fn arguments() {
         let key = "ab".repeat(32);
         let a = args(&["d", "--public", &key, "--out", "p.html", "--watch", "5"]).unwrap();
-        assert_eq!((a.public, a.watch), ([0xab; 32], Some(5)));
+        assert_eq!((a.public, a.watch, a.since), ([0xab; 32], Some(5), 0));
+        let a = args(&[
+            "d", "--public", &key, "--out", "p", "--since", "3", "--policy", "t",
+        ])
+        .unwrap();
+        assert_eq!((a.since, a.policy), (3, Some(PathBuf::from("t"))));
+        assert!(args(&["d", "--public", &key, "--out", "p", "--since", "x"]).is_err());
         assert!(args(&["d", "--public", &key]).is_err(), "no --out");
         assert!(args(&["d", "--public", "xy", "--out", "p"]).is_err());
         assert!(args(&["d", "--public", &key, "--out", "p", "--watch", "0"]).is_err());

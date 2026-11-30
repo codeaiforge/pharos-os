@@ -4,6 +4,7 @@
 //! socket, holds no capability or credential for Pharos, and approves
 //! nothing.
 
+pub mod drift;
 pub mod page;
 pub mod trail;
 pub mod views;

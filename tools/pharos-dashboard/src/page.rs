@@ -39,8 +39,22 @@ fn last_taken(dir: &Path) -> Option<u64> {
         .next_back()
 }
 
-/// The page for the collector's copy in `dir`, at Unix time `now`.
-pub fn render(dir: &Path, public: &[u8; 32], now: u64) -> Result<String> {
+/// What the page takes beyond the copy: the first boot drift counts
+/// from, and the policy text in force, for a proposal.
+#[derive(Default)]
+pub struct Options {
+    pub since: u32,
+    pub policy: Option<String>,
+}
+
+/// The page for the collector's copy in `dir`, at Unix time `now`, and
+/// the proposal to write beside it, if a policy was given.
+pub fn render(
+    dir: &Path,
+    public: &[u8; 32],
+    now: u64,
+    options: &Options,
+) -> Result<(String, Option<String>)> {
     let logs = checked_logs(dir, public)?;
     let mut html = String::new();
     let _ = write!(
@@ -88,8 +102,54 @@ pub fn render(dir: &Path, public: &[u8; 32], now: u64) -> Result<String> {
     }
     html.push_str("</table>\n");
     html.push_str(&crate::views::render(&logs));
+    let drift = crate::drift::drift(&logs, options.since);
+    let _ = writeln!(
+        html,
+        "<h2>Drift, from boot {}</h2>\n<table>\n<tr><th>Agent</th><th>Granted, never used</th>\
+         <th>Used without a grant</th></tr>",
+        options.since
+    );
+    let list = |ps: &[pharos_proto::permission::Permission]| {
+        ps.iter()
+            .map(|p| {
+                let mut t = [0u8; pharos_proto::permission::TEXT];
+                escape(&String::from_utf8_lossy(p.text(&mut t)))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for (agent, d) in &drift {
+        let _ = writeln!(
+            html,
+            "<tr><td>{}</td><td>{}</td><td style=\"color:#b00000\">{}</td></tr>",
+            escape(agent),
+            list(&d.unused),
+            list(&d.ungranted)
+        );
+    }
+    html.push_str("</table>\n");
+    let proposal = match &options.policy {
+        Some(text) => {
+            let (proposal, changed) = crate::drift::propose(text, &drift)?;
+            let _ = writeln!(
+                html,
+                "<h2>Proposal</h2>\n<p><strong>{}</strong></p>\n<p>Written beside this page. \
+                 It narrows the policy given by removing each unused grant:</p>\n<ul>",
+                escape(crate::drift::NOT_APPLIED)
+            );
+            for c in &changed {
+                let _ = writeln!(html, "<li><code>{}</code></li>", escape(c));
+            }
+            if changed.is_empty() {
+                html.push_str("<li>Nothing to narrow.</li>\n");
+            }
+            html.push_str("</ul>\n");
+            Some(proposal)
+        }
+        None => None,
+    };
     html.push_str("</body></html>\n");
-    Ok(html)
+    Ok((html, proposal))
 }
 
 #[cfg(test)]
@@ -130,7 +190,9 @@ pub(crate) mod tests {
     #[test]
     fn the_page_shows_each_boot_and_the_last_batch() {
         let (dir, public) = collector("boots", &[b"a".to_vec(), b"b".to_vec()]);
-        let html = render(&dir, &public, 1030).unwrap();
+        let (html, proposal) = render(&dir, &public, 1030, &Options::default()).unwrap();
+        assert!(proposal.is_none());
+        assert!(html.contains("<h2>Drift, from boot 0</h2>"));
         assert!(
             html.contains("<tr><td>1</td><td>2</td><td>12.3 s</td></tr>"),
             "{html}"
@@ -148,7 +210,7 @@ pub(crate) mod tests {
         let last = log.len() - 1;
         log[last] ^= 1;
         fs::write(dir.join("log-1"), log).unwrap();
-        assert!(render(&dir, &public, 0).is_err());
+        assert!(render(&dir, &public, 0, &Options::default()).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

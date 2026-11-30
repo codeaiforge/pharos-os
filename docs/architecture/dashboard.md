@@ -3,7 +3,7 @@
 ## 1. Status
 
 - **Design:** **Accepted**: approved by the maintainer on 2026-11-30, with each open question decided as recommended (section 7). It follows [D-040](../project/decision-log.md#d-040-evidence-export-observability-and-anchoring) (accepted 2026-11-30: "the dashboard reads only the export") and builds on the collector's copy of the trail ([evidence.md](evidence.md)).
-- **Implementation:** the crate and the trail check are **implemented** (#357): `tools/pharos-dashboard`, its page so far the boots and the last batch's age, and `trail` (`checked_logs`, `read_logs`, `boot_number`), moved from `xtask`, which uses them from here. The views are **implemented** (#358): agents (owner, task and attempt, running or ended, the start cited), the grants of each agent's last attempt (given at its start or approved, less revoked or expired), pending approvals as a note, spend by agent and by owner, and refusals newest first with their client. Drift and proposals (#359) and the boundary test (#360) are **planned**.
+- **Implementation:** the crate and the trail check are **implemented** (#357): `tools/pharos-dashboard`, its page so far the boots and the last batch's age, and `trail` (`checked_logs`, `read_logs`, `boot_number`), moved from `xtask`, which uses them from here. The views are **implemented** (#358): agents (owner, task and attempt, running or ended, the start cited), the grants of each agent's last attempt (given at its start or approved, less revoked or expired), pending approvals as a note, spend by agent and by owner, and refusals newest first with their client. Drift and proposals are **implemented** (#359): `--since <BOOT>`, and with `--policy <TEXT>` the proposal written as `<FILE>.proposal.txt` beside the page, its changed lines on the page. The boundary test (#360) is **planned**.
 
 ## 2. Context
 
@@ -49,13 +49,13 @@ Each view names the records it comes from (boot and sequence numbers), and the p
 | Pending approvals | none can be shown: no ask is recorded until it is answered, so the page says so and points to the trusted console (open question 3, #361) |
 | Spend | per agent and per owner, the sums of `usage`: CPU, tokens, network bytes, requests |
 | Refusals | every refused record, newest first, with its client |
-| Drift | per agent, each permission granted at least once in the window and never used by an intent: declared but unused. A permission used but never granted is listed in red; it should not exist |
+| Drift | per agent, each permission granted at least once in the window and never named by another of its records: declared but unused. A permission used but never granted is listed in red; it should not exist. *As built (#359):* a use is any runtime record naming the permission other than a grant, approval, refusal, revocation, or expiry; reading its own files leaves no record, so `data read` is never listed unused, and `data write` covers it. A permission the policy permits but no attempt was granted is not drift |
 
 ### Proposals
 
 - **What a proposal is:** with `--policy`, the dashboard writes, beside the page, a policy text that narrows each agent's unused grants (the drift above). It never signs or stages it.
 - **Where it is approved:** every proposal, in the file and on the page, says: "Not applied. Review it, sign it on the host (`cargo xtask policy sign`), stage it (`cargo xtask store put`), and approve it on Pharos's trusted console (`policy`), which shows its diff." The dashboard has no approval path.
-- **Narrowing only:** a proposal only removes values from the text given; it never adds one. `trust` shows any widening anyway.
+- **Narrowing only:** a proposal only removes values from the text given; it never adds one. `trust` shows any widening anyway. *As built (#359):* list keys lose the unused value (`models`, `net`, `files`, `channels`, `knowledge_read`, `knowledge_write`, `https`), `data = write` becomes `read`, and `update = propose` empty; the note follows `policy = 1` as comments; the text given and the result must both parse as policies, or nothing is written.
 
 ### The boundary, and its test
 
