@@ -99,6 +99,26 @@ pub fn push(out: &mut [u8], at: usize, payload: &[u8]) -> Option<usize> {
     Some(end)
 }
 
+/// The report the `evidence` service sends `init` while the collector
+/// takes no batch: `silent` and the seconds since it last took one. `init`
+/// turns it into a `SERVICE` event for `trust`.
+pub fn silent_report(seconds: u32) -> [u8; 10] {
+    let mut out = [0u8; 10];
+    out[..6].copy_from_slice(b"silent");
+    out[6..].copy_from_slice(&seconds.to_le_bytes());
+    out
+}
+
+/// The seconds in a [`silent_report`]; `None` for anything else.
+pub fn parse_silent(msg: &[u8]) -> Option<u32> {
+    match msg {
+        [b's', b'i', b'l', b'e', b'n', b't', s @ ..] => {
+            Some(u32::from_le_bytes((*s).try_into().ok()?))
+        }
+        _ => None,
+    }
+}
+
 /// The collector's answer, `<boot> <count>`; `None` for anything else.
 pub fn parse_answer(answer: &[u8]) -> Option<(u32, u64)> {
     let text = core::str::from_utf8(answer).ok()?;
@@ -152,6 +172,13 @@ mod tests {
         assert_eq!(push(&mut out, 0, &[1; MAX_RECORD + 1]), None);
         assert_eq!(push(&mut out, MAX_BODY - 4, b"x"), None);
         assert_eq!(push(&mut out, MAX_BODY - 5, b"x"), Some(MAX_BODY));
+    }
+
+    #[test]
+    fn silent_reports() {
+        assert_eq!(parse_silent(&silent_report(125)), Some(125));
+        assert_eq!(parse_silent(b"silent"), None);
+        assert_eq!(parse_silent(b"full\x50"), None);
     }
 
     #[test]

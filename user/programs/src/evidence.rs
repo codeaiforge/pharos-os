@@ -1,0 +1,128 @@
+//! What the `evidence` service sends next (evidence.md, D-040, #348): the
+//! pure part, host-tested; the program is `bin/evidence.rs`.
+//!
+//! The store's `records` operation gives records, and heads, each as its
+//! length (u32) and payload: the batch's own framing. A batch must end
+//! exactly at its head's count, so [`plan`] picks the last head that
+//! falls within the records read, and the records up to it.
+
+use pharos_proto::evidence::HEAD;
+
+/// Each framed item in `bytes`: its offset after the length, and its
+/// payload. Stops at the first malformed one.
+pub fn framed(bytes: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let mut at = 0;
+    core::iter::from_fn(move || {
+        let len = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
+        let payload = bytes.get(at + 4..at + 4 + len)?;
+        let start = at + 4;
+        at = start + len;
+        Some((start, payload))
+    })
+}
+
+/// The record count a head names (bytes 16..24); `None` if it is not a
+/// head's length. Not verified: the collector does that.
+pub fn head_count(head: &[u8]) -> Option<u64> {
+    (head.len() == HEAD).then(|| u64::from_le_bytes(head[16..24].try_into().unwrap_or_default()))
+}
+
+/// What to send after the collector's `held` records: the head, the
+/// bytes of `records` (framed, starting at record `held`) that go with it,
+/// and the count it names. `heads` are framed heads, in order. `None` if
+/// no head falls after `held` and within the records read.
+pub fn plan<'a>(held: u64, records: &[u8], heads: &'a [u8]) -> Option<(&'a [u8], usize, u64)> {
+    let ends: alloc::vec::Vec<usize> = framed(records).map(|(at, r)| at + r.len()).collect();
+    let read = ends.len() as u64;
+    let (_, head) = framed(heads)
+        .filter(|(_, h)| head_count(h).is_some_and(|n| n > held && n - held <= read))
+        .last()?;
+    let count = head_count(head)?;
+    let bytes = ends[(count - held - 1) as usize];
+    Some((head, bytes, count))
+}
+
+/// The head among `heads` that names exactly `count` records: what to send
+/// alone, to ask the collector what it holds or to say Pharos is alive.
+pub fn head_at(heads: &[u8], count: u64) -> Option<&[u8]> {
+    framed(heads)
+        .map(|(_, h)| h)
+        .filter(|h| head_count(h) == Some(count))
+        .last()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    fn frame(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in items {
+            out.extend_from_slice(&(i.len() as u32).to_le_bytes());
+            out.extend_from_slice(i);
+        }
+        out
+    }
+
+    fn head(count: u64) -> Vec<u8> {
+        let mut h = alloc::vec![0u8; HEAD];
+        h[16..24].copy_from_slice(&count.to_le_bytes());
+        h[0] = count as u8;
+        h
+    }
+
+    fn records(n: usize) -> Vec<Vec<u8>> {
+        (0..n).map(|i| alloc::vec![b'r'; i + 1]).collect()
+    }
+
+    #[test]
+    fn the_last_head_within_the_records_read() {
+        // The collector holds 3; records 3, 4, 5 were read; heads for 4 to 7.
+        let recs = frame(&records(3));
+        let heads = frame(&[head(4), head(5), head(6), head(7)]);
+        let (h, bytes, count) = plan(3, &recs, &heads).unwrap();
+        assert_eq!((head_count(h), count), (Some(6), 6));
+        assert_eq!(bytes, recs.len(), "all three records");
+        // A missing head (the store was full): the one before it.
+        let gap = frame(&[head(4), head(5), head(7)]);
+        let (_, bytes, count) = plan(3, &recs, &gap).unwrap();
+        assert_eq!((bytes, count), (4 + 1 + 4 + 2, 5));
+    }
+
+    #[test]
+    fn nothing_to_send() {
+        let recs = frame(&records(2));
+        assert_eq!(
+            plan(3, &recs, &frame(&[head(3)])),
+            None,
+            "only the head held"
+        );
+        assert_eq!(
+            plan(3, &recs, &frame(&[head(9)])),
+            None,
+            "past the records read"
+        );
+        assert_eq!(plan(3, &[], &frame(&[head(4)])), None, "no records");
+        assert_eq!(plan(3, &recs, &[1, 2]), None, "malformed heads");
+        assert_eq!(
+            plan(3, &recs, &frame(&[alloc::vec![0; 10]])),
+            None,
+            "not a head"
+        );
+    }
+
+    #[test]
+    fn a_head_for_a_count() {
+        let heads = frame(&[head(4), head(5)]);
+        assert_eq!(head_at(&heads, 5).and_then(head_count), Some(5));
+        assert_eq!(head_at(&heads, 6), None);
+    }
+
+    #[test]
+    fn framing_stops_at_a_cut() {
+        let mut f = frame(&records(2));
+        f.pop();
+        assert_eq!(framed(&f).count(), 1);
+    }
+}

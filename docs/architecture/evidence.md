@@ -3,7 +3,7 @@
 ## 1. Status
 
 - **Design:** **Accepted**: approved by the maintainer on 2026-11-30 (#347), with each open question decided as recommended (section 7). It follows [D-040](../project/decision-log.md#d-040-evidence-export-observability-and-anchoring) (accepted 2026-11-30) and builds on the signed audit head ([release-integrity.md](release-integrity.md), D-047), the offline export (D-048), and the gateway and vault ([gateway.md](gateway.md), D-035).
-- **Implementation:** the batch format (`pharos_proto::evidence`), the collector (`cargo xtask collector serve`), `cargo xtask evidence public`, and the verifier (`cargo xtask evidence verify`) are **implemented** (#349), host-tested. The store's `records` operation is **implemented** (#348), tested in the `store` kernel. The quiet route is **implemented** (#348) at the gateway, the vault, and the TLS service (`Route::quiet`, its rules host-tested; no table has one yet, so it first runs in QEMU in #352). The `evidence` service (#348), the HMAC (#350), OTLP and the report (#351), and the `evidence` kernel (#352) are **planned**.
+- **Implementation:** the batch format (`pharos_proto::evidence`), the collector (`cargo xtask collector serve`), `cargo xtask evidence public`, and the verifier (`cargo xtask evidence verify`) are **implemented** (#349), host-tested. The store's `records` operation is **implemented** (#348), tested in the `store` kernel. The quiet route is **implemented** (#348) at the gateway, the vault, and the TLS service (`Route::quiet`, its rules host-tested; no table has one yet, so it first runs in QEMU in #352). The `evidence` service is **implemented** (#348): `bin/evidence`, its choice of batch host-tested (`pharos_programs::evidence`); no table starts it yet, so it first runs in QEMU in #352. The HMAC (#350), the HMAC (#350), OTLP and the report (#351), and the `evidence` kernel (#352) are **planned**.
 
 ## 2. Context
 
@@ -36,12 +36,14 @@ The `evidence` service reads records and signed heads from the store, read-only,
 
 ### The `evidence` service
 
-- **Started by `init`** after the gateway, unprivileged, with: the console; its endpoint; `init`'s report endpoint; the store, badged for namespace `audit`, **read-only**; the gateway as client 2; and `audit` as client 7 (its own records). Memory: 2 MiB, including a 64 KiB buffer attached to the store and one attached to the gateway.
+- **Started by `init`** after the gateway, unprivileged, with: the console; `init`'s report endpoint; the store, badged for namespace `audit`, **read-only**; the gateway as client 2; and `audit` as client 7 (its own records, action `evidence`, 33). Memory: two 64 KiB buffers, one attached to the store and one to the gateway. *As built (#348):* it has no endpoint of its own, as nothing calls it, so `init` does not health-check it; a hung `evidence` shows as a gap at the collector and as `trust`'s silence warning not stopping.
 - **It holds no other capability:** no `trust`, no runtime, no writable store, no key. A compromised `evidence` can read the trail and send it to the collector, nothing more.
 - **Reading.** It reads `log/<n>` and `head/<n>` through a new store operation, `records` (#348, **implemented**; [storage.md](storage.md) part 8): a stream's records from number `n` into the attached buffer, each as its length and payload, the batch's own format, checked as `Store::records` checks them, on any badge that may read the namespace. `audit` does not change. As built, it reads the stream from its start on each call. D-040 item 1 first said "a read-only operation on `audit`"; a read-only store capability does the same with no new code in `audit`, and D-040 was corrected to say so (open question 2).
 - **What it sends.** For each boot, from the oldest `log/<n>` in the store, it sends the records the collector lacks, up to the count of the latest signed head, then that head. Records after the last signed head wait for the next one.
 - **When.** A batch at most once a second, while there are records to send. The latest head, alone, at least every 60 s, so the collector can tell a silent Pharos from an idle one. Records never wait for the collector: the trail is the record, the collector a copy.
-- **Restarts.** It keeps no state. At start it asks the collector what it holds for each boot (the reply to a head-only batch) and resumes from there.
+- **Restarts.** It keeps no state. At start it asks the collector what it holds for each boot (the reply to a head-only batch) and resumes from there. After any failure it asks again.
+- **Choosing a batch** (`pharos_programs::evidence::plan`): a batch must end at its head's count, so from the records read (at most 60 KiB) and the heads that may cover them, it takes the last head within them. A head missing because the store was full is skipped for the one before it.
+- **Warnings.** While no batch is taken it reports `silent <seconds>` to `init` once a minute; `init` passes it to `trust` as `SERVICE` event 17 (`EvidenceSilent`), shown as `evidence: the collector has not answered for <n> s`.
 
 ### The route, and why it is quiet
 

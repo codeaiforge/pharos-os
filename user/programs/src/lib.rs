@@ -6,6 +6,7 @@ extern crate alloc;
 
 pub mod approval;
 pub mod budgets;
+pub mod evidence;
 pub mod fp;
 pub mod gateway;
 pub mod grants;

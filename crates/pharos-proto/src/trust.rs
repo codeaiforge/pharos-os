@@ -192,6 +192,10 @@ pub enum Event {
     /// The audit trail crossed a warning level (D-048, #217, no name):
     /// `numbers[0]` the level in percent, from the audit service's report.
     AuditFull = 16,
+    /// The evidence collector has not taken a batch for `numbers[0]`
+    /// seconds (evidence.md, #348, no name), from the `evidence` service's
+    /// report, once a minute while it lasts.
+    EvidenceSilent = 17,
 }
 
 /// What [`Event::ByUser`] reports.
@@ -285,6 +289,7 @@ impl Event {
             DeviceRemoved,
             Unresponsive,
             AuditFull,
+            EvidenceSilent,
         ]
         .get(usize::from(c))
         .copied()
@@ -300,6 +305,7 @@ impl Event {
                 | Self::DeviceAdded
                 | Self::DeviceRemoved
                 | Self::AuditFull
+                | Self::EvidenceSilent
         )
     }
 }
@@ -1376,6 +1382,7 @@ mod tests {
             ev(Event::DeviceAdded, b"", two),
             ev(Event::DeviceRemoved, b"", Names::default()),
             ev(Event::AuditFull, b"", Names::default()),
+            ev(Event::EvidenceSilent, b"", Names::default()),
         ] {
             let mut buf = [0u8; 256];
             let n = encode(&req, &mut buf).unwrap();

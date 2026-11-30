@@ -2324,6 +2324,12 @@ impl Trust {
                 decimal(n0, a),
                 b"% full; export it on the host (cargo xtask store export), then audit rotate <code>",
             ],
+            // #348: the evidence collector has taken no batch for n0 s.
+            Event::EvidenceSilent => &[
+                b"evidence: the collector has not answered for ",
+                decimal(n0, a),
+                b" s",
+            ],
             Event::NotReady => &[b"system not ready: ", decimal(n0, a), b" failed"],
             Event::Exited => &[b"service ", name, b" exited ", decimal(n0, a)],
             Event::Killed => &[b"service ", name, b" killed ", decimal(n0, a)],

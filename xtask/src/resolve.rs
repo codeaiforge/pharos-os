@@ -101,6 +101,7 @@ impl Resolver {
             client::TLS => Ok("service tls".into()),
             client::VAULT => Ok("service vault".into()),
             client::GATEWAY => Ok("service gateway".into()),
+            client::EVIDENCE => Ok("service evidence".into()),
             c => Err(format!("client {c} is no audit client")),
         }
     }
