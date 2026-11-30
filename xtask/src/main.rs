@@ -21,6 +21,7 @@ mod bridge;
 mod collector;
 mod console;
 mod echo;
+mod evidence;
 mod fs_image;
 mod matrix;
 mod recovery;
@@ -226,6 +227,17 @@ COMMANDS:
                             first 16 bytes of its HMAC-SHA256 under the device
                             key's EvidenceHash key (p<hex> for a prompt, o<hex>
                             for an output).
+    evidence otlp <DIR> --public <HEX>
+                            Print the collector's copy in DIR as OTLP/JSON logs
+                            (ExportLogsServiceRequest), one record per audit
+                            record, infer records with GenAI semantic
+                            conventions v0.1.0; every head checked again.
+    evidence report <DIR> --public <HEX> [--sums <FILE>] [--export <DIR>]
+                            Print the one-page Markdown evidence report: boots
+                            and their measurement against SHA256SUMS, agents and
+                            owners, grants, approvals, refusals, policy, stops,
+                            inference, and what did not verify (gaps over 120 s,
+                            refused batches, differences with an export).
     evidence verify <EXPORT> <DIR>
                             Compare an export (store export) with the
                             collector's copy in DIR: fails on a record
@@ -408,6 +420,18 @@ enum Task {
         key: PathBuf,
         file: PathBuf,
     },
+    /// The collector's copy as OTLP/JSON (#351).
+    EvidenceOtlp {
+        dir: PathBuf,
+        public: [u8; 32],
+    },
+    /// The one-page report (#351).
+    EvidenceReport {
+        dir: PathBuf,
+        public: [u8; 32],
+        sums: Option<PathBuf>,
+        export: Option<PathBuf>,
+    },
     /// An export against the collector's copy.
     EvidenceVerify {
         export: PathBuf,
@@ -501,6 +525,42 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
                 cert: PathBuf::from(cert.ok_or(usage)?),
                 key: PathBuf::from(key.ok_or(usage)?),
                 token: PathBuf::from(token.ok_or(usage)?),
+            }
+        }
+        Some("evidence") if matches!(args.peek().map(String::as_str), Some("otlp" | "report")) => {
+            let what = args.next().unwrap_or_default();
+            let usage = "evidence needs 'otlp <DIR> --public <HEX>' or \
+                         'report <DIR> --public <HEX> [--sums <FILE>] [--export <DIR>]'";
+            let dir = PathBuf::from(args.next().ok_or(usage)?);
+            let (mut public, mut sums, mut export) = (None, None, None);
+            while let Some(name) = args.next() {
+                let value = args.next().ok_or(format!("{name} needs a value"))?;
+                match name.as_str() {
+                    "--public" if public.is_none() => {
+                        public = Some(
+                            sign::parse_seed(&value)
+                                .ok_or(format!("--public must be 64 hex digits, got '{value}'"))?,
+                        );
+                    }
+                    "--sums" if what == "report" && sums.is_none() => {
+                        sums = Some(PathBuf::from(value));
+                    }
+                    "--export" if what == "report" && export.is_none() => {
+                        export = Some(PathBuf::from(value));
+                    }
+                    _ => return Err(format!("unexpected argument '{name}'; {usage}")),
+                }
+            }
+            let public = public.ok_or(usage)?;
+            if what == "otlp" {
+                Task::EvidenceOtlp { dir, public }
+            } else {
+                Task::EvidenceReport {
+                    dir,
+                    public,
+                    sums,
+                    export,
+                }
             }
         }
         Some("evidence") => match (
@@ -6473,6 +6533,22 @@ fn main() -> ExitCode {
                     println!(
                         "{}",
                         collector::hashed(&sign::read_device_key(&key)?, &bytes)
+                    );
+                    Ok(())
+                }
+                Task::EvidenceOtlp { dir, public } => {
+                    print!("{}", evidence::otlp(&dir, &public)?);
+                    Ok(())
+                }
+                Task::EvidenceReport {
+                    dir,
+                    public,
+                    sums,
+                    export,
+                } => {
+                    print!(
+                        "{}",
+                        evidence::report(&dir, &public, sums.as_deref(), export.as_deref())?
                     );
                     Ok(())
                 }
