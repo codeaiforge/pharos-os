@@ -216,6 +216,10 @@ struct Deferred {
 /// as before #345.
 const MAX_DEFERRED: usize = 16;
 
+/// PBKDF2 iterations between receives while hashing (#315): about 35 ms
+/// under TCG, well under a millisecond on hardware.
+const HASH_SLICE: u32 = 4096;
+
 /// An ask shown on the console (#324, approval.md): its bytes, copied
 /// from the buffer once, and their digest.
 struct Asked {
@@ -581,7 +585,7 @@ impl Trust {
 
     /// Sends `req` on the channel without blocking, for at most 2 s: the
     /// runtime may be busy or hung, and `stop` must keep working.
-    fn tell_runtime(&self, req: &agents::Request<'_>) -> bool {
+    fn tell_runtime(&mut self, req: &agents::Request<'_>) -> bool {
         let mut msg = [0u8; 64];
         let (Some(c), Some(n)) = (self.channel, agents::encode(req, &mut msg)) else {
             return false;
@@ -589,28 +593,67 @@ impl Trust {
         // The runtime takes it only while it waits to receive, and it may
         // be sending to `trust` at the same time: between tries `trust`
         // receives, keeping what comes for the main loop, so crossing
-        // sends cannot both fail (#345).
-        let mut buf = [0u8; 256];
+        // sends cannot both fail (#345), and answering the runtime's calls,
+        // so it is not left waiting in `OWNER` or `BUFFER` (#315).
         for _ in 0..RUNTIME_SEND_US / 10_000 {
             if try_send(c, &msg[..n]).is_ok() {
                 return true;
             }
-            let mut d = self.deferred.borrow_mut();
-            if d.messages.len() >= MAX_DEFERRED {
-                drop(d);
-                sleep(10_000);
-                continue;
-            }
-            match receive_timeout(SERVICE, &mut buf, 10_000) {
-                Ok(Received::Notification(_)) => d.console = true,
-                Ok(Received::Message { len, cap, badge }) => {
-                    let len = len.min(buf.len());
-                    d.messages.push_back((buf[..len].to_vec(), cap, badge));
-                }
-                Err(_) => {}
-            }
+            self.receive_busy(10_000);
         }
         false
+    }
+
+    /// Receives for up to `wait` while `trust` is busy with its own work
+    /// (sending to the runtime, hashing a passphrase; #315): a call its
+    /// sender waits on is answered now (`trust::while_busy`), anything
+    /// else is kept for the main loop, in order.
+    fn receive_busy(&mut self, wait: u64) {
+        if self.deferred.get_mut().messages.len() >= MAX_DEFERRED {
+            sleep(wait);
+            return;
+        }
+        let mut buf = [0u8; 256];
+        match receive_timeout(SERVICE, &mut buf, wait) {
+            Ok(Received::Notification(_)) => self.deferred.get_mut().console = true,
+            Ok(Received::Message { len, cap, badge }) => {
+                let msg = &buf[..len.min(buf.len())];
+                let ask_kept =
+                    self.deferred.get_mut().messages.iter().any(|(m, _, b)| {
+                        *b == RUNTIME && matches!(parse(m), Ok(Request::Ask { .. }))
+                    });
+                match trust::while_busy(msg, badge, cap != 0, ask_kept) {
+                    trust::WhileBusy::Answer => {
+                        let limited = self.limited;
+                        self.message(msg, cap, badge);
+                        self.limited = limited;
+                    }
+                    trust::WhileBusy::Refuse => {
+                        let _ = try_send(cap, &[status::NOT_FOUND]);
+                        let _ = delete(cap);
+                    }
+                    trust::WhileBusy::Keep => {
+                        let kept = (msg.to_vec(), cap, badge);
+                        self.deferred.get_mut().messages.push_back(kept);
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// A passphrase's hash, a slice at a time (#315): under TCG 600,000
+    /// iterations take about 5 s, and between slices `trust` answers the
+    /// runtime's `OWNER` (an attempt's start waits on it) and keeps the
+    /// rest, console input included, for after.
+    fn hash(&mut self, passphrase: &[u8], salt: &[u8; 32], iterations: u32) -> [u8; 32] {
+        let mut h = pharos_crypto::Pbkdf2::new(passphrase, salt, iterations);
+        loop {
+            if let Some(t) = h.run(HASH_SLICE) {
+                return t;
+            }
+            self.receive_busy(0);
+        }
     }
 
     /// The next thing the main loop handles: one kept while sending to
@@ -1517,7 +1560,9 @@ export them first (cargo xtask store export)",
                 };
                 // A name with no record is answered as a wrong passphrase,
                 // after as long (#320).
-                if people::check(found.as_ref(), line) {
+                let checked =
+                    people::check_with(found.as_ref(), line, |p, salt, n| self.hash(p, salt, n));
+                if checked {
                     self.session.start(name.get(), uptime());
                     self.asks
                         .iter_mut()
@@ -1568,16 +1613,19 @@ export them first (cargo xtask store export)",
     /// Writes `name`'s record with a new passphrase: a new person when
     /// `roles` is given (`person add`), else the same roles.
     fn set_passphrase(&mut self, name: &[u8], roles: Option<&[u8]>, passphrase: &[u8]) {
-        let Some(f) = self.people.as_mut() else {
+        if self.people.is_none() {
             return self.say(&[b"person: the store is not answering"]);
-        };
+        }
         let salt = people::salt(
             name,
             clock_real().unwrap_or(0),
             uptime(),
             pharos_user::entropy::rdseed64(),
         );
-        let hash = people::hash(passphrase, &salt, ITERATIONS);
+        let hash = self.hash(passphrase, &salt, ITERATIONS);
+        let Some(f) = self.people.as_mut() else {
+            return self.say(&[b"person: the store is not answering"]);
+        };
         let (word, done): (&[u8], Result<bool, StoreFailed>) = match roles {
             Some(roles) => match Person::new(name, roles, salt, ITERATIONS, hash) {
                 Some(p) => (b"person add ", people::add(f, &p).map(|a| a == Added::Done)),

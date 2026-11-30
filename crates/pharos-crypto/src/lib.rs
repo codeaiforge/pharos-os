@@ -62,36 +62,80 @@ fn wipe(b: &mut [u8]) {
 /// records' passphrase hash (identity.md, #310). The key's padded states
 /// are hashed once, so each iteration costs two compressions.
 pub fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut k = [0u8; BLOCK];
-    if password.len() > BLOCK {
-        k[..32].copy_from_slice(&sha256(&[password]));
-    } else {
-        k[..password.len()].copy_from_slice(password);
+    let mut p = Pbkdf2::new(password, salt, iterations);
+    loop {
+        if let Some(t) = p.run(u32::MAX) {
+            return t;
+        }
     }
-    let (mut inner, mut outer) = (keyed(&k, 0x36), keyed(&k, 0x5c));
-    wipe(&mut k);
-    let mac = |parts: &[&[u8]]| {
-        let mut i = inner.clone();
+}
+
+/// [`pbkdf2`] a slice at a time (#315): a single-threaded service hashing
+/// a passphrase can answer its callers between slices. Its state stands
+/// for the passphrase and is wiped when dropped.
+pub struct Pbkdf2 {
+    inner: Sha256,
+    outer: Sha256,
+    u: [u8; 32],
+    t: [u8; 32],
+    left: u32,
+}
+
+impl Pbkdf2 {
+    /// Starts the hash, with its first iteration done.
+    pub fn new(password: &[u8], salt: &[u8], iterations: u32) -> Self {
+        let mut k = [0u8; BLOCK];
+        if password.len() > BLOCK {
+            k[..32].copy_from_slice(&sha256(&[password]));
+        } else {
+            k[..password.len()].copy_from_slice(password);
+        }
+        let (inner, outer) = (keyed(&k, 0x36), keyed(&k, 0x5c));
+        wipe(&mut k);
+        let mut p = Self {
+            inner,
+            outer,
+            u: [0; 32],
+            t: [0; 32],
+            left: iterations.saturating_sub(1),
+        };
+        p.u = p.mac(&[salt, &1u32.to_be_bytes()]);
+        p.t = p.u;
+        p
+    }
+
+    fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        let mut i = self.inner.clone();
         for p in parts {
             i.update(p);
         }
-        let mut o = outer.clone();
+        let mut o = self.outer.clone();
         o.update(&i.finish());
         o.finish()
-    };
-    let mut u = mac(&[salt, &1u32.to_be_bytes()]);
-    let mut t = u;
-    for _ in 1..iterations {
-        u = mac(&[&u]);
-        for (a, b) in t.iter_mut().zip(u) {
-            *a ^= b;
-        }
     }
+
+    /// Runs at most `iterations` more; the hash once none are left.
+    pub fn run(&mut self, iterations: u32) -> Option<[u8; 32]> {
+        let n = iterations.min(self.left);
+        for _ in 0..n {
+            self.u = self.mac(&[&self.u]);
+            for (a, b) in self.t.iter_mut().zip(self.u) {
+                *a ^= b;
+            }
+        }
+        self.left -= n;
+        (self.left == 0).then_some(self.t)
+    }
+}
+
+impl Drop for Pbkdf2 {
     // The midstates stand for the passphrase: no copy is kept (#319).
-    inner.wipe();
-    outer.wipe();
-    wipe(&mut u);
-    t
+    fn drop(&mut self) {
+        self.inner.wipe();
+        self.outer.wipe();
+        wipe(&mut self.u);
+        wipe(&mut self.t);
+    }
 }
 
 /// A 32-byte key for purpose `info`, derived from the secret `ikm` with

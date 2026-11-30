@@ -115,8 +115,9 @@ pub fn check(found: Option<&Person>, passphrase: &[u8]) -> bool {
     check_with(found, passphrase, hash)
 }
 
-/// [`check`] with its hash function given, so a host test sees the work.
-fn check_with(
+/// [`check`] with its hash function given: so a host test sees the work,
+/// and `trust` hashes a slice at a time (#315).
+pub fn check_with(
     found: Option<&Person>,
     passphrase: &[u8],
     mut hash: impl FnMut(&[u8], &[u8; 32], u32) -> [u8; 32],

@@ -114,3 +114,29 @@ fn pbkdf2_matches_rfc_7914() {
     // One iteration is one HMAC of the salt and block number 1.
     assert_eq!(pbkdf2(b"k", b"s", 1), hmac(b"k", &[b"s", &[0, 0, 0, 1]]));
 }
+
+/// The hash a slice at a time is the one-shot hash (#315), whatever the
+/// slices.
+#[test]
+fn pbkdf2_in_slices_is_pbkdf2() {
+    for (iterations, slice) in [
+        (1, 1),
+        (2, 1),
+        (1000, 7),
+        (1000, 999),
+        (1000, 1000),
+        (4096, 4096),
+    ] {
+        let mut p = Pbkdf2::new(b"a passphrase", b"some salt", iterations);
+        let mut runs = 0;
+        let t = loop {
+            runs += 1;
+            if let Some(t) = p.run(slice) {
+                break t;
+            }
+        };
+        assert_eq!(t, pbkdf2(b"a passphrase", b"some salt", iterations));
+        let want = (iterations - 1).div_ceil(slice).max(1);
+        assert_eq!(runs, want, "{iterations} in slices of {slice}");
+    }
+}

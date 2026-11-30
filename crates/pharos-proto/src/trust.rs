@@ -416,6 +416,39 @@ pub fn is_stop(c: &Command<'_>) -> bool {
     )
 }
 
+/// What `trust` does with a message that comes while it waits on its own
+/// work: sending to the runtime, or hashing a passphrase (#315).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhileBusy {
+    /// A call its sender waits on, answered now: the runtime's `OWNER`,
+    /// which an attempt's start waits on for up to 5 s, its `BUFFER`, and
+    /// `init`'s health check.
+    Answer,
+    /// `BUFFER` while an `ASK` written into the buffer is still kept:
+    /// answered `NOT_FOUND` now, so the runtime does not wait, and the
+    /// kept ask's bytes are not overwritten before `trust` reads them.
+    Refuse,
+    /// Anything else, kept for the main loop, in order.
+    Keep,
+}
+
+/// [`WhileBusy`] for `msg`, sent with `badge`, with a reply capability if
+/// `reply`; `ask_kept` if an `ASK` is among the messages kept.
+pub fn while_busy(msg: &[u8], badge: u32, reply: bool, ask_kept: bool) -> WhileBusy {
+    if !reply {
+        return WhileBusy::Keep;
+    }
+    if badge == INIT && msg == [VERSION, crate::op::INFO] {
+        return WhileBusy::Answer;
+    }
+    match parse(msg) {
+        Ok(Request::Owner { .. }) if badge == RUNTIME => WhileBusy::Answer,
+        Ok(Request::Buffer) if badge == RUNTIME && ask_kept => WhileBusy::Refuse,
+        Ok(Request::Buffer) if badge == RUNTIME => WhileBusy::Answer,
+        _ => WhileBusy::Keep,
+    }
+}
+
 /// `const`, so compiled policy tables check their owners (#311).
 pub const fn valid_name(name: &[u8]) -> bool {
     if name.is_empty() || name.len() > MAX_NAME {
@@ -1918,6 +1951,30 @@ mod tests {
             "the next line is whole"
         );
         assert_eq!(l.line(8), b"stop all");
+    }
+
+    #[test]
+    fn only_calls_are_answered_while_trust_is_busy() {
+        let mut buf = [0u8; 64];
+        let mut enc = |r: &Request<'_>| {
+            let n = encode(r, &mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        let owner = enc(&Request::Owner { name: b"alice" });
+        let buffer = enc(&Request::Buffer);
+        let channel = enc(&Request::Channel);
+        let info = [VERSION, crate::op::INFO];
+        assert_eq!(while_busy(&owner, RUNTIME, true, false), WhileBusy::Answer);
+        assert_eq!(while_busy(&owner, RUNTIME, true, true), WhileBusy::Answer);
+        assert_eq!(while_busy(&buffer, RUNTIME, true, false), WhileBusy::Answer);
+        assert_eq!(while_busy(&buffer, RUNTIME, true, true), WhileBusy::Refuse);
+        assert_eq!(while_busy(&info, INIT, true, false), WhileBusy::Answer);
+        // Not a call, or not from whom it may come: kept, in order.
+        assert_eq!(while_busy(&owner, RUNTIME, false, false), WhileBusy::Keep);
+        assert_eq!(while_busy(&owner, INIT, true, false), WhileBusy::Keep);
+        assert_eq!(while_busy(&buffer, INIT, true, false), WhileBusy::Keep);
+        assert_eq!(while_busy(&info, RUNTIME, true, false), WhileBusy::Keep);
+        assert_eq!(while_busy(&channel, RUNTIME, true, false), WhileBusy::Keep);
     }
 
     #[test]
