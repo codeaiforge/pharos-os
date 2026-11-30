@@ -1974,6 +1974,12 @@ impl Agent {
         let ok = |a: &Answered, got: &[u8]| {
             (a.status, a.http) == (gateway::OK, 201) && got.ends_with(b"created 7")
         };
+        // A path the route refuses is refused before anyone is asked
+        // (#332, M6.4 review F11), not shown and then refused.
+        let (a, _) = self.request(b"approved", b"/nope", b"{\"z\":1}");
+        if a.status != gateway::BAD_REQUEST {
+            return self.fail(b"a path the gateway refuses was asked");
+        }
         let (a, got) = self.request_approved(b"approved", b"/items", b"{\"a\":1}");
         if !ok(&a, &got) {
             return self.fail(b"one approver: not sent");

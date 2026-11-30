@@ -159,15 +159,22 @@ impl Gateway {
                 let status = self.approved(badge, route, approvers, digest);
                 answer(cap, &[status]);
             }
-            // A route's mark, for a client (#326): read only, unrecorded.
-            Request::Mark { route } => {
-                let mark = (self.routes.iter())
-                    .find(|r| r.name.as_bytes() == route)
-                    .filter(|r| client.is_some_and(|c| r.clients.contains(&c)))
-                    .map(|r| r.approve.count());
-                match mark {
-                    Some(m) => answer(cap, &[OK, m]),
-                    None => answer(cap, &[gateway::NOT_FOUND]),
+            // A route's mark, for a client (#326), once the request is
+            // checked as `REQUEST` would (#332): unrecorded if it passes.
+            Request::Mark {
+                route,
+                path_len,
+                body_len,
+            } => {
+                let status = match client {
+                    Some(c) => self.mark(c, route, path_len.into(), body_len as usize),
+                    None => Err(self
+                        .refused(NO_ACCESS, &logic::refusal_detail(0, route, NO_ACCESS))
+                        .status),
+                };
+                match status {
+                    Ok(m) => answer(cap, &[OK, m]),
+                    Err(s) => answer(cap, &[s]),
                 }
             }
             Request::Attach { .. } => {}
@@ -209,6 +216,33 @@ impl Gateway {
             && let Some(old) = self.clients[usize::from(c) - 1].replace(m)
         {
             let _ = mem_unmap(old);
+        }
+    }
+
+    /// `MARK` from `client` (#326, #332): the route's mark for the
+    /// request in its buffer, or the status `REQUEST` would refuse it with,
+    /// recorded as that refusal is.
+    fn mark(
+        &mut self,
+        client: u8,
+        name: &[u8],
+        path_len: usize,
+        body_len: usize,
+    ) -> Result<u8, u8> {
+        let route = self.routes.iter().find(|r| r.name.as_bytes() == name);
+        let buffer = self.clients[usize::from(client) - 1].as_ref();
+        let Some(b) = buffer.filter(|b| path_len + body_len <= b.len()) else {
+            // Not recorded: the client attaches its buffer and asks again.
+            return Err(NO_BUFFER);
+        };
+        let mut target = vec![0u8; path_len];
+        b.read_bytes(0, &mut target);
+        match logic::check(route, client, &target, body_len) {
+            Ok(r) => Ok(r.approve.count()),
+            Err(s) => {
+                let d = logic::refusal_detail(client, name, s);
+                Err(self.refused(s, &d).status)
+            }
         }
     }
 

@@ -65,7 +65,7 @@ The main session (Claude Code, which wrote the code) checked each finding agains
 | --- | --- | --- |
 | #330 | F8 | Low | The trail cannot always tie a person's approval to what was sent. The runtime records no ask, and an expiry is `refuse` with `no answer`, not `expire`. `trust`'s records carry no task or agent. A digest that does not match is recorded as a person's no. The first of two yeses reads like a final one. The intent's hash covers other bytes than the approval's digest. `trust`'s record follows the action, best effort |
 | #331 | F10 | Low | An approval is bound to the route and the bytes, not to the client or the call. One left by a call the agent abandoned stays usable for 60 s by any client the route lists. The `approval` kernel relies on this to send `e` as client 2 |
-| #332 | F11 | Low | A `send` approved but not yet repeated never expires in the runtime. And the runtime asks before the gateway's path and size checks, so a person can approve a request the gateway then refuses |
+| #332 (fixed) | F11 | Low | A `send` approved but not yet repeated never expires in the runtime. And the runtime asks before the gateway's path and size checks, so a person can approve a request the gateway then refuses |
 
 ## Found by the gate's own run
 

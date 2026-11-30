@@ -50,6 +50,22 @@ pub struct Confirm {
     pub permission: Permission,
     pub data: Vec<u8>,
     pub answer: Option<bool>,
+    /// When it was answered (microseconds since boot), 0 before.
+    pub answered_at: u64,
+}
+
+/// How long an answered call waits for the agent to repeat it (#332, M6.4
+/// review F11): as long as the gateway keeps an approval
+/// (`gateway::APPROVAL_US`), so a `send` approved now does not go hours
+/// later.
+pub const ANSWER_US: u64 = pharos_proto::gateway::APPROVAL_US;
+
+impl Confirm {
+    /// Whether its answer is too old to use at `now`: the call is asked
+    /// anew.
+    pub fn expired(&self, now: u64) -> bool {
+        self.answer.is_some() && now.saturating_sub(self.answered_at) > ANSWER_US
+    }
 }
 
 /// Takes the call in `confirm` if `gone` (revoked or expired) covers its
@@ -145,6 +161,21 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_is_used_within_a_minute() {
+        let c = |answer| Confirm {
+            number: 1,
+            permission: Permission::DataWrite,
+            data: Vec::new(),
+            answer,
+            answered_at: 5,
+        };
+        assert!(!c(None).expired(u64::MAX), "waiting, not answered");
+        assert!(!c(Some(true)).expired(5 + ANSWER_US));
+        assert!(c(Some(true)).expired(6 + ANSWER_US));
+        assert!(c(Some(false)).expired(6 + ANSWER_US));
+    }
+
+    #[test]
     fn a_confirmation_ends_with_its_grant() {
         let to = |port| Permission::Net {
             addr: [10, 0, 2, 2],
@@ -156,6 +187,7 @@ mod tests {
                 permission: to(47_000),
                 data: b"hello".to_vec(),
                 answer,
+                answered_at: 0,
             });
             // Another destination leaves it.
             assert_eq!(take_for(&mut c, &to(47_001)), None);

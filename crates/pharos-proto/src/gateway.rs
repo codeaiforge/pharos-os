@@ -16,9 +16,14 @@
 //! [`APPROVAL_US`], if `approvers` meets the route's mark. Its reply is one
 //! byte: `OK`, `NOT_FOUND` (no such route; since the M6.4 review, F4, an
 //! unmarked route takes one too, for a manifest's `approve`), or `BUSY`
-//! ([`MAX_APPROVALS`] held). `[1, MARK, name length, route name]` (#326),
-//! from a client: how many people must approve a request on that route,
-//! answered `[OK, approvers]` or `[NOT_FOUND]`, and recorded nowhere.
+//! ([`MAX_APPROVALS`] held). `[1, MARK, name length, route name, path
+//! length (u16), body length (u32)]` (#326), from a client, with the path
+//! and body in its buffer as for `REQUEST`: how many people must approve
+//! that request, answered `[OK, approvers]`. Since #332 (M6.4 review F11)
+//! the gateway first checks the request as `REQUEST` would (the route,
+//! the client, the path, the body's size), so no one is asked to approve
+//! one it would refuse: a refusal is recorded and answered as a bare
+//! status.
 //! A `REQUEST` reply is `[status, detail, http (u16), type length,
 //! answer length (u32), stripped, sent]`; a refusal before the request is
 //! sent is a bare status. `sent` is 1 once the request may have reached
@@ -97,9 +102,12 @@ pub enum Request<'a> {
         body_len: u32,
     },
     Info,
-    /// How many people approve a request on `route` (#326).
+    /// How many people approve a request on `route` (#326), its path and
+    /// body in the client's buffer, checked first (#332).
     Mark {
         route: &'a [u8],
+        path_len: u16,
+        body_len: u32,
     },
     /// From `trust`: one request's bytes approved by `approvers` people.
     Approved {
@@ -127,6 +135,8 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
             let n = usize::from(r.u8()?);
             Some(Request::Mark {
                 route: r.take(n).filter(|n| crate::vault::valid_name(n))?,
+                path_len: r.u16()?,
+                body_len: r.u32()?,
             })
         })(),
         op::APPROVED => (|| {
@@ -168,12 +178,18 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
             w.u32(body_len)?;
         }
         Request::Info => w.bytes(&[VERSION, common::INFO])?,
-        Request::Mark { route } => {
+        Request::Mark {
+            route,
+            path_len,
+            body_len,
+        } => {
             if !crate::vault::valid_name(route) {
                 return None;
             }
             w.bytes(&[VERSION, op::MARK, route.len() as u8])?;
             w.bytes(route)?;
+            w.u16(path_len)?;
+            w.u32(body_len)?;
         }
         Request::Approved {
             route,
@@ -274,7 +290,11 @@ mod tests {
                 approvers: 2,
                 digest: [7; 32],
             },
-            Request::Mark { route: b"issues" },
+            Request::Mark {
+                route: b"issues",
+                path_len: 12,
+                body_len: 40,
+            },
         ] {
             let mut out = [0u8; 64];
             let n = encode(&req, &mut out).unwrap();

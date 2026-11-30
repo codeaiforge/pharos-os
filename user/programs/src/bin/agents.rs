@@ -3708,7 +3708,7 @@ impl Runtime {
         let raise = (limits.https[..limits.https_count].iter())
             .position(|n| *n == route)
             .map_or(0, |k| limits.https_approve[k]);
-        let need = self.route_mark(route)?.max(raise);
+        let need = self.route_mark(route, &bytes, path_len)?.max(raise);
         if need > 0 {
             let (target, body) = bytes.split_at(usize::from(path_len));
             let approved = pharos_programs::gateway::approved_bytes(route, target, body);
@@ -3776,21 +3776,35 @@ impl Runtime {
     /// `MARK`, 0 for a route it does not have (its `REQUEST` refuses it).
     /// No answer in [`MARK_US`] is `BUSY`: the request would not be served
     /// either.
-    fn route_mark(&self, route: &[u8]) -> Result<u8, u8> {
+    fn route_mark(&self, route: &[u8], bytes: &[u8], path_len: u16) -> Result<u8, u8> {
         let gw = self.https.as_ref().ok_or(status::INTERNAL)?;
-        let mut msg = [0u8; 48];
-        let n =
-            gateway::encode(&GatewayRequest::Mark { route }, &mut msg).ok_or(status::INTERNAL)?;
-        let mut reply = [0u8; 256];
-        match gw
-            .health
-            .call(GATEWAY, &msg[..n], gw.reply, &mut reply, MARK_US)
-        {
-            Ok(Received::Message { len: 2, .. }) if reply[0] == gateway::OK => {
-                Ok(reply[1].min(trust::MAX_APPROVERS))
+        // The request goes in our buffer first: the gateway checks it as
+        // `REQUEST` would, so no one approves one it refuses (#332).
+        gw.buffer.write_bytes(0, bytes);
+        let req = GatewayRequest::Mark {
+            route,
+            path_len,
+            body_len: (bytes.len() - usize::from(path_len)) as u32,
+        };
+        let mut msg = [0u8; 64];
+        let n = gateway::encode(&req, &mut msg).ok_or(status::INTERNAL)?;
+        let ask = || {
+            let mut reply = [0u8; 256];
+            match gw
+                .health
+                .call(GATEWAY, &msg[..n], gw.reply, &mut reply, MARK_US)
+            {
+                Ok(Received::Message { len: 2, .. }) if reply[0] == gateway::OK => {
+                    Ok(reply[1].min(trust::MAX_APPROVERS))
+                }
+                Ok(Received::Message { len: 1, .. }) => Err(reply[0]),
+                _ => Err(status::BUSY),
             }
-            Ok(Received::Message { .. }) => Ok(0),
-            _ => Err(status::BUSY),
+        };
+        match ask() {
+            // A restarted gateway has no buffer of ours: attach it again.
+            Err(gateway::NO_BUFFER) if gw.attach() => ask(),
+            other => other,
         }
     }
 
@@ -4427,6 +4441,7 @@ impl Runtime {
         for s in self.slots.iter_mut().flatten().filter(|s| s.task == q.task) {
             if let Some(c) = s.confirm.as_mut().filter(|c| c.number == q.number) {
                 c.answer = Some(yes);
+                c.answered_at = uptime();
             }
         }
         let resolution = match how {
@@ -4478,6 +4493,11 @@ impl Runtime {
         approvers: u8,
         bytes: Vec<u8>,
     ) -> Result<(), u8> {
+        // An answer not used within a minute is asked anew (#332).
+        let now = uptime();
+        if let Some(s) = self.slots[i].as_mut() {
+            s.confirm.take_if(|c| c.expired(now));
+        }
         let state = self.slots[i]
             .as_ref()
             .and_then(|s| s.confirm.as_ref())
@@ -4532,6 +4552,7 @@ impl Runtime {
                 permission: p,
                 data: bytes,
                 answer: None,
+                answered_at: 0,
             });
         }
         Err(agents::PENDING)
