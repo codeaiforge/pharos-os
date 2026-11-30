@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 pharos-crypto = { path = "../../crates/pharos-crypto" }
 pharos-image = { path = "../../crates/pharos-image" }
+pharos-proto = { path = "../../crates/pharos-proto" }
 
 [lints]
 workspace = true

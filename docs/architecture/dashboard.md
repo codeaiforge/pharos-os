@@ -3,7 +3,7 @@
 ## 1. Status
 
 - **Design:** **Accepted**: approved by the maintainer on 2026-11-30, with each open question decided as recommended (section 7). It follows [D-040](../project/decision-log.md#d-040-evidence-export-observability-and-anchoring) (accepted 2026-11-30: "the dashboard reads only the export") and builds on the collector's copy of the trail ([evidence.md](evidence.md)).
-- **Implementation:** the crate and the trail check are **implemented** (#357): `tools/pharos-dashboard`, its page so far the boots and the last batch's age, and `trail` (`checked_logs`, `read_logs`, `boot_number`), moved from `xtask`, which uses them from here. The views (#358), drift and proposals (#359), and the boundary test (#360) are **planned**.
+- **Implementation:** the crate and the trail check are **implemented** (#357): `tools/pharos-dashboard`, its page so far the boots and the last batch's age, and `trail` (`checked_logs`, `read_logs`, `boot_number`), moved from `xtask`, which uses them from here. The views are **implemented** (#358): agents (owner, task and attempt, running or ended, the start cited), the grants of each agent's last attempt (given at its start or approved, less revoked or expired), pending approvals as a note, spend by agent and by owner, and refusals newest first with their client. Drift and proposals (#359) and the boundary test (#360) are **planned**.
 
 ## 2. Context
 
@@ -17,7 +17,7 @@ What exists at M6.7 (checked at `7f393aa`):
   - approvals, refusals, revocations, and expiries, each with its permission;
   - the permission each consequential intent used (`infer` with its model, `https` with its route, `data write`, and so on);
   - its usage at each attempt's end (`usage`, `cpu <ms> tok <n> net <in>/<out> req <n>`), and refusals.
-- **Asks:** `trust` records a payload ask when it opens (M6.4, `ask #<n> <8 hex>`) and its answer. A permission ask is recorded only when it is answered (`approve` or `refuse`), not when it opens.
+- **Asks:** no ask is recorded when it opens. A permission ask is recorded only when answered (`approve` or `refuse`, by the runtime), and a payload or policy ask only when approved or refused (`approve`, `ask #<n> <8 hex>`, by `trust`). *Corrected in #358: this line first said `trust` records a payload ask when it opens.*
 - **Policy:** a bundle is text signed on the host (`cargo xtask policy sign`), staged (`cargo xtask store put`), and loaded only through `trust`'s `policy`, which shows the diff and needs a yes ([policy.md](policy.md)).
 
 ## 3. Design
@@ -46,7 +46,7 @@ Each view names the records it comes from (boot and sequence numbers), and the p
 | --- | --- |
 | Agents | each agent's last `start`: owner, policy version, attempt, state (running if its attempt has no `stop`, end, or `usage` yet) |
 | Grants | per agent, the grants of its current attempt, less revocations and expiries, plus approvals |
-| Pending approvals | payload asks `trust` recorded with no answer yet. Permission asks are not recorded until answered, so the page says it cannot show them (open question 3) |
+| Pending approvals | none can be shown: no ask is recorded until it is answered, so the page says so and points to the trusted console (open question 3, #361) |
 | Spend | per agent and per owner, the sums of `usage`: CPU, tokens, network bytes, requests |
 | Refusals | every refused record, newest first, with its client |
 | Drift | per agent, each permission granted at least once in the window and never used by an intent: declared but unused. A permission used but never granted is listed in red; it should not exist |

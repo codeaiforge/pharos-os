@@ -86,7 +86,9 @@ pub fn render(dir: &Path, public: &[u8; 32], now: u64) -> Result<String> {
             records.len()
         );
     }
-    html.push_str("</table>\n</body></html>\n");
+    html.push_str("</table>\n");
+    html.push_str(&crate::views::render(&logs));
+    html.push_str("</body></html>\n");
     Ok(html)
 }
 

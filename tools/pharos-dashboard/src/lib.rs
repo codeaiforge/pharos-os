@@ -6,3 +6,4 @@
 
 pub mod page;
 pub mod trail;
+pub mod views;
