@@ -7,6 +7,7 @@
 //! workspace's `target/` directory (except `fs build` and `store build`,
 //! which write the image path they are given) and never needs root. Design: `docs/architecture/boot.md`.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -3799,6 +3800,12 @@ const VAULT_TEST: &str = "vault";
 /// The `approval` kernel (#328, approval.md): every ask of `fetcher`'s
 /// answered as `APPROVAL_SCRIPT` says; see `kernel/tests/approval.rs`.
 const POLICY_TEST: &str = "policy";
+/// The `evidence` kernel (#352, evidence.md): the trail streamed to a
+/// collector the runner runs, then checked on the host; see
+/// `kernel/tests/evidence.rs`.
+const EVIDENCE_TEST: &str = "evidence";
+/// The line on which the runner stops the `evidence` kernel's collector.
+const EVIDENCE_STOP: &str = "evidence: stop the collector";
 
 /// One `policy` kernel bundle's body (#339): `worker` and `spare` as the
 /// runtime's table 6 has them, but for `worker`'s pages and tokens and
@@ -4158,6 +4165,12 @@ const AUDIT_BLOCKS: u64 = 16;
 const KNOWLEDGE_TEST: &str = "knowledge";
 const KNOWLEDGE_BLOCKS: u64 = 512;
 /// `trust` shows the anchor at start; then the runner types `audit`.
+/// The `evidence` kernel (#352): `trust` says the collector is silent
+/// once the runner stops it.
+const EVIDENCE_SCRIPT: &[console::Step] = &[
+    ("trust: ready", ""),
+    ("evidence: the collector has not answered for ", ""),
+];
 const AUDIT_SCRIPT: &[console::Step] = &[
     ("trust: ready", ""),
     ("audit: boot 1, 1 records, head ", "audit\n"),
@@ -4888,6 +4901,174 @@ fn secrets_audit(image: &Path, log: &str) -> Result<()> {
 /// right header on each granted request; the secret's value is in neither
 /// the trail, the console, nor the server's log; and the trail has each
 /// request, release, and refusal.
+/// An export directory holding `streams` as `audit/log/<b>`, for the
+/// verifier (#352).
+fn evidence_archive(dir: &Path, streams: &BTreeMap<u32, Vec<Vec<u8>>>) -> Result<()> {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).map_err(io_err("cannot create", dir))?;
+    let path = dir.join(store_image::ARCHIVE);
+    let bytes: usize = streams.values().flatten().map(Vec::len).sum();
+    let blocks = (bytes / pharos_store::BLOCK) as u64 * 2 + 64;
+    let mut store = pharos_store::Store::format(store_image::FileDevice::create(&path, blocks)?)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    for (b, records) in streams {
+        let name = format!("audit/log/{b}");
+        for r in records {
+            store
+                .append(name.as_bytes(), r)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The `evidence` kernel's checks on the host (#352, evidence.md): the
+/// collector's copy against the trail, the verifier against tampered
+/// copies, the report, the prompt's HMAC, and the warning.
+fn evidence_audit(out: &Path, log: &str) -> Result<()> {
+    use pharos_proto::audit::{Kind, Record, action, client};
+    let image = out.join(STORE_IMAGE);
+    let dir = out.join("collector");
+    let public = sign::anchor_public(&TEST_DEVICE_KEY);
+    let export = out.join("evidence-export");
+    let _ = fs::remove_dir_all(&export);
+    store_image::export(&image, &export, &public)?;
+    let f = collector::verify(&export, &dir)?;
+    if !f.problems.is_empty() {
+        return Err(format!(
+            "the trail differs from the collector's copy: {:?}",
+            f.problems
+        ));
+    }
+    // The trail as the store holds it, and as the collector does.
+    let mut trail: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut store = pharos_store::Store::mount(store_image::FileDevice::open(&image)?)
+        .map_err(|e| format!("{}: {e}", image.display()))?;
+    let paths: Vec<Vec<u8>> = store.list(b"audit/log/").map(<[u8]>::to_vec).collect();
+    for p in paths {
+        let b: u32 = String::from_utf8_lossy(&p["audit/log/".len()..])
+            .parse()
+            .map_err(|_| "an audit stream with no boot number".to_owned())?;
+        let mut records = Vec::new();
+        store
+            .records(&p, |r| records.push(r.to_vec()))
+            .map_err(|e| format!("{}: {e}", String::from_utf8_lossy(&p)))?;
+        trail.insert(b, records);
+    }
+    let anchored = collector::read_logs(&dir)?;
+    let (&boot, records) = trail.iter().next_back().ok_or("the trail is empty")?;
+    let held = anchored.get(&boot).map_or(0, Vec::len);
+    let parsed: Vec<Record<'_>> = records.iter().filter_map(|r| Record::parse(r)).collect();
+    // Everything before the collector stopped is anchored: up to the first
+    // failure on the network path, which comes before the service's own
+    // `failing` record.
+    if !parsed
+        .iter()
+        .any(|r| r.entry.action == action::EVIDENCE && r.entry.detail.starts_with(b"failing"))
+    {
+        return Err("the evidence service never recorded the collector failing".into());
+    }
+    let failing = parsed
+        .iter()
+        .position(|r| {
+            [client::TLS, client::GATEWAY, client::EVIDENCE].contains(&r.client)
+                && r.entry.outcome == pharos_proto::audit::outcome::FAILED
+        })
+        .unwrap_or(parsed.len());
+    if held < failing {
+        return Err(format!(
+            "the collector holds {held} records of boot {boot}; {failing} came before it stopped"
+        ));
+    }
+    // The verifier finds a dropped, a rewritten, and a rolled-back copy.
+    for (what, change) in [("dropped", 0usize), ("rewritten", 1), ("rolled back", 2)] {
+        let mut copy = trail.clone();
+        let r = copy.get_mut(&boot).ok_or("no boot")?;
+        match change {
+            0 => {
+                r.remove(held / 2);
+            }
+            1 => {
+                let last = r[held / 2].len() - 1;
+                r[held / 2][last] ^= 1;
+            }
+            _ => r.truncate(held / 2),
+        }
+        let tampered = out.join(format!("evidence-{}", what.replace(' ', "-")));
+        evidence_archive(&tampered, &copy)?;
+        if collector::verify(&tampered, &dir)?.problems.is_empty() {
+            return Err(format!("the verifier did not find a {what} record"));
+        }
+    }
+    // The report, from the collector's copy and the export.
+    let report = evidence::report(&dir, &public, None, Some(&export))?;
+    for want in [
+        format!("| {boot} | {held} |"),
+        "## Inference (HMACs only)".into(),
+        "**Inference:** 2 calls".into(),
+        "worker start owner".into(),
+    ] {
+        if !report.contains(&want) {
+            return Err(format!("the report has no {want:?}:\n{report}"));
+        }
+    }
+    let _ = evidence::otlp(&dir, &public)?;
+    // The prompt's HMAC, never its text.
+    let prompt = b"hello hello";
+    let hashed = format!("p{}", collector::hashed(&TEST_DEVICE_KEY, prompt));
+    let intents = parsed
+        .iter()
+        .filter(|r| r.entry.action == action::INFER && r.entry.kind == Kind::Intent)
+        .filter(|r| r.entry.detail == hashed.as_bytes())
+        .count();
+    let ends = parsed
+        .iter()
+        .filter(|r| r.entry.action == action::INFER && r.entry.kind == Kind::Event)
+        .filter(|r| {
+            r.entry.detail.starts_with(b"o") && r.entry.detail.split(|b| *b == b' ').count() == 3
+        })
+        .count();
+    if intents != 2 || ends < 1 {
+        return Err(format!(
+            "{intents} infer intents carry the prompt's HMAC {hashed} (want 2), {ends} end events its output's"
+        ));
+    }
+    let raw: Vec<u8> = trail.values().flatten().flatten().copied().collect();
+    let collected: Vec<u8> = anchored.values().flatten().flatten().copied().collect();
+    let has = |hay: &[u8]| hay.windows(prompt.len()).any(|w| w == prompt);
+    if has(&raw) || has(&collected) {
+        return Err("the prompt's text reached the trail or the collector".into());
+    }
+    // A steady state writes nothing: no record from the network path or
+    // the service in the kernel's quiet window.
+    let quiet = log
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("evidence: quiet from "))
+        .and_then(|w| w.split_once(" to "))
+        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+        .ok_or("the kernel printed no quiet window")?;
+    let loud: Vec<_> = parsed
+        .iter()
+        .filter(|r| (quiet.0..=quiet.1).contains(&r.time))
+        .filter(|r| {
+            [
+                client::TLS,
+                client::VAULT,
+                client::GATEWAY,
+                client::EVIDENCE,
+            ]
+            .contains(&r.client)
+        })
+        .map(|r| (r.sequence, r.client, action::name(r.entry.action)))
+        .collect();
+    if !loud.is_empty() {
+        return Err(format!("records in the quiet window: {loud:?}"));
+    }
+    // `trust`'s warning is the script's last step (EVIDENCE_SCRIPT).
+    let _ = log;
+    Ok(())
+}
+
 fn vault_audit(image: &Path, log: &str, server_log: &Path) -> Result<()> {
     let value = pharos_services::TEST_SECRET_VALUE;
     let seen = fs::read_to_string(server_log).map_err(io_err("cannot read", server_log))?;
@@ -5981,7 +6162,11 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         timeout.max(LARGE_FILE_TIMEOUT)
     } else if name == HEALTH_TEST {
         timeout.max(HEALTH_TIMEOUT)
-    } else if name == IDENTITY_TEST || name == APPROVAL_TEST || name == POLICY_TEST {
+    } else if name == IDENTITY_TEST
+        || name == APPROVAL_TEST
+        || name == POLICY_TEST
+        || name == EVIDENCE_TEST
+    {
         timeout.max(IDENTITY_TIMEOUT)
     } else if name == S1_TEST {
         timeout.max(S1_TIMEOUT)
@@ -6041,9 +6226,14 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec())),
         );
         kernel_modules(paths, &files)?
-    } else if name == VAULT_TEST || name == APPROVAL_TEST {
+    } else if name == VAULT_TEST || name == APPROVAL_TEST || name == EVIDENCE_TEST {
         // The boot image, with the test authority as its one root and
-        // `fetcher`'s manifest (#284, #328).
+        // `fetcher`'s manifest (#284, #328), or `worker`'s (#352).
+        let manifest = if name == EVIDENCE_TEST {
+            "agents/worker.manifest"
+        } else {
+            "agents/fetcher.manifest"
+        };
         let mut files = programs.clone();
         files.push((
             "system/tls/roots".into(),
@@ -6051,7 +6241,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         ));
         files.extend(
             (fs_image::TEST_MANIFESTS.iter())
-                .filter(|(path, _)| *path == "agents/fetcher.manifest")
+                .filter(|(path, _)| *path == manifest)
                 .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec())),
         );
         kernel_modules(paths, &files)?
@@ -6116,6 +6306,39 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         arg.push(&file);
         extra.extend(["-fw_cfg".into(), arg]);
     }
+    // The collector (#352), on the host's loopback, which slirp gives the
+    // guest as 10.0.2.2; stopped on the kernel's cue.
+    let _collector = if name == EVIDENCE_TEST {
+        let file = out.join("secrets");
+        let text = format!(
+            "{} {}\n",
+            pharos_services::COLLECTOR_TOKEN_NAME,
+            pharos_services::COLLECTOR_TOKEN_VALUE
+        );
+        fs::write(&file, text).map_err(io_err("cannot write", &file))?;
+        let mut arg = OsString::from(format!("name={SECRETS_NAME},file="));
+        arg.push(&file);
+        extra.extend(["-fw_cfg".into(), arg]);
+        let dir = out.join("collector");
+        let _ = fs::remove_dir_all(&dir);
+        let c = collector::Collector::open(&dir, sign::anchor_public(&TEST_DEVICE_KEY))?;
+        let listener = collector::bind(&format!("127.0.0.1:{}", pharos_services::COLLECTOR.1))?;
+        let _ = fs::remove_file(&log);
+        let (tls, serial) = (out.join("tls"), log.clone());
+        Some(std::thread::spawn(move || {
+            let stop = || fs::read_to_string(&serial).is_ok_and(|l| l.contains(EVIDENCE_STOP));
+            collector::serve_until(
+                c,
+                &listener,
+                &tls.join("good.pem"),
+                &tls.join("good.key"),
+                pharos_services::COLLECTOR_TOKEN_VALUE,
+                &stop,
+            )
+        }))
+    } else {
+        None
+    };
     let _vault_server = if name == VAULT_TEST || name == APPROVAL_TEST || name == BRIDGE_TEST {
         Some(vault_server::start(&out.join("tls"), &out.join("secrets"))?)
     } else {
@@ -6181,6 +6404,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         DEPUTY_TEST,
         IDENTITY_TEST,
         POLICY_TEST,
+        EVIDENCE_TEST,
     ];
     if service_store.contains(&name.as_str()) {
         store_image::service(&out.join(STORE_IMAGE))?;
@@ -6235,6 +6459,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         VAULT_TEST => (VAULT_SCRIPT, VAULT_REFUSED),
         APPROVAL_TEST => (APPROVAL_SCRIPT, APPROVAL_REFUSED),
         POLICY_TEST => (POLICY_SCRIPT, POLICY_REFUSED),
+        EVIDENCE_TEST => (EVIDENCE_SCRIPT, &[]),
         BUDGETS_TEST => (BUDGETS_SCRIPT, &[]),
         EXHAUSTION_TEST => (EXHAUSTION_SCRIPT, &[]),
         AUDIT_TEST => (AUDIT_SCRIPT, &[]),
@@ -6404,6 +6629,8 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 &out.join(STORE_IMAGE),
                 &out.join("tls").join("vault-server.log"),
             )
+        } else if name == EVIDENCE_TEST && run.status == Some(33) {
+            evidence_audit(&out, &clean_log(&run.log))
         } else if name == VAULT_TEST && run.status == Some(33) {
             vault_audit(
                 &out.join(STORE_IMAGE),

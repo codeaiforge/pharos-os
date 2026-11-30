@@ -271,11 +271,34 @@ pub fn read_logs(dir: &Path) -> Result<BTreeMap<u32, Vec<Vec<u8>>>> {
 /// Serves `POST /v1/batch` over TLS on `listen`, one connection at a
 /// time, until stopped.
 pub fn serve(
-    mut collector: Collector,
+    collector: Collector,
     listen: &str,
     cert: &Path,
     key: &Path,
     token: &str,
+) -> Result<()> {
+    let listener = bind(listen)?;
+    println!(
+        "collector: listening on {listen}, keeping {}",
+        collector.dir.display()
+    );
+    serve_until(collector, &listener, cert, key, token, &|| false)
+}
+
+/// Listens on `listen`.
+pub fn bind(listen: &str) -> Result<TcpListener> {
+    TcpListener::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))
+}
+
+/// Serves on `listener` until `stop` says so (checked every 50 ms between
+/// connections): the `evidence` kernel's runner stops it mid-run (#352).
+pub fn serve_until(
+    mut collector: Collector,
+    listener: &TcpListener,
+    cert: &Path,
+    key: &Path,
+    token: &str,
+    stop: &dyn Fn() -> bool,
 ) -> Result<()> {
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -291,14 +314,19 @@ pub fn serve(
     .and_then(|b| b.with_no_client_auth().with_single_cert(certs, key))
     .map_err(|e| format!("cannot use that certificate and key: {e}"))?;
     let config = Arc::new(config);
-    let listener =
-        TcpListener::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
-    println!(
-        "collector: listening on {listen}, keeping {}",
-        collector.dir.display()
-    );
-    for stream in listener.incoming() {
-        let Ok(tcp) = stream else { continue };
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("cannot poll the listener: {e}"))?;
+    while !stop() {
+        let tcp = match listener.accept() {
+            Ok((tcp, _)) => tcp,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let _ = tcp.set_nonblocking(false);
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
         let Ok(conn) = rustls::ServerConnection::new(config.clone()) else {

@@ -17,7 +17,9 @@
 //! least every 60 s. It keeps no state: a restart asks again. It records
 //! `started`, `failing <what>` at the first failure, and `ok <boot>
 //! <count>` at the first batch taken after; while the collector takes
-//! none it reports the seconds to `init` once a minute, for `trust`.
+//! none it reports the seconds to `init` once a minute, for `trust`, and
+//! tries again after a wait that doubles from a second to 10 minutes: each
+//! failed try writes two records, the TLS service's and the gateway's.
 
 #![no_std]
 #![no_main]
@@ -53,10 +55,13 @@ const STORE_US: u64 = 10_000_000;
 const AUDIT_US: u64 = 2_000_000;
 const TICK_US: u64 = 1_000_000;
 /// The latest head alone at least this often, so the collector can tell
-/// a silent Pharos from an idle one.
-const ALIVE_US: u64 = 60_000_000;
-/// How often `trust` hears that the collector takes nothing.
-const SILENT_US: u64 = 60_000_000;
+/// a silent Pharos from an idle one; how often `trust` hears that the
+/// collector takes nothing; and the longest wait between tries while it
+/// fails. Argument 1 (the `evidence` kernel, #352): 3 s, 2 s, and 3 s.
+const INTERVALS: [(u64, u64, u64); 2] = [
+    (60_000_000, 60_000_000, 600_000_000),
+    (3_000_000, 2_000_000, 3_000_000),
+];
 /// The store buffer: records first, then heads.
 const BUFFER: usize = 64 * 1024;
 const RECORD_ROOM: usize = MAX_BODY - RECORDS;
@@ -110,6 +115,13 @@ struct Evidence {
     last_sent: u64,
     failing: Option<Failure>,
     last_silent: u64,
+    alive_us: u64,
+    silent_us: u64,
+    /// The wait before the next try while failing: it doubles from a tick
+    /// to `retry_max_us`, as each failed try writes records (the TLS
+    /// service's and the gateway's) that would make the next (#352).
+    retry_us: u64,
+    retry_max_us: u64,
 }
 
 impl Evidence {
@@ -302,6 +314,14 @@ impl Evidence {
 
     fn tick(&mut self) {
         let now = uptime();
+        if self.failing.is_some() && now.saturating_sub(self.last_silent) >= self.silent_us {
+            self.last_silent = now;
+            let secs = now.saturating_sub(self.last_ok) / 1_000_000;
+            let _ = try_send(REPORT, &silent_report(secs.min(u32::MAX.into()) as u32));
+        }
+        if self.failing.is_some() && now.saturating_sub(self.last_sent) < self.retry_us {
+            return;
+        }
         let boots = self.boots();
         let mut result = Ok(false);
         for &b in &boots {
@@ -311,7 +331,7 @@ impl Evidence {
             }
         }
         if result == Ok(false)
-            && now.saturating_sub(self.last_sent) >= ALIVE_US
+            && now.saturating_sub(self.last_sent) >= self.alive_us
             && let Some(&latest) = boots.last()
         {
             result = self.alive(latest).map(|()| true);
@@ -321,6 +341,7 @@ impl Evidence {
             Ok(true) => {
                 self.last_sent = now;
                 self.last_ok = now;
+                self.retry_us = TICK_US;
                 if self.failing.take().is_some() {
                     let mut d = Vec::from(&b"ok "[..]);
                     if let Some((b, n)) = self.held.iter().next_back() {
@@ -333,6 +354,9 @@ impl Evidence {
             }
             Err(f) => {
                 self.last_sent = now;
+                if self.failing.is_some() {
+                    self.retry_us = (self.retry_us * 2).min(self.retry_max_us);
+                }
                 // What the collector holds is asked again after a failure.
                 self.held.clear();
                 if self.failing.is_none() {
@@ -352,11 +376,6 @@ impl Evidence {
                     }
                     self.record(outcome::FAILED, &d);
                     self.failing = Some(f);
-                }
-                if now.saturating_sub(self.last_silent) >= SILENT_US {
-                    self.last_silent = now;
-                    let secs = now.saturating_sub(self.last_ok) / 1_000_000;
-                    let _ = try_send(REPORT, &silent_report(secs.min(u32::MAX.into()) as u32));
                 }
             }
         }
@@ -397,7 +416,8 @@ fn attach(service: Handle, msg: &[u8]) -> Option<Mapped> {
     sent.then_some(buf)
 }
 
-fn main(_arg: u64) -> u64 {
+fn main(arg: u64) -> u64 {
+    let (alive_us, silent_us, retry_max_us) = INTERVALS[usize::from(arg == 1)];
     let Ok(reply) = endpoint_create() else {
         say(b"evidence: cannot create an endpoint");
         return 1;
@@ -421,6 +441,10 @@ fn main(_arg: u64) -> u64 {
         last_sent: 0,
         failing: None,
         last_silent: uptime(),
+        alive_us,
+        silent_us,
+        retry_us: TICK_US,
+        retry_max_us,
     };
     if send(REPORT, b"ready", 0, 0, 0).is_err() {
         return 1;
