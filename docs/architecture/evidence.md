@@ -1,0 +1,139 @@
+# Evidence: the stream, the collector, and the report
+
+## 1. Status
+
+- **Design:** **Accepted**: approved by the maintainer on 2026-11-30 (#347), with each open question decided as recommended (section 7). It follows [D-040](../project/decision-log.md#d-040-evidence-export-observability-and-anchoring) (accepted 2026-11-30) and builds on the signed audit head ([release-integrity.md](release-integrity.md), D-047), the offline export (D-048), and the gateway and vault ([gateway.md](gateway.md), D-035).
+- **Implementation:** **planned**. Nothing in this document is built yet.
+
+## 2. Context
+
+What exists at M6.6 (checked at `296455b`):
+
+- **The trail.** `audit` is the only writer of the `audit` namespace: one stream `log/<boot>` per boot, each record chained with SHA-256 by the store (D-017). After each record it appends a 160-byte signed head to `head/<boot>`: magic `PHAROSAH`, boot, record count, chain head, boot measurement, uptime, and an Ed25519 signature with the `AuditAnchor` key (`pharos_image::head`). Its protocol is `APPEND`, `HEAD`, and `ROTATE`; nothing on Pharos reads records back.
+- **The store.** A client's capability is badged with a namespace number and, in bit 16, read-only. `read` copies a byte range of a file or stream into the client's attached buffer, checking each stream record's CRC and chain value.
+- **The export.** Only offline: `cargo xtask store export` checks each stream against its signed head, with the VM stopped. `cargo xtask store audit --key` checks a trail.
+- **The gateway.** It sends HTTPS requests on compiled routes, each naming the clients that may use it (`clients`), with the route's secret injected from the vault. It serves 2 clients; the runtime is client 1. **Each request writes six or seven records** (gateway.md, "Audit"): the gateway's intent and outcome, two vault releases, and the TLS service's connection intent and outcome.
+- **Inference.** The runtime records an `infer` intent before it passes a prompt to the inference service, and the outcome when generation starts; both details are empty. No record holds a prompt or an output.
+- **Keys.** The kernel derives keys from the per-VM device secret by purpose (`kernel/src/key.rs`: `AuditAnchor`, the slot record's key), and hands a `Key(<purpose>)` capability to one service. The host derives the same keys from its key file.
+
+## 3. Design
+
+### Overview
+
+```mermaid
+flowchart LR
+    audit["audit"]:::service --> store[("store: audit namespace")]
+    store -- "read-only" --> evidence["evidence (new)"]:::service
+    evidence -- "client 2, route evidence (quiet)" --> gateway["gateway"]:::service
+    gateway --> tls["TLS"]:::service
+    tls -- "HTTPS" --> collector["collector (off the host)"]
+    collector --> files[("records and heads")]
+    files --> xtask["cargo xtask evidence: verify, otlp, report"]
+    classDef service fill:#eef,stroke:#447
+```
+
+The `evidence` service reads records and signed heads from the store, read-only, and sends them through the gateway to a collector the operator runs on another machine. The collector checks each batch against its signed head and keeps it, append-only. On the host, `cargo xtask evidence` verifies an export against the collector, maps records to OTLP, and writes the report.
+
+### The `evidence` service
+
+- **Started by `init`** after the gateway, unprivileged, with: the console; its endpoint; `init`'s report endpoint; the store, badged for namespace `audit`, **read-only**; the gateway as client 2; and `audit` as client 7 (its own records). Memory: 2 MiB, including a 64 KiB buffer attached to the store and one attached to the gateway.
+- **It holds no other capability:** no `trust`, no runtime, no writable store, no key. A compromised `evidence` can read the trail and send it to the collector, nothing more.
+- **Reading.** It reads `log/<n>` and `head/<n>` with the store's `read`, so `audit` does not change. D-040 item 1 first said "a read-only operation on `audit`"; a read-only store capability does the same with no new code in `audit`, and D-040 was corrected to say so (open question 2).
+- **What it sends.** For each boot, from the oldest `log/<n>` in the store, it sends the records the collector lacks, up to the count of the latest signed head, then that head. Records after the last signed head wait for the next one.
+- **When.** A batch at most once a second, while there are records to send. The latest head, alone, at least every 60 s, so the collector can tell a silent Pharos from an idle one. Records never wait for the collector: the trail is the record, the collector a copy.
+- **Restarts.** It keeps no state. At start it asks the collector what it holds for each boot (the reply to a head-only batch) and resumes from there.
+
+### The route, and why it is quiet
+
+Six or seven records per request would feed themselves: every batch writes records that need the next batch, so an idle system would send one batch a second forever and fill the trail with records of its own sending.
+
+- **The route `evidence`** is a compiled route with `clients = [2]`, `POST /v1/batch`, `max_body` 60 KiB, `max_answer` 256 bytes, `approve = none`, its secret a bearer token in the secrets file, and a new field **`quiet = true`**.
+- **On a quiet route** the gateway, the vault, and the TLS service write no record for a request that succeeds. A refusal or a failure is still recorded. `cargo xtask` refuses a quiet route that names a client other than 2, or that has an approval mark.
+- **What `evidence` records itself:** `evidence started`, `evidence failing <status>` at the first failure, and `evidence ok <boot> <count>` at the first success after one. A steady state writes nothing.
+- **What that gives up:** no record on Pharos of each successful batch. The collector has them, and a missing batch shows there as a gap in time.
+
+### Batches and the collector's API
+
+`POST /v1/batch`, body:
+
+| Bytes | Field |
+| --- | --- |
+| 0..160 | The signed head for boot `b` (`pharos_image::head`) |
+| 160..168 | `from`: the number of the first record that follows |
+| 168.. | Records `from` to the head's count, each as the store keeps it (storage.md part 8): length (u32), CRC-32 (u32), chain value (32 bytes), payload |
+
+- The collector refuses with `400` a batch that does not parse, and with `409` a head whose signature does not verify under the device's public key, whose chain value differs from the one the records reach, whose count is below the one it holds for `b`, or whose chain at a count it already holds differs. It keeps nothing from a refused batch.
+- On `200`, it appends the records to `log/<b>` and the head to `head/<b>` in its directory, `<public key>/`, fsyncs, and answers `<b> <count>`, the count it now holds. A head-only batch (`from` = its count) is how `evidence` asks.
+- It checks the bearer token, and keeps a line per batch in `collector.log` (time, boot, from, count, the client's address) for the gap report.
+- It is a host program, `cargo xtask collector serve --dir <DIR> --public <HEX> --token-file <FILE> --cert <PEM> --key <PEM> --listen <ADDR>` (open question 3), on std and the `rustls` already in the tree. The device's public key is the one `cargo xtask` prints from the device key file at enrollment (D-047).
+
+### Content addressing
+
+- **A new key purpose, `EvidenceHash`** (`pharos evidence v1`), handed to the runtime.
+- **The `infer` intent's detail** becomes `p<32 hex>`, the first 16 bytes of HMAC-SHA256 of the prompt's bytes. **A new `infer` event at the session's end** carries `o<32 hex> <prompt tokens> <generated tokens>`, the HMAC of the output's bytes, which the runtime already relays. 16 bytes leave room in the 64-byte detail; without the key, no one can search for a collision.
+- **`cargo xtask evidence hash --key <device.key> <FILE>`** prints the value for a disclosed prompt or output, to compare with the record.
+- **No text:** no record holds a prompt or an output. The `evidence` test checks it.
+- **Unchanged:** the gateway's intent keeps its 8-byte plain SHA-256 prefix over the request (M6.4 binds approvals to it). It confirms a guess of the whole request, path and body, not of a prompt inside it.
+
+### OTLP
+
+- **`cargo xtask evidence otlp <DIR>`** writes OTLP/JSON (`ExportLogsServiceRequest`) from records the collector verified: one log record per audit record, its sequence, time, client, action, kind, outcome, and detail as attributes.
+- `infer` records also carry the GenAI attributes, pinned at **semantic-conventions-genai v0.1.0** (`schema_url` set to it): the operation, the model, the agent's name, and the token counts. Each name is checked against v0.1.0's registry when it is built (#351).
+- It runs on the host only. A change in the conventions changes `xtask`, not Pharos. Sending the JSON to an OpenTelemetry Collector is the operator's.
+
+### The report
+
+`cargo xtask evidence report <DIR> --public <HEX> --sums <SHA256SUMS>` writes one Markdown page, from records that verified:
+
+- the boots, each with its record count, its last anchored head and its time, and its measurement against `SHA256SUMS`;
+- agents and their owners; grants and revocations; approvals with their digests and approvers; refusals; policy versions applied or refused; stops;
+- inference: calls, models, and token counts, with the HMACs;
+- **what did not verify, listed, never summarised:** gaps in time over 120 s in `collector.log`, unsigned records, and any mismatch with an export.
+
+### The verifier
+
+`cargo xtask evidence verify <EXPORT> <DIR>` compares an offline export (D-048) with what the collector holds, per boot:
+
+- **dropped or rolled back:** the export has fewer records than the collector's latest head;
+- **rewritten:** a chain value differs at a count both hold;
+- **not anchored:** records after the collector's latest head, listed as not yet anchored.
+
+## 4. Security
+
+| Threat | Mitigation |
+| --- | --- |
+| The trail is rolled back to an older genuine copy, or rewritten by the host | Records anchored at the collector before the change are compared there (`evidence verify`); the collector is off the host. **Limit:** records written since the last batch are not anchored; a host that also runs the collector stays trusted (until M8.2) |
+| `evidence` is compromised | It holds the audit namespace read-only, one quiet route, and its own audit client; it cannot write the trail or reach another destination. It can stop sending, which the collector sees as a gap |
+| A false batch reaches the collector | The head must verify under the device's key, and the records must reach its chain value; a head may not go back or fork |
+| The quiet route hides traffic | It is compiled, only client 2 may use it, it carries no approval mark, and `xtask` refuses any other quiet route. Failures are recorded |
+| A prompt is guessed from the trail | Only keyed HMACs; the key is derived from the device secret |
+| OTLP conventions change | Mapping on the host only; pinned at v0.1.0 |
+
+## 5. Testing
+
+| Where | What |
+| --- | --- |
+| Host | The batch codec; the collector's refusals (a bad signature, a chain that does not reach, a count that goes back, a fork); `verify` on a dropped, a rewritten, and a rolled-back copy; the HMAC against a fixed vector; the OTLP mapping and the report against a fixed trail |
+| QEMU, `evidence` (#352) | The runner runs the collector with a test certificate and token. Agents run an inference with a known prompt and a granted request. The runner waits until the collector holds the trail's latest head, then stops QEMU. On the host: the collector's records equal the export; the report regenerated from them matches; `verify` reports a dropped, a rewritten, and a rolled-back copy; the known prompt's text appears nowhere, its HMAC in the `infer` record; with the collector stopped, `trust` shows the warning; a steady state writes no records |
+| CI | A throwaway branch whose `evidence` skips a record must fail `evidence` |
+
+## 6. Alternatives
+
+- **Record every batch:** the feedback loop above. Rejected.
+- **Trigger only on records not caused by `evidence`:** the TLS service's records do not name the gateway's client, so the trigger would parse details. Rejected for open question 1.
+- **Sigstore Rekor, RFC 3161 (D-040 g, h):** not now. A collector can forward heads later, with no change on Pharos.
+
+## 7. Open questions
+
+Decided as recommended by the maintainer on 2026-11-30.
+
+
+1. **Quiet route.** Recommended: as above. Alternative: record every batch and send only when records not caused by `evidence` arrive, which needs details parsed.
+2. **How `evidence` reads.** Recommended: a read-only store capability on `audit`, with no change to `audit`; D-040 item 1 is then corrected to say so. Alternative: a `READ` operation in `audit`, as D-040 worded it.
+3. **The collector's packaging.** Recommended: `cargo xtask collector serve` for M6.7. A separate binary for operators is a later change.
+4. **HMAC length.** Recommended: 16 bytes, which fits the 64-byte detail.
+5. **OTLP signal.** Recommended: logs, one per record. Alternative: spans, which records with an intent and outcome could form; that is left for the dashboard (M6.8).
+
+## Implementation issues
+
+#348 the stream, #349 the collector and verifier, #350 HMAC in `infer` records, #351 OTLP and the report, #352 the `evidence` test kernel, #353 the gate.

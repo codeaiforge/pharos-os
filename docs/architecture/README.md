@@ -29,6 +29,8 @@ Each document's own Status section says what is **implemented**, **placeholder**
 - [The credential vault and the egress gateway](gateway.md) — secrets from the host at each boot, the vault, routes, the gateway's HTTP/1.1, injection and stripping, and the new trust boundary (M6.2, D-035; accepted, planned).
 - [Identity, owners, and actor resolution](identity.md) — people in the store, changed only from the trusted path; `login` with a passphrase; an owner for every agent; roles as data only; actors resolved from the trail (M6.5, D-038; accepted, planned).
 - [Payload approval, four eyes, and timeouts](approval.md) — every byte of a payload paged on `trust`; its SHA-256 approved and checked where the bytes leave; routes marked `none`, `one`, or `two`; two distinct approvers, neither the requester; no answer denies (M6.4, D-037; accepted, planned).
+- [Runtime policy](policy.md) — signed, versioned bundles within the compiled ceilings; the diff on the trusted console; applied on a yes (M6.6, D-039; accepted, implemented).
+- [Evidence](evidence.md) — the `evidence` service streams records and signed heads through a quiet gateway route to a collector off the host; OTLP, the report, and the verifier on the host (M6.7, D-040; accepted, planned).
 - [The foreign-agent bridge](bridge.md) — a Linux guest with no network, one virtio-serial port joined by a host socket, the bridge service and `BIND`, frames, the launch tool's checks, and the guest image (M6.3, D-036; accepted, planned).
 
 **AI and agents**
