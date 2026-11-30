@@ -5325,7 +5325,9 @@ fn bridge_audit(image: &Path, log: &str) -> Result<()> {
         " client 3 Event refuse guest task 2/1 https other  outcome 2 no grant",
         "gateway outcome 2 c1 items status 1",
         " client 3 Event refuse guest task 2/1 https other  outcome 2 not askable",
-        " client 3 Event refuse guest task 2/1   outcome 2 3 requests refused",
+        // The path refused is refused before it is sent since #332 (the
+        // gateway's check at `MARK`), so it counts among the refused.
+        " client 3 Event refuse guest task 2/1   outcome 2 4 requests refused",
     ]
     .map(String::from)
     .to_vec();
