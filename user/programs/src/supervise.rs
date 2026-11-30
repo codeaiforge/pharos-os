@@ -23,12 +23,13 @@ pub const INFO_US: u64 = 100_000;
 /// How long service `name` may answer no check before it is
 /// unresponsive: the inference service serves one generation at a time,
 /// the agent runtime waits for it up to twice [`pharos_proto::infer::GENERATE_US`] in one
-/// request (M4.5 review F1), and the store may be reading a 16 MiB image;
+/// request (M4.5 review F1), as the model broker does (#366), and the store
+/// may be reading a 16 MiB image;
 /// compiled, never configured (services.md).
 pub fn quiet_us(name: &str) -> u64 {
     match name {
         "infer" => 600_000_000,
-        "agents" => 180_000_000,
+        "agents" | "broker" => 180_000_000,
         "store" => 60_000_000,
         _ => 30_000_000,
     }
@@ -130,6 +131,9 @@ mod tests {
         // check (M4.5 review F1).
         assert!(quiet_us("agents") > 2 * GENERATE_US + CHECK_US);
         assert!(!unresponsive("agents", 0, 2 * GENERATE_US + CHECK_US));
+        // The broker forwards it the same way (#366).
+        assert!(quiet_us("broker") > 2 * GENERATE_US + CHECK_US);
+        assert!(quiet_us("broker") > quiet_us("tls"));
     }
 
     #[test]

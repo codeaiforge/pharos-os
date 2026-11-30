@@ -355,6 +355,10 @@ name = "evidence"
 harness = false
 
 [[test]]
+name = "broker"
+harness = false
+
+[[test]]
 name = "vector_state"
 harness = false
 

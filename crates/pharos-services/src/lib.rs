@@ -103,6 +103,10 @@ pub enum Ep {
     /// audit services (#277): the TLS service's network requests have
     /// badge 1, its audit requests badge 2.
     Proxy,
+    /// The model broker's (M6.9, D-041, broker.md): it speaks `inference`
+    /// v1 to the agent runtime, client 1 ([`BROKER_RUNTIME`]), in place of
+    /// the inference service, in a table that has one.
+    Broker,
 }
 
 impl Ep {
@@ -121,6 +125,7 @@ impl Ep {
             Self::Vault => "vault",
             Self::Gateway => "gateway",
             Self::Proxy => "proxy",
+            Self::Broker => "broker",
         })
     }
 }
@@ -207,12 +212,22 @@ pub const MAX_APPROVABLE: usize = 4096;
 /// and 256 (gateway.md, "Paths").
 pub const MAX_TARGET: usize = 256 + 1 + 256;
 /// `trust`'s badge at the gateway (#325): it sends approvals, never
-/// requests, and attaches no buffer.
-pub const GATEWAY_TRUST: u8 = 3;
+/// requests, and attaches no buffer. One above the clients' badges
+/// ([`GATEWAY_CLIENTS`]): 3 until the broker became client 3 (#366).
+pub const GATEWAY_TRUST: u8 = GATEWAY_CLIENTS + 1;
 /// The runtime's badge at the gateway: every approval `trust` sends is
 /// for a request the runtime asked about, so only this client may use it
 /// (M6.4 review F10, #331).
 pub const GATEWAY_RUNTIME: u8 = 1;
+/// The model broker's badge at the gateway (broker.md): the only client a
+/// remote model's route may list (#369); no route lists it yet.
+pub const GATEWAY_BROKER: u8 = 3;
+/// The broker's badge at the inference service, its only client there in
+/// a table with a broker (broker.md).
+pub const INFER_BROKER: u32 = 4;
+/// The agent runtime's badge at the broker, and at the inference service
+/// in a table without one.
+pub const BROKER_RUNTIME: u32 = 1;
 
 /// Most fixed headers on a route.
 pub const MAX_ROUTE_HEADERS: usize = 4;
@@ -388,6 +403,11 @@ pub enum Broken {
     /// than `evidence`: its requests would go unrecorded (#356, M6.7
     /// review I3).
     Quiet,
+    /// A table with a `broker` (broker.md, #366) where the runtime holds
+    /// `SEND` on the inference service, or not on the broker, or where an
+    /// entry but the broker holds `SEND` on the inference service: an
+    /// agent's inference would pass the broker by.
+    Broker,
 }
 
 /// A rule a table's routes break (gateway.md).
@@ -417,8 +437,14 @@ pub enum BrokenRoute {
     Limit,
     /// A destination the gateway's entry does not list.
     Dest,
-    /// No client, or one outside the gateway's badges (1 and 2).
+    /// No client, or one outside the gateway's badges (1 to
+    /// [`GATEWAY_CLIENTS`]).
     Clients,
+    /// The broker's client ([`GATEWAY_BROKER`]) on a route that is no
+    /// remote model's (broker.md): a route listing it could carry an
+    /// agent's prompt with no redaction. There are no remote models yet
+    /// (#369), so every such route.
+    Broker,
     /// A route marked for approval whose longest request (its name, two
     /// zero bytes, the longest target, and `max_body`) is over
     /// [`MAX_APPROVABLE`]: no one could read it whole (approval.md, open
@@ -432,8 +458,9 @@ pub enum BrokenRoute {
 
 /// Largest body or answer on a route.
 pub const MAX_ROUTE_BYTES: u32 = 60 * 1024;
-/// The gateway's clients: the agent runtime (1) and test programs (2).
-pub const GATEWAY_CLIENTS: u8 = 2;
+/// The gateway's clients: the agent runtime (1), the `evidence` service
+/// and test programs (2), and the model broker (3, #366).
+pub const GATEWAY_CLIENTS: u8 = 3;
 
 // The route rules below mirror `pharos_proto::http` (this crate has no
 // dependencies); the gateway checks paths against them again at run time.
@@ -533,6 +560,10 @@ pub fn check_routes(routes: &[Route], dests: Option<usize>) -> Result<(), (usize
         }
         if r.clients.is_empty() || r.clients.iter().any(|c| !(1..=GATEWAY_CLIENTS).contains(c)) {
             return fail(BrokenRoute::Clients);
+        }
+        // #369 allows it on a remote model's route, and only there.
+        if r.clients.contains(&GATEWAY_BROKER) {
+            return fail(BrokenRoute::Broker);
         }
         if r.approve != Approve::None && longest_request(r) > MAX_APPROVABLE {
             return fail(BrokenRoute::Approvable);
@@ -693,6 +724,17 @@ pub fn check(table: &[Service]) -> Result<(), (usize, Broken)> {
             return Err((i, Broken::Quiet));
         }
     }
+    // With a broker, every inference goes through it (broker.md).
+    if table.iter().any(|s| s.name == "broker") {
+        let sends = |s: &Service, e: Ep| {
+            (s.caps.iter()).any(|g| g.object == Object::Endpoint(e) && g.rights & SEND != 0)
+        };
+        if let Some(i) = (table.iter()).position(|s| {
+            sends(s, Ep::Infer) != (s.name == "broker") || (s.is_runtime() && !sends(s, Ep::Broker))
+        }) {
+            return Err((i, Broken::Broker));
+        }
+    }
     Ok(())
 }
 
@@ -725,6 +767,8 @@ mod tests {
             ("vault", VAULT),
             ("bridge", BRIDGE),
             ("evidence", EVIDENCE),
+            ("approval", APPROVAL),
+            ("broker", BROKER),
         ] {
             assert_eq!(check(table), Ok(()), "{name}");
         }
@@ -733,7 +777,7 @@ mod tests {
     #[test]
     fn only_trust_holds_the_identity_namespace_at_its_handle_6() {
         // #310 (identity.md): the people's records, written only by `trust`.
-        for n in 0..=14 {
+        for n in 0..=15 {
             for s in table(n) {
                 for (i, g) in s.caps.iter().enumerate() {
                     let identity = matches!(g.object, Object::Endpoint(Ep::Store))
@@ -755,7 +799,7 @@ mod tests {
     #[test]
     fn a_vault_and_gateway_read_their_own_tables_routes() {
         // Each table's vault and gateway name the table itself (#288).
-        for n in 0..=14 {
+        for n in 0..=15 {
             let t = table(n);
             assert!(route_table(t).is_none_or(|a| a == n), "table {n}");
         }
@@ -767,6 +811,112 @@ mod tests {
         t[g].arg = 10;
         let v = t.iter().position(|s| s.name == "vault").unwrap();
         assert_eq!(check(&t), Err((v.min(g), Broken::Routes)));
+    }
+
+    #[test]
+    fn with_a_broker_every_inference_goes_through_it() {
+        // broker.md, #366: the broker table keeps the rules.
+        assert_eq!(check(BROKER), Ok(()));
+        let b = BROKER.iter().position(|s| s.name == "broker").unwrap();
+        assert_eq!(b, BROKER_ENTRY);
+        let runtime = BROKER.iter().position(Service::is_runtime).unwrap();
+        // The runtime's handle 5, where it held the inference service.
+        assert_eq!(
+            BROKER[runtime].caps[4],
+            send(Ep::Broker, BROKER_RUNTIME),
+            "the runtime's INFER handle"
+        );
+        assert_eq!(BOOT[AGENTS].caps[4], send(Ep::Infer, BROKER_RUNTIME));
+        // Only the broker sends to the inference service; it holds no store,
+        // key, or audit client (broker.md, "Overview").
+        let infer_senders: std::vec::Vec<&str> = (BROKER.iter())
+            .filter(|s| {
+                (s.caps.iter())
+                    .any(|g| g.object == Object::Endpoint(Ep::Infer) && g.rights & SEND != 0)
+            })
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(infer_senders, ["broker"]);
+        assert!(BROKER[b].caps.iter().all(|g| !matches!(
+            g.object,
+            Object::Endpoint(Ep::Store | Ep::Audit | Ep::Vault)
+                | Object::AuditAnchor
+                | Object::Secrets
+                | Object::EvidenceHash
+                | Object::Root
+        )));
+        assert!(
+            BROKER[b]
+                .caps
+                .contains(&send(Ep::Gateway, u32::from(GATEWAY_BROKER)))
+        );
+        // No other table has a broker (open question 1: not the release's).
+        for n in 0..=14 {
+            assert!(table(n).iter().all(|s| s.name != "broker"), "table {n}");
+        }
+
+        // The runtime keeps the inference service.
+        let mut caps = std::vec::Vec::from(BROKER[runtime].caps);
+        caps[4] = send(Ep::Infer, BROKER_RUNTIME);
+        let caps: &'static [Give] = caps.leak();
+        assert_eq!(
+            check(&with(BROKER, runtime, caps)),
+            Err((runtime, Broken::Broker))
+        );
+        // The runtime holds neither.
+        let mut caps = std::vec::Vec::from(BROKER[runtime].caps);
+        caps[4] = CONSOLE;
+        let caps: &'static [Give] = caps.leak();
+        assert_eq!(
+            check(&with(BROKER, runtime, caps)),
+            Err((runtime, Broken::Broker))
+        );
+        // Another entry beside the broker at the inference service.
+        let client = BROKER.len() - 1;
+        let mut caps = std::vec::Vec::from(BROKER[client].caps);
+        caps[1] = send(Ep::Infer, 2);
+        let caps: &'static [Give] = caps.leak();
+        assert_eq!(
+            check(&with(BROKER, client, caps)),
+            Err((client, Broken::Broker))
+        );
+        // A broker that does not send there itself.
+        const ALONE: [Give; 4] = [
+            CONSOLE,
+            receive(Ep::Broker),
+            REPORT,
+            send(Ep::Gateway, GATEWAY_BROKER as u32),
+        ];
+        assert_eq!(check(&with(BROKER, b, &ALONE)), Err((b, Broken::Broker)));
+        // Another service receiving on the broker's endpoint.
+        const THIEF: [Give; 3] = [CONSOLE, receive(Ep::Broker), REPORT];
+        assert_eq!(
+            check(&with(BOOT, INFER, &THIEF)),
+            Err((INFER, Broken::Receiver))
+        );
+        // Without a broker, the rule does not apply: the boot table's
+        // runtime holds the inference service.
+        assert_eq!(check(BOOT), Ok(()));
+    }
+
+    #[test]
+    fn the_gateway_s_badges_do_not_collide() {
+        // trust approves above the clients; the broker is client 3 (#366).
+        assert_eq!(GATEWAY_BROKER, 3);
+        const {
+            assert!(GATEWAY_BROKER <= GATEWAY_CLIENTS);
+            assert!(GATEWAY_TRUST > GATEWAY_CLIENTS);
+            assert!(GATEWAY_RUNTIME != GATEWAY_BROKER);
+        }
+        for n in 0..=15 {
+            assert!(
+                (table(n).iter()).all(|s| s.name == "broker"
+                    || !s
+                        .caps
+                        .contains(&send(Ep::Gateway, u32::from(GATEWAY_BROKER)))),
+                "table {n}: only the broker is gateway client 3"
+            );
+        }
     }
 
     #[test]
@@ -783,7 +933,7 @@ mod tests {
 
     #[test]
     fn every_tables_routes_keep_the_rules() {
-        for arg in 0..=14 {
+        for arg in 0..=15 {
             let dests = gateway_dests(table(arg));
             assert_eq!(check_routes(routes(arg), dests), Ok(()), "table {arg}");
         }
@@ -793,7 +943,7 @@ mod tests {
         assert_eq!(gateway_dests(BRIDGE), Some(1));
         assert_eq!(gateway_dests(VAULT), Some(1));
         // A table with a marked route lets its `trust` approve (#325).
-        for arg in 0..=14 {
+        for arg in 0..=15 {
             if routes(arg).iter().any(|r| r.approve != Approve::None) {
                 assert!(trust_approves(table(arg)), "table {arg}");
             }
@@ -957,8 +1107,16 @@ mod tests {
         });
         assert_eq!(check_routes(&[post], Some(1)), Ok(()));
         assert_eq!(check_routes(&[good], Some(0)), Err((0, BrokenRoute::Dest)));
-        let third = with(|r| r.clients = &[3]);
-        assert_eq!(check_routes(&[third], None), Err((0, BrokenRoute::Clients)));
+        let fourth = with(|r| r.clients = &[4]);
+        assert_eq!(
+            check_routes(&[fourth], None),
+            Err((0, BrokenRoute::Clients))
+        );
+        // The broker's client, on a route that is no remote model's (#366).
+        for clients in [&[3][..], &[1, 3]] {
+            let r = Route { clients, ..good };
+            assert_eq!(check_routes(&[r], None), Err((0, BrokenRoute::Broker)));
+        }
         assert_eq!(
             check_routes(&[good, good], None),
             Err((1, BrokenRoute::Name))

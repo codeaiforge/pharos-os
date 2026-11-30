@@ -29,6 +29,12 @@
 //!   `client: kill the inference service`: once the restarted one
 //!   answers, it has no buffer from before, and after attaching again it
 //!   generates the same text. Last `client: done`.
+//! - 6 (#366): under `init` in the `broker` table, handle 2 is the model
+//!   broker (client 2), not the service: its `INFO` is the service's, a
+//!   version 2 request, a client's `LIMIT` and `RELEASE`, no buffer, the
+//!   remote models 32 and 63 (`NO_MODEL` until #369) and the local model 9
+//!   (the service's `NO_MODEL`) are refused; "hello hello" with the test
+//!   model gives the host's text; `RESULT` is the service's record.
 
 #![no_std]
 #![no_main]
@@ -523,6 +529,135 @@ fn generate(f: &mut u64) {
     );
 }
 
+/// Mode 6 (#366): inference v1 through the model broker.
+fn broker(f: &mut u64) {
+    let Ok(reply) = endpoint_create() else {
+        report(f, "create a reply endpoint", false);
+        return;
+    };
+    let want = expected(reply);
+    report(f, "read the host's expected text", want.is_some());
+    let (r, n) = call(reply, Request::Info, SHORT_US);
+    let info = test_model(&r[..n]);
+    report(
+        f,
+        "broker INFO: inference v1, the service's 4 models, the test model's context 64",
+        info.is_some_and(|(m, count)| count == 4 && m.name == b"test" && m.context == 64),
+    );
+    let mut v2 = [0u8; 32];
+    let n = encode(&Request::Info, &mut v2).unwrap_or(0);
+    v2[0] = VERSION + 1;
+    let (r, len) = raw(SERVICE, reply, &v2[..n], SHORT_US);
+    report(
+        f,
+        "broker version 2: VERSION, supported 1 to 1",
+        versions(&r[..len]) == Some((VERSION, VERSION)),
+    );
+    let limit = Request::Limit {
+        client: 1,
+        tokens_per_min: u32::MAX,
+        prompt_tokens: u32::MAX,
+    };
+    report(
+        f,
+        "broker LIMIT and RELEASE from a client: NO_ACCESS",
+        status(&call(reply, limit, SHORT_US)) == Status::NoAccess
+            && status(&call(reply, Request::Release { client: 1 }, SHORT_US)) == Status::NoAccess,
+    );
+    let generate = |model| Request::Generate {
+        model,
+        max_new: NEW,
+        prompt_len: PROMPT.len() as u32,
+    };
+    report(
+        f,
+        "broker GENERATE with no buffer: NO_BUFFER",
+        status(&call(reply, generate(2), SHORT_US)) == Status::NoBuffer,
+    );
+    let mut msg = [0u8; 32];
+    let n = encode(&Request::Attach { len: 4096 }, &mut msg).unwrap_or(0);
+    let Some(buffer) = attach(SERVICE, &msg[..n], 4096) else {
+        report(f, "attach a prompt buffer", false);
+        return;
+    };
+    buffer.write_bytes(0, PROMPT);
+    report(
+        f,
+        "broker GENERATE with remote models 32 and 63: NO_MODEL",
+        [32, 63]
+            .iter()
+            .all(|&m| status(&call(reply, generate(m), SHORT_US)) == Status::NoModel),
+    );
+    report(
+        f,
+        "broker GENERATE with model 9: the service's NO_MODEL",
+        status(&call(reply, generate(9), SHORT_US)) == Status::NoModel,
+    );
+    let (r, n) = call(reply, generate(2), GENERATE_US);
+    let started = Started::parse(&r[..n]);
+    report(
+        f,
+        "broker GENERATE: a session, 5 prompt tokens",
+        started.is_some_and(|s| s.prompt_tokens == 5),
+    );
+    let Some(started) = started else {
+        return;
+    };
+    let session = started.session;
+    let mut text = Vec::new();
+    let mut stop = None;
+    for _ in 0..40 {
+        let (r, n) = call(reply, Request::Next { session }, NEXT_US);
+        let Some(t) = Tokens::parse(&r[..n]) else {
+            break;
+        };
+        text.extend_from_slice(t.text);
+        stop = t.stop;
+        if stop.is_some() {
+            break;
+        }
+    }
+    report(
+        f,
+        "broker NEXT until the token limit",
+        stop == Some(Stop::TokenLimit),
+    );
+    report(
+        f,
+        "broker: the text is the host's",
+        want.is_some_and(|w| w == text),
+    );
+    report(
+        f,
+        "broker NEXT and CANCEL after the end: NO_SESSION",
+        status(&call(reply, Request::Next { session }, SHORT_US)) == Status::NoSession
+            && status(&call(reply, Request::Cancel { session }, SHORT_US)) == Status::NoSession,
+    );
+    let record = record(reply, session);
+    let sha = info.map(|(m, _)| m.sha256);
+    report(
+        f,
+        "broker RESULT: model 2 and its SHA-256, 5 + 20 tokens, token limit",
+        record.is_some_and(|rec| {
+            rec.model == 2
+                && Some(rec.sha256) == sha
+                && (rec.max_new, rec.prompt_tokens, rec.generated) == (NEW, 5, 20)
+                && rec.stop == Stop::TokenLimit
+        }),
+    );
+    report(
+        f,
+        "broker RESULT of another session: NO_SESSION",
+        status(&call(
+            reply,
+            Request::Result {
+                session: session.wrapping_add(1),
+            },
+            SHORT_US,
+        )) == Status::NoSession,
+    );
+}
+
 /// S1's generated tokens, as in the M3.1 benchmark (`scripts/bench-inference.py`).
 const S1_NEW: u16 = 128;
 
@@ -780,6 +915,7 @@ fn main(arg: u64) -> u64 {
         3 => s1(&mut f),
         4 => supervised(&mut f),
         5 => admission(&mut f),
+        6 => broker(&mut f),
         _ => f = 0xbad,
     }
     f

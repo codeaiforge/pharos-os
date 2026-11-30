@@ -6,6 +6,7 @@ extern crate alloc;
 
 pub mod appends;
 pub mod approval;
+pub mod broker;
 pub mod budgets;
 pub mod evidence;
 pub mod fp;

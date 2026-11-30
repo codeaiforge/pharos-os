@@ -16,8 +16,9 @@
 //! an audit record, and a `SERVICE` to `trust`, which writes its own line;
 //! `trust`'s `services` asks `init` for each service's state (`SERVICES`,
 //! `pharos_proto::service`), on its report capability.
-//! When any service ends, `init` sends the storage and inference services
-//! `RELEASE` for the badges it gave it, so they free its slots.
+//! When any service ends, `init` sends the storage and inference services,
+//! and the model broker (#366), `RELEASE` for the badges it gave it, so
+//! they free its slots.
 //! Each time the network service reports ready, `init` sends it every
 //! network client's destinations (`ALLOW`, #109), on its own unbadged
 //! capability: a client can send only where its entry lists.
@@ -215,6 +216,7 @@ struct Init {
     vault: Handle,
     gateway: Handle,
     proxy: Handle,
+    broker: Handle,
     devices: [(Handle, u32); 8],
     device_count: usize,
     state: [State; MAX_SERVICES],
@@ -318,6 +320,7 @@ impl Init {
                 Ep::Vault => self.vault,
                 Ep::Gateway => self.gateway,
                 Ep::Proxy => self.proxy,
+                Ep::Broker => self.broker,
             },
             // Per entry, in `grant`.
             Object::Arrived(_) => return None,
@@ -691,7 +694,7 @@ impl Init {
     /// The endpoint `init` checks entry `i`'s health on (M4.5): a daemon
     /// that receives on one of `init`'s endpoints.
     fn checked(&self, i: usize) -> Option<Handle> {
-        const EPS: [Ep; 8] = [
+        const EPS: [Ep; 9] = [
             Ep::Net,
             Ep::Store,
             Ep::Infer,
@@ -700,6 +703,7 @@ impl Init {
             Ep::Audit,
             Ep::Knowledge,
             Ep::Tls,
+            Ep::Broker,
         ];
         let service = &self.table[i];
         if service.kind != Kind::Daemon {
@@ -1099,7 +1103,8 @@ impl Init {
         self.tell_trust(event, b"", [count as u32, 0, 0], &failed);
     }
 
-    /// Tells the storage and inference services that service `i`'s
+    /// Tells the storage and inference services, and the broker (#366),
+    /// which speaks the inference service's interface, that service `i`'s
     /// capabilities on them are gone, so they free its slots (#100).
     fn release(&self, i: usize) {
         for give in self.table[i].caps {
@@ -1116,10 +1121,15 @@ impl Init {
                     let n = store::encode(&StoreRequest::Release { client: badge }, &mut msg);
                     (self.store, badge, n.map(|n| (msg, n)))
                 }
-                Object::Endpoint(Ep::Infer) => {
+                Object::Endpoint(e @ (Ep::Infer | Ep::Broker)) => {
                     let mut msg = [0u8; 16];
                     let n = infer::encode(&InferRequest::Release { client: badge }, &mut msg);
-                    (self.infer, badge, n.map(|n| (msg, n)))
+                    let to = if e == Ep::Infer {
+                        self.infer
+                    } else {
+                        self.broker
+                    };
+                    (to, badge, n.map(|n| (msg, n)))
                 }
                 _ => continue,
             };
@@ -2274,7 +2284,7 @@ fn mode_word(mode: Mode) -> &'static [u8] {
 fn main(arg: u64) -> u64 {
     let (table_number, kernel_mode, copy) = pharos_programs::system::split_arg(arg);
     let table = pharos_services::table(table_number);
-    let mut handles = [0; 13];
+    let mut handles = [0; 14];
     for h in handles.iter_mut() {
         match endpoint_create() {
             Ok(e) => *h = e,
@@ -2298,6 +2308,7 @@ fn main(arg: u64) -> u64 {
         vault,
         gateway,
         proxy,
+        broker,
     ] = handles;
     let (devices, device_count) = devices();
     let mut init = Init {
@@ -2315,6 +2326,7 @@ fn main(arg: u64) -> u64 {
         vault,
         gateway,
         proxy,
+        broker,
         devices,
         device_count,
         state: [State::Pending; MAX_SERVICES],

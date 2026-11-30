@@ -46,7 +46,10 @@
 //! its end under the compiled table. Argument 22: the `evidence` kernel (#352), started by
 //! `init`: one `worker` `infer` task (testagent's case: a session left
 //! idle, then the prompt `hello hello` generated to its end) runs to its
-//! end; it prints `ok evidence: an inference ran to its end`.
+//! end; it prints `ok evidence: an inference ran to its end`. Argument
+//! 24: the `broker` kernel (#366), started by `init`: the same task, its
+//! inference through the model broker; it prints `ok broker: an inference
+//! ran to its end`.
 
 #![no_std]
 #![no_main]
@@ -217,7 +220,10 @@ fn main(arg: u64) -> u64 {
         return compiled(c);
     }
     if arg == 22 {
-        return evidence(&c);
+        return evidence(&c, b"evidence");
+    }
+    if arg == 24 {
+        return evidence(&c, b"broker");
     }
     if arg == 18 {
         return guest(c);
@@ -790,15 +796,16 @@ fn guest(c: Client) -> u64 {
 /// The `vault` kernel (#284), started by `init` (no report endpoint): one
 /// `fetcher` task, whose agent checks every request; its result or reason
 /// printed, `ok vault: <step>` for each step passed.
-fn evidence(c: &Client) -> u64 {
+fn evidence(c: &Client, kernel: &[u8]) -> u64 {
     let done = (c.submit(b"worker", b"infer").ok()).and_then(|task| c.wait(task, 120));
     let ok = done.is_some_and(|(s, _)| s.state == State::Done);
     let line: &[u8] = if ok {
-        b"ok evidence: an inference ran to its end"
+        b": an inference ran to its end"
     } else {
-        b"FAILED evidence: the worker's inference did not end"
+        b": the worker's inference did not end"
     };
-    let _ = debug_write(CONSOLE, line);
+    let word: &[u8] = if ok { b"ok " } else { b"FAILED " };
+    let _ = debug_write(CONSOLE, &[word, kernel, line].concat());
     u64::from(!ok)
 }
 

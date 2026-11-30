@@ -1,8 +1,9 @@
 //! The tables: argument 0 boot, 1 the `services` test kernel, 2 the
 //! `network` test kernel, 3 the `supervision` test kernel, 4 the
 //! `health` test kernel, 5 `aifail`, 6 `compromised`, 7 `soak`, 8 `tls`,
-//! 9 `tls_norandom`, 10 `secrets`, 11 `vault`, 12 `bridge` ([`table`]); each table's
-//! routes ([`routes`]).
+//! 9 `tls_norandom`, 10 `secrets`, 11 `vault`, 12 `bridge`, 13
+//! `approval`, 14 `evidence`, 15 `broker` ([`table`]); each table's routes
+//! ([`routes`]).
 
 use crate::rights::{GRANT, READ, RECEIVE, SEND};
 use crate::{
@@ -72,6 +73,7 @@ pub fn table(arg: u64) -> &'static [Service] {
         12 => BRIDGE,
         13 => APPROVAL,
         14 => EVIDENCE,
+        15 => BROKER,
         _ => &[],
     }
 }
@@ -83,6 +85,8 @@ pub fn routes(arg: u64) -> &'static [Route] {
         10 => &SECRETS_ROUTES,
         11..=13 => &VAULT_ROUTES,
         14 => &EVIDENCE_ROUTES,
+        // The broker's remote models' routes come with #369 and #370.
+        15 => &[],
         _ => &[],
     }
 }
@@ -1355,6 +1359,129 @@ const fn evidence_table(boot: [Service; 9]) -> [Service; 13] {
             tls: &[],
             after: &[10],
             limit: 64,
+            gains: &[],
+        },
+    ]
+}
+
+/// The `broker` kernel (#366, broker.md): the `vault` table's services up
+/// to the gateway (15 as the vault's and the gateway's argument, with no
+/// routes yet), the model broker between the runtime and the inference
+/// service, the runtime on policy table 1 with `SEND` on the broker at its
+/// handle 5, where it held the inference service, `agentclient` 24, which
+/// runs one `worker` inference, and then `inferclient` 6, a second client
+/// of the broker (badge 2), which checks the text and the refusals.
+pub const BROKER: &[Service] = &broker_table(BOOT_ENTRIES);
+
+/// The broker's handles (broker.md): the console, its endpoint, the report
+/// endpoint, the inference service as its one client there, and the
+/// gateway as client 3. No store, no key, no audit client.
+const BROKER_CAPS: [Give; 5] = [
+    CONSOLE,
+    receive(Ep::Broker),
+    REPORT,
+    send(Ep::Infer, crate::INFER_BROKER),
+    send(Ep::Gateway, crate::GATEWAY_BROKER as u32),
+];
+/// The broker's pages: its prompt buffer, each client's (at most 4 of 64
+/// KiB), and its heap.
+pub const BROKER_LIMIT: u32 = 256;
+
+const BROKER_RUNTIME_CAPS: [Give; 13] = [
+    CONSOLE,
+    give(
+        Object::Endpoint(Ep::Agents),
+        RECEIVE | SEND | GRANT,
+        Badge::None,
+    ),
+    REPORT,
+    ROOT,
+    send(Ep::Broker, crate::BROKER_RUNTIME),
+    send(Ep::Trust, TRUST_RUNTIME_BADGE),
+    send(Ep::Store, AGENTS_TASKS),
+    send(Ep::Audit, AUDIT_RUNTIME),
+    CONSOLE,
+    CONSOLE,
+    CONSOLE,
+    CONSOLE,
+    give(Object::EvidenceHash, READ, Badge::None),
+];
+/// `inferclient` 6: the broker as client 2, and `models` read-only for
+/// the host's expected text (bit 17: a store badge of its own).
+const BROKER_CLIENT_CAPS: [Give; 3] = [
+    CONSOLE,
+    send(Ep::Broker, 2),
+    send(Ep::Store, MODELS_READ_ONLY | 1 << 17),
+];
+const BROKER_AGENTCLIENT_CAPS: [Give; 2] = [CONSOLE, send(Ep::Agents, AGENTS_CONTROL)];
+
+/// The broker table's indexes of the broker and the runtime.
+pub const BROKER_ENTRY: usize = 10;
+const BROKER_TABLE_RUNTIME: usize = 11;
+
+const fn broker_table(boot: [Service; 9]) -> [Service; 14] {
+    let v = vault_table(boot);
+    let (mut vault, mut gateway) = (v[8], v[9]);
+    vault.arg = 15;
+    gateway.arg = 15;
+    let mut runtime = boot[AGENTS];
+    runtime.arg = 1;
+    runtime.caps = &BROKER_RUNTIME_CAPS;
+    runtime.after = &[2, BROKER_ENTRY, 6];
+    [
+        boot[0],
+        boot[1],
+        boot[2],
+        boot[3],
+        boot[4],
+        boot[5],
+        // `trust` as at boot: no marked route to approve.
+        boot[6],
+        v[7],
+        vault,
+        gateway,
+        Service {
+            name: "broker",
+            path: b"bin/broker",
+            arg: 0,
+            kind: Kind::Daemon,
+            restart: Restart::Up(3),
+            caps: &BROKER_CAPS,
+            net: &[],
+            tcp: &[],
+            tls: &[],
+            after: &[INFER, 9],
+            limit: BROKER_LIMIT,
+            gains: &[],
+        },
+        runtime,
+        Service {
+            name: "agentclient",
+            path: b"bin/agentclient",
+            arg: 24,
+            kind: Kind::OneShot,
+            restart: Restart::Never,
+            caps: &BROKER_AGENTCLIENT_CAPS,
+            net: &[],
+            tcp: &[],
+            tls: &[],
+            after: &[BROKER_TABLE_RUNTIME],
+            limit: 64,
+            gains: &[],
+        },
+        // After the agent's inference, so neither is `BUSY`.
+        Service {
+            name: "inferclient",
+            path: b"bin/inferclient",
+            arg: 6,
+            kind: Kind::OneShot,
+            restart: Restart::Never,
+            caps: &BROKER_CLIENT_CAPS,
+            net: &[],
+            tcp: &[],
+            tls: &[],
+            after: &[12],
+            limit: 256,
             gains: &[],
         },
     ]

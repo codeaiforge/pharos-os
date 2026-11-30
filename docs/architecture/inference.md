@@ -56,7 +56,7 @@ Three additions, all host work first (D-020), each compared with llama.cpp or wi
   Nothing else: no device, no network, no other namespace.
 - **Memory:** a 1 GiB page limit (D-011): the model in private memory (676 MB for the S1 model, read through a 16 MiB window as #78 does), a key/value cache of 24 KiB per token, and activations.
 - **Start:** `init` starts it after the storage service, from its reviewed table. It reports `ready` at once, without loading a model, so booting does not wait for a 676 MB read.
-- **Clients:** each gets an endpoint capability badged with a client number. `init` hands out none in M3.2; the test kernels and the S1 measurement do. The agent runtime does from M3.3.
+- **Clients:** each gets an endpoint capability badged with a client number. `init` hands out none in M3.2; the test kernels and the S1 measurement do. The agent runtime does from M3.3. *Since #366 ([broker.md](broker.md)):* in a table with a model broker (only the `broker` test table so far), the runtime is the broker's client 1 instead, and the broker is this service's only client (badge 4, `INFER_BROKER`): it speaks this interface to the runtime and passes local models on unchanged. Every other table, the boot table among them, is unchanged.
 - **One request at a time.** Pharos has one CPU and the engine is single-threaded. While a session is running, other clients get `BUSY`.
 
 ### The model manifest

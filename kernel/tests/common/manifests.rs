@@ -29,7 +29,7 @@ use pharos_kernel::sched::{self, TaskId};
 use pharos_kernel::{pci, process};
 use pharos_services::{Ep, Gain, Object as Is, Service, rights};
 
-const EPS: [Ep; 9] = [
+const EPS: [Ep; 12] = [
     Ep::Events,
     Ep::Net,
     Ep::Store,
@@ -39,6 +39,9 @@ const EPS: [Ep; 9] = [
     Ep::Audit,
     Ep::Knowledge,
     Ep::Tls,
+    Ep::Vault,
+    Ep::Gateway,
+    Ep::Broker,
 ];
 
 /// A process's capabilities, each with its handle.
@@ -242,6 +245,7 @@ impl<'a> Audit<'a> {
                     Object::Key(pharos_kernel::key::Purpose::EvidenceHash) => {
                         Some(Is::EvidenceHash)
                     }
+                    Object::Secrets => Some(Is::Secrets),
                     _ => None,
                 };
                 let give = is.and_then(|is| {

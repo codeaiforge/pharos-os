@@ -1347,7 +1347,7 @@ fn disk_image() -> Vec<u8> {
 type Module = (&'static str, Vec<u8>);
 
 /// User programs in `user/programs/src/bin/` (drivers.md).
-const USER_PROGRAMS: [&str; 39] = [
+const USER_PROGRAMS: [&str; 40] = [
     "hello",
     "devprobe",
     "irqprobe",
@@ -1387,6 +1387,7 @@ const USER_PROGRAMS: [&str; 39] = [
     "bridge",
     "proxy",
     "evidence",
+    "broker",
 ];
 
 /// A file for a filesystem image: its path and contents.
@@ -3849,6 +3850,11 @@ const POLICY_TEST: &str = "policy";
 const EVIDENCE_TEST: &str = "evidence";
 /// The line on which the runner stops the `evidence` kernel's collector.
 const EVIDENCE_STOP: &str = "evidence: stop the collector";
+/// The model broker (#366, broker.md): `init` on the `broker` table, with
+/// the `evidence` kernel's image and store and the `vault` kernel's
+/// secrets file.
+const BROKER_TEST: &str = "broker";
+const BROKER_SCRIPT: &[console::Step] = &[("trust: ready", "")];
 
 /// One `policy` kernel bundle's body (#339): `worker` and `spare` as the
 /// runtime's table 6 has them, but for `worker`'s pages and tokens,
@@ -6286,6 +6292,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         || name == APPROVAL_TEST
         || name == POLICY_TEST
         || name == EVIDENCE_TEST
+        || name == BROKER_TEST
     {
         timeout.max(IDENTITY_TIMEOUT)
     } else if name == S1_TEST {
@@ -6346,10 +6353,14 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec())),
         );
         kernel_modules(paths, &files)?
-    } else if name == VAULT_TEST || name == APPROVAL_TEST || name == EVIDENCE_TEST {
+    } else if name == VAULT_TEST
+        || name == APPROVAL_TEST
+        || name == EVIDENCE_TEST
+        || name == BROKER_TEST
+    {
         // The boot image, with the test authority as its one root and
-        // `fetcher`'s manifest (#284, #328), or `worker`'s (#352).
-        let manifest = if name == EVIDENCE_TEST {
+        // `fetcher`'s manifest (#284, #328), or `worker`'s (#352, #366).
+        let manifest = if name == EVIDENCE_TEST || name == BROKER_TEST {
             "agents/worker.manifest"
         } else {
             "agents/fetcher.manifest"
@@ -6414,7 +6425,12 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
     if name == TLS_TEST || name == SECRETS_TEST {
         store_image::fresh(&out.join(STORE_IMAGE), TLS_BLOCKS)?;
     }
-    if name == SECRETS_TEST || name == VAULT_TEST || name == APPROVAL_TEST || name == BRIDGE_TEST {
+    if name == SECRETS_TEST
+        || name == VAULT_TEST
+        || name == APPROVAL_TEST
+        || name == BRIDGE_TEST
+        || name == BROKER_TEST
+    {
         let file = out.join("secrets");
         let text = format!(
             "{} {}\n",
@@ -6525,6 +6541,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         IDENTITY_TEST,
         POLICY_TEST,
         EVIDENCE_TEST,
+        BROKER_TEST,
     ];
     if service_store.contains(&name.as_str()) {
         store_image::service(&out.join(STORE_IMAGE))?;
@@ -6580,6 +6597,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         APPROVAL_TEST => (APPROVAL_SCRIPT, APPROVAL_REFUSED),
         POLICY_TEST => (POLICY_SCRIPT, POLICY_REFUSED),
         EVIDENCE_TEST => (EVIDENCE_SCRIPT, &[]),
+        BROKER_TEST => (BROKER_SCRIPT, &[]),
         BUDGETS_TEST => (BUDGETS_SCRIPT, &[]),
         EXHAUSTION_TEST => (EXHAUSTION_SCRIPT, &[]),
         AUDIT_TEST => (AUDIT_SCRIPT, &[]),
