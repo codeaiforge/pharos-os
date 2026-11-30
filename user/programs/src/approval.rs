@@ -5,8 +5,11 @@
 
 use alloc::vec::Vec;
 
+use pharos_proto::audit::action;
 use pharos_proto::permission::Permission;
-use pharos_proto::trust::Kind;
+use pharos_proto::trust::{Kind, Resolution};
+
+use crate::gateway::number;
 
 /// Approved bytes on one line: 16, so the longest line (71 characters)
 /// fits an 80-column terminal and no part of one wraps to a line without
@@ -187,6 +190,56 @@ pub fn holds(yes: bool, own: Option<[u8; 32]>, given: Option<[u8; 32]>, call: bo
     }
 }
 
+/// The runtime's record of an ask it puts to `trust` (M6.4 review F8,
+/// #330), written before the ask: `ask #<n> <kind> <length> bytes <8 hex>
+/// needs <k>`, with the agent, task, and permission in the record's own
+/// fields. At most 45 bytes.
+pub fn ask_detail(ask: u16, kind: Kind, bytes: &[u8], approvers: u8) -> Vec<u8> {
+    let kind: &[u8] = match kind {
+        Kind::Https => b"https",
+        Kind::Send => b"send",
+        Kind::Policy => b"policy",
+    };
+    let mut d = Vec::with_capacity(48);
+    d.extend_from_slice(b"ask #");
+    number(&mut d, ask.into());
+    d.push(b' ');
+    d.extend_from_slice(kind);
+    d.push(b' ');
+    number(&mut d, bytes.len() as u64);
+    d.extend_from_slice(b" bytes ");
+    d.extend_from_slice(&hex8(&digest(bytes)));
+    d.extend_from_slice(b" needs ");
+    number(&mut d, approvers.into());
+    d
+}
+
+/// How the runtime records an ask that ends without a yes (#330): `expire`
+/// when no one answered in time, else `refuse`, with why. A yes whose
+/// digest does not match the runtime's copy is no person's no.
+pub fn ended(how: Resolution, mismatch: bool) -> (u8, &'static [u8]) {
+    match how {
+        Resolution::Unanswered => (action::EXPIRE, b"no answer"),
+        Resolution::Ended => (action::REFUSE, b"task ended"),
+        _ if mismatch => (action::REFUSE, b"digest did not match"),
+        _ => (action::REFUSE, b"user"),
+    }
+}
+
+/// `trust`'s record of a person's answer to an ask (#330): `ask #<n>
+/// [<8 hex> ]<agent><tail>`, its task in the record's task field; the
+/// agent's name is cut (`~`) so the record fits 64 bytes.
+pub fn answer_detail(ask: u16, hex: Option<&[u8; 8]>, agent: &[u8], tail: &[u8]) -> Vec<u8> {
+    let mut head = b"ask #".to_vec();
+    number(&mut head, ask.into());
+    head.push(b' ');
+    if let Some(h) = hex {
+        head.extend_from_slice(h);
+        head.push(b' ');
+    }
+    crate::policy::fit(&head, agent, tail, pharos_proto::audit::MAX_DETAIL)
+}
+
 /// How long an ask waits for its approvers before it is denied (#327,
 /// approval.md, "Timeouts and failures"): 60 s for one, 10 min for two,
 /// who log in one after the other; 5 s and 40 s with the test policy
@@ -203,6 +256,40 @@ pub const fn timeout_us(approvers: u8, test: bool) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_ask_and_answer_is_recorded_to_be_tied_together() {
+        use super::*;
+        let d = ask_detail(65535, Kind::Policy, &[0; 4096], 2);
+        assert!(d.starts_with(b"ask #65535 policy 4096 bytes ") && d.ends_with(b" needs 2"));
+        assert_eq!(d.len(), 45);
+        let b = b"two\0/items\0{\"b\":1}";
+        let hex = hex8(&digest(b));
+        let want = [&b"ask #2 https 18 bytes "[..], &hex, b" needs 2"].concat();
+        assert_eq!(ask_detail(2, Kind::Https, b, 2), want);
+        // An expiry is no refusal, and a mismatch no person's no.
+        assert_eq!(
+            ended(Resolution::Unanswered, false),
+            (action::EXPIRE, &b"no answer"[..])
+        );
+        assert_eq!(ended(Resolution::Refused, true).1, b"digest did not match");
+        assert_eq!(
+            ended(Resolution::Refused, false),
+            (action::REFUSE, &b"user"[..])
+        );
+        assert_eq!(ended(Resolution::Ended, false).1, b"task ended");
+        assert_eq!(
+            answer_detail(2, Some(b"53e4066c"), b"fetcher", b" 1 of 2"),
+            b"ask #2 53e4066c fetcher 1 of 2"
+        );
+        assert_eq!(answer_detail(6, None, b"fetcher", b""), b"ask #6 fetcher");
+        // The longest agent name fits whole; a longer one would be cut.
+        let max = answer_detail(65535, Some(b"53e4066c"), &[b'a'; 32], b" not theirs");
+        assert_eq!(max.len(), 63);
+        let long = answer_detail(65535, Some(b"53e4066c"), &[b'a'; 40], b" not theirs");
+        assert_eq!(long.len(), pharos_proto::audit::MAX_DETAIL);
+        assert!(long.ends_with(b"a~ not theirs"), "{long:?}");
+    }
+
     #[test]
     fn two_approvers_wait_longer_and_every_ask_ends() {
         assert_eq!(timeout_us(1, false), 60_000_000);

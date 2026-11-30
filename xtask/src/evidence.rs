@@ -341,6 +341,11 @@ pub fn report(
                 action::APPROVE | action::REFUSE if runtime || r.client == client::TRUST => {
                     Some("Approvals and refusals by people")
                 }
+                // An ask no one answered in time (#330); a grant's own
+                // expiry is OK.
+                action::EXPIRE if runtime && e.outcome == outcome::REFUSED => {
+                    Some("Approvals and refusals by people")
+                }
                 action::POLICY if runtime => Some("Policy"),
                 action::STOP if runtime || r.client == client::TRUST => Some("Stops"),
                 _ => None,

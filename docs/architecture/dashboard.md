@@ -45,7 +45,7 @@ Each view names the records it comes from (boot and sequence numbers), and the p
 | View | From |
 | --- | --- |
 | Agents | each agent's last `start` not refused: owner, policy version, attempt, state (running if its attempt has no `usage` yet in the last boot, ended with its boot if a later boot exists; an attempt that failed to spawn records no `usage` and shows as running; #362) |
-| Grants | per agent, the grants of its current attempt, less revocations and expiries, plus approvals; the runtime records every revocation, `trust`'s too, with the agent as actor, and only those of the same attempt count (#362) |
+| Grants | per agent, the grants of its current attempt, less revocations and expiries, plus approvals; the runtime records every revocation, `trust`'s too, with the agent as actor, and only those of the same attempt count (#362); an `expire` with outcome refused is an ask no one answered (#330), which takes no grant away |
 | Pending approvals | none can be shown: no ask is recorded until it is answered, so the page says so and points to the trusted console (open question 3, #361) |
 | Spend | per agent and per owner, the sums of `usage`: CPU, tokens, datagrams and their bytes, requests; the sums saturate |
 | Refusals | every refused record, newest first, with its client |

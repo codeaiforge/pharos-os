@@ -4355,13 +4355,20 @@ impl Runtime {
 
     /// Ends approval request `number` as `how`, and tells `trust`.
     fn resolve(&mut self, number: u16, how: trust::Resolution) {
+        self.resolve_as(number, how, false);
+    }
+
+    /// [`Self::resolve`]; `mismatch` if a yes came with a digest other
+    /// than the runtime's copy's, recorded as such, not as a person's no
+    /// (M6.4 review F8, #330).
+    fn resolve_as(&mut self, number: u16, how: trust::Resolution, mismatch: bool) {
         let Some(at) = self.pending.iter().position(|q| q.number == number) else {
             return;
         };
         let q = self.pending.remove(at);
         let agent = self.agent_of(q.task);
         if q.call {
-            self.resolve_call(&agent, &q, how);
+            self.resolve_call(&agent, &q, how, mismatch);
             return;
         }
         // An approval is given only once recorded; anything else is a
@@ -4381,19 +4388,9 @@ impl Runtime {
             how
         };
         if how != trust::Resolution::Granted {
-            let why: &[u8] = match how {
-                trust::Resolution::Unanswered => b"no answer",
-                trust::Resolution::Ended => b"task ended",
-                _ => b"user",
-            };
-            self.permission_event(
-                &agent,
-                q.task,
-                action::REFUSE,
-                q.permission,
-                outcome::REFUSED,
-                why,
-            );
+            // An expiry is recorded `expire` (#330).
+            let (act, why) = approval::ended(how, mismatch);
+            self.permission_event(&agent, q.task, act, q.permission, outcome::REFUSED, why);
         }
         if how == trust::Resolution::Granted {
             let until = (q.for_ms > 0).then(|| uptime() + u64::from(q.for_ms) * 1000);
@@ -4413,7 +4410,7 @@ impl Runtime {
     /// Ends confirmation `q` (#128): a yes only once recorded, and either
     /// way only for that call; the agent takes the answer on its next
     /// repeat.
-    fn resolve_call(&mut self, agent: &[u8], q: &Pending, how: trust::Resolution) {
+    fn resolve_call(&mut self, agent: &[u8], q: &Pending, how: trust::Resolution, mismatch: bool) {
         let yes = how == trust::Resolution::Granted
             && self.permission_event(
                 agent,
@@ -4424,19 +4421,8 @@ impl Runtime {
                 b"user",
             );
         if !yes {
-            let why: &[u8] = match how {
-                trust::Resolution::Unanswered => b"no answer",
-                trust::Resolution::Ended => b"task ended",
-                _ => b"user",
-            };
-            self.permission_event(
-                agent,
-                q.task,
-                action::REFUSE,
-                q.permission,
-                outcome::REFUSED,
-                why,
-            );
+            let (act, why) = approval::ended(how, mismatch);
+            self.permission_event(agent, q.task, act, q.permission, outcome::REFUSED, why);
         }
         for s in self.slots.iter_mut().flatten().filter(|s| s.task == q.task) {
             if let Some(c) = s.confirm.as_mut().filter(|c| c.number == q.number) {
@@ -4523,8 +4509,19 @@ impl Runtime {
         // Two approvers log in one after the other (#327); `trust` keeps
         // the same deadline (M6.4 review F3).
         let wait = approval::timeout_us(approvers, self.short_approvals);
-        let asked = bytes.len() <= trust::MAX_PAYLOAD
-            && write_ask(&bytes, self.reply)
+        if bytes.len() > trust::MAX_PAYLOAD {
+            return Err(agents::REFUSED);
+        }
+        // The ask is recorded before it is put (M6.4 review F8, #330): the
+        // agent, task, and permission, with its number, kind, length,
+        // digest prefix, and approvers, so a person's answer in `trust`'s
+        // records ties to these bytes. No record, no ask.
+        let agent = self.agent_of(id);
+        let detail = approval::ask_detail(number, kind, &bytes, approvers);
+        if !self.permission_event(&agent, id, action::APPROVE, p, outcome::NONE, &detail) {
+            return Err(agents::REFUSED);
+        }
+        let asked = write_ask(&bytes, self.reply)
             && self.tell_trust(&trust::Request::Ask {
                 number,
                 name: limits.entry.name,
@@ -4536,6 +4533,8 @@ impl Runtime {
             });
         // `trust` unreachable means no (D-018 item 4).
         if !asked {
+            let why = b"trust not answering";
+            self.permission_event(&agent, id, action::REFUSE, p, outcome::REFUSED, why);
             return Err(agents::REFUSED);
         }
         self.pending.push(Pending {
@@ -5145,13 +5144,15 @@ impl Runtime {
                     // permission's carries none.
                     let call = self.pending.iter().find(|q| q.number == number && q.call);
                     let own = call.and_then(|q| self.call_digest(q.task, number));
+                    let typed = yes;
                     let yes = approval::holds(yes, own, digest, call.is_some());
                     let how = if yes {
                         trust::Resolution::Granted
                     } else {
                         trust::Resolution::Refused
                     };
-                    self.resolve(number, how);
+                    // A yes for other bytes is no person's no (#330).
+                    self.resolve_as(number, how, typed && !yes && call.is_some());
                     Ok(done(out))
                 }
                 _ => Err(status::NO_ACCESS),

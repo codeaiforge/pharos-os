@@ -245,6 +245,9 @@ struct Asked {
     until: u64,
     /// Approved and told to the runtime: no further yes (review F2).
     answered: bool,
+    /// Its task and agent, from `ASK`: in each answer's record (#330).
+    task: u32,
+    agent: Name,
 }
 
 /// A line that is a passphrase, not a command (#310).
@@ -714,11 +717,24 @@ impl Trust {
     }
 
     fn record_as(&self, act: u8, permission: Option<Permission>, outcome: u8, detail: &[u8]) {
+        self.record_task(act, permission, outcome, 0, detail);
+    }
+
+    /// [`Self::record_as`] for an answer to an ask, with the ask's task
+    /// (M6.4 review F8, #330).
+    fn record_task(
+        &self,
+        act: u8,
+        permission: Option<Permission>,
+        outcome: u8,
+        task: u32,
+        detail: &[u8],
+    ) {
         let entry = audit::Entry {
             kind: audit::Kind::Event,
             refers: 0,
             actor: self.session.person().unwrap_or(b"console"),
-            task: 0,
+            task,
             attempt: 0,
             action: act,
             permission,
@@ -951,7 +967,6 @@ export them first (cargo xtask store export)",
             Command::Answer(number, yes) => {
                 let mut d = [0u8; 20];
                 let n = decimal(u64::from(number), &mut d);
-                let asked = self.asks.iter().any(|a| a.number == number);
                 if number == 0 || !self.open.contains(&number) {
                     self.say(&[b"no request #", n]);
                 } else if self.tell_runtime(&agents::Request::Answer {
@@ -964,10 +979,16 @@ export them first (cargo xtask store export)",
                     } else {
                         audit::action::REFUSE
                     };
-                    let mut detail = [0u8; 32];
-                    let label: &[u8] = if asked { b"ask #" } else { b"#" };
-                    let k = join(&[label, n], &mut detail);
-                    self.record(act, None, &detail[..k]);
+                    // An ask's answer names its task and agent (#330).
+                    let ask = self.asks.iter().find(|a| a.number == number);
+                    if let Some(a) = ask {
+                        let d = approval::answer_detail(number, None, a.agent.get(), b"");
+                        self.record_task(act, None, audit::outcome::OK, a.task, &d);
+                    } else {
+                        let mut detail = [0u8; 32];
+                        let k = join(&[b"#", n], &mut detail);
+                        self.record(act, None, &detail[..k]);
+                    }
                     self.close_policy(number);
                 } else {
                     self.say(&[b"answer: the runtime is not answering; stop works"]);
@@ -1180,6 +1201,8 @@ export them first (cargo xtask store export)",
             header,
             until: uptime().saturating_add(u64::from(wait_ms) * 1000),
             answered: false,
+            task,
+            agent: Name::new(name),
         });
         self.page(number, true);
     }
@@ -1299,6 +1322,7 @@ export them first (cargo xtask store export)",
             ]);
         }
         let digest = ask.digest;
+        let (task, agent) = (ask.task, ask.agent);
         let route = match ask.kind {
             trust::Kind::Https => {
                 approval::parts(ask.kind, &ask.bytes).map(|(r, _, _)| Name::new(r))
@@ -1336,23 +1360,31 @@ export them first (cargo xtask store export)",
                     _ => (b" is its requester; two others must approve", b" requester"),
                 };
                 self.say(&[b"ask #", n, b": ", person.get(), said]);
-                let mut detail = [0u8; 48];
-                let k = join(&[b"ask #", n, b" ", &hex, noted], &mut detail);
-                return self.record_as(
-                    audit::action::APPROVE,
-                    None,
-                    audit::outcome::REFUSED,
-                    &detail[..k],
-                );
+                let d = approval::answer_detail(number, Some(&hex), agent.get(), noted);
+                let refused = audit::outcome::REFUSED;
+                return self.record_task(audit::action::APPROVE, None, refused, task, &d);
             }
         }
-        let mut detail = [0u8; 40];
-        let k = join(&[b"ask #", n, b" ", &hex], &mut detail);
+        // Of two, each yes says which it is (#330): `1 of 2`, `2 of 2`.
+        let mut of = [0u8; 8];
+        let of: &[u8] = if needed >= 2 {
+            let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
+            let nth = decimal(before as u64 + 1, &mut a);
+            let k = join(
+                &[b" ", nth, b" of ", decimal(u64::from(needed), &mut b)],
+                &mut of,
+            );
+            &of[..k]
+        } else {
+            b""
+        };
+        let detail = approval::answer_detail(number, Some(&hex), agent.get(), of);
+        let ok = audit::outcome::OK;
         if let Some(ask) = self.asks.iter_mut().find(|a| a.number == number) {
             ask.by.push(person);
         }
         if usize::from(needed) > before + 1 {
-            self.record(audit::action::APPROVE, None, &detail[..k]);
+            self.record_task(audit::action::APPROVE, None, ok, task, &detail);
             return self.say(&[
                 b"ask #",
                 n,
@@ -1385,7 +1417,7 @@ export them first (cargo xtask store export)",
         if let Some(ask) = self.asks.iter_mut().find(|a| a.number == number) {
             ask.answered = true;
         }
-        self.record(audit::action::APPROVE, None, &detail[..k]);
+        self.record_task(audit::action::APPROVE, None, ok, task, &detail);
         self.close_policy(number);
     }
 

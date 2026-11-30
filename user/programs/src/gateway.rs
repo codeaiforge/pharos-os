@@ -149,7 +149,8 @@ pub fn strip(p: &Parsed, prefix: &[u8], value: &[u8], room: usize) -> Option<(Ve
     ))
 }
 
-fn number(out: &mut Vec<u8>, mut n: u64) {
+/// Appends `n` in decimal (no `format!` in user programs).
+pub(crate) fn number(out: &mut Vec<u8>, mut n: u64) {
     let mut digits = [0u8; 20];
     let mut i = digits.len();
     loop {

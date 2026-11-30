@@ -150,17 +150,23 @@ impl Resolver {
 }
 
 /// The asks each task put to a person (#329, approval fatigue): one per
-/// runtime record that ends one, `approve` or `refuse` with `user`, `no
-/// answer`, or `task ended` as its detail; a refusal for any other reason
-/// (`no grant`, `malformed`, ...) asked no one. Keyed by agent and task.
+/// runtime record that ends one, `approve` or `refuse` with `user`, `task
+/// ended`, or `digest did not match`, or `expire` with `no answer` (since
+/// #330; before, `refuse` with `no answer`); a refusal for any other
+/// reason (`no grant`, `malformed`, ...) asked no one. Keyed by agent and
+/// task.
 pub fn asks<'a>(records: impl IntoIterator<Item = &'a Fields>) -> HashMap<(String, u32), usize> {
     let mut count = HashMap::new();
     for r in records {
-        let ended = matches!(r.detail.as_str(), "user" | "no answer" | "task ended");
-        if r.client == client::RUNTIME
-            && matches!(r.action, action::APPROVE | action::REFUSE)
-            && ended
-        {
+        let ended = match r.action {
+            action::APPROVE | action::REFUSE => matches!(
+                r.detail.as_str(),
+                "user" | "no answer" | "task ended" | "digest did not match"
+            ),
+            action::EXPIRE => r.detail == "no answer",
+            _ => false,
+        };
+        if r.client == client::RUNTIME && ended {
             *count.entry((r.actor.clone(), r.task)).or_default() += 1;
         }
     }
@@ -190,6 +196,12 @@ mod tests {
             rec(action::REFUSE, "malformed", 1),
             rec(action::GRANT, "user", 1),
             rec(action::REFUSE, "task ended", 2),
+            // Since #330: an expiry, a mismatch; not the ask's own record,
+            // nor a grant's expiry.
+            rec(action::EXPIRE, "no answer", 2),
+            rec(action::REFUSE, "digest did not match", 2),
+            rec(action::APPROVE, "ask #3 send 29 bytes 0123abcd needs 1", 2),
+            rec(action::EXPIRE, "", 2),
             Fields {
                 client: client::TRUST,
                 ..rec(action::APPROVE, "user", 1)
@@ -197,7 +209,7 @@ mod tests {
         ];
         let n = asks(&trail);
         assert_eq!(n.get(&("fetcher".into(), 1)), Some(&3));
-        assert_eq!(n.get(&("fetcher".into(), 2)), Some(&1));
+        assert_eq!(n.get(&("fetcher".into(), 2)), Some(&3));
     }
 
     fn rec(client: u8, act: u8, actor: &str, result: u8, detail: &str) -> Fields {

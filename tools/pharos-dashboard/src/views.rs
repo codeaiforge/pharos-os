@@ -152,6 +152,9 @@ pub fn render(logs: &BTreeMap<u32, Vec<Vec<u8>>>) -> String {
                 }
                 // The runtime records each, `trust`'s revocations too,
                 // with the agent as actor (M6.8 review F8).
+                // An ask that expired unanswered (refused, #330) took
+                // nothing away; a grant's expiry (OK) does.
+                action::EXPIRE if a.r.entry.outcome != outcome::OK => {}
                 action::REVOKE | action::EXPIRE if a.runtime() && same_attempt(s, a) => {
                     held.remove(&text(p));
                 }
@@ -468,6 +471,19 @@ pub(crate) mod tests {
                 None,
                 ok,
                 "cpu 1 net 3/700",
+            ),
+            // An ask of the same permission that no one answered (#330):
+            // it takes no grant away.
+            rec(
+                7,
+                rt,
+                action::EXPIRE,
+                ev,
+                "w",
+                3,
+                m2,
+                outcome::REFUSED,
+                "no answer",
             ),
         ];
         let html = render(&[(1, boot1), (2, boot2)].into());

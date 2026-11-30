@@ -186,9 +186,15 @@ One call waits per task, and at most 4 per runtime (`MAX_PENDING`), so a flood o
 | --- | --- | --- |
 | The ask | runtime | agent, task, kind, route or destination, length, digest prefix, approvers needed |
 | Each answer | `trust`, actor the person | `APPROVE` or `REFUSE`, `ask #<n> <8 hex>`, and `requester` when a `yes` is refused for that reason |
-| Expiry | runtime | `EXPIRE`, `ask #<n>` |
+| Expiry | runtime | `EXPIRE`, `no answer` (as built, #330: the agent, task, and permission identify the ask) |
 | The approval stored, and its use | gateway | `approved <route> <8 hex> by <k>`; the intent then carries `approved <8 hex>` |
 | A refusal at the gateway | gateway | `NOT_APPROVED`, the route, the digest prefix |
+
+*As built since the M6.4 review (F8, #330):*
+- **The ask** is recorded by the runtime before it is put to `trust`, and not put if it cannot be: `approve` with outcome 0 (none), the agent as actor, its task and attempt, the permission (route or destination), and `ask #<n> <kind> <length> bytes <8 hex> needs <k>` (`approval::ask_detail`), for `send` and HTTPS asks. If `trust` then does not take it, `refuse` `trust not answering`. A permission's ask is still recorded only when it ends (#361).
+- **Each answer in `trust`** carries the ask's task in the record's task field and the agent in the detail: `ask #<n> <8 hex> <agent>` for a yes, with `1 of 2` or `2 of 2` for an ask of two, so the first yes no longer reads as the final one; `ask #<n> <agent>` for a no; the refused yeses end `requester`, `not theirs`, or `again` (`approval::answer_detail`, cut to 64 bytes). A permission's answer is still `#<n>`.
+- **An ask no one answered in time** is recorded `expire` (outcome refused, `no answer`), not `refuse`; a grant's own expiry stays `expire` with outcome OK, and the dashboard's grants view removes a grant only on that. **A yes whose digest is not the runtime's copy's** is `refuse` `digest did not match`, not a person's `user` (`approval::ended`). The approval-fatigue count (`resolve::asks`) and the evidence report's approvals section count both.
+- **Not changed, documented:** the gateway's intent hashes `target ‖ 0 ‖ body`, not the approval's `route ‖ 0 ‖ target ‖ 0 ‖ body`; the gateway's `approved <route> <8 hex>` record, written just before the intent, carries the approval's digest and ties the two. `trust`'s answer record still follows its message to the runtime and is best effort: the runtime records the answer (`approve`) before it grants or sends, and that record is the one an action needs; `trust`'s adds who answered.
 
 No payload byte reaches the trail, only its length and its digest. The trail shows who approved what and when. An auditor holding the payload can check it against the digest prefix, and with the full digest when the trail's records allow it (open question 4).
 

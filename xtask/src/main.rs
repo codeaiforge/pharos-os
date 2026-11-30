@@ -4806,7 +4806,8 @@ fn permissions_audit(image: &Path) -> Result<()> {
         "client 3 Event approve asker task 4/1 model 2",
         "client 3 Event expire asker task 4/1 model 2",
         "client 3 Event refuse asker task 4/1 data write  outcome 2 user",
-        "client 3 Event refuse asker task 4/1 data read  outcome 2 no answer",
+        // An ask no one answered is recorded `expire` (M6.4 review F8, #330).
+        "client 3 Event expire asker task 4/1 data read  outcome 2 no answer",
     ] {
         if !lines.iter().any(|l| l.contains(want)) {
             return Err(format!("the audit trail has no record like {want:?}"));
@@ -5201,7 +5202,8 @@ fn vault_audit(image: &Path, log: &str, server_log: &Path) -> Result<()> {
         "approved approved d4c4efdc",
         " approved/items",
         "c2 approved status 45",
-        "ask #2 552d6822 requester",
+        // Each answer names the ask's agent (#330).
+        "ask #2 552d6822 fetcher requester",
     ] {
         if !lines.iter().any(|l| l.contains(want)) {
             println!("  audit trail:");
@@ -5265,14 +5267,20 @@ fn approval_audit(image: &Path, server_log: &Path) -> Result<()> {
     let streams = store_image::audit(image)?;
     let lines: Vec<&String> = streams.iter().flat_map(|(_, l)| l).collect();
     for want in [
-        // Each answer as its person: the refused requester, `bob`, his
-        // second yes, `carol`, and the change refused.
-        "Event approve admin task 0/0  trust outcome 2 ask #2 53e4066c requester",
-        "Event approve dave task 0/0  trust outcome 2 ask #2 53e4066c not theirs",
-        "Event approve bob task 0/0  trust outcome 1 ask #2 53e4066c",
-        "Event approve bob task 0/0  trust outcome 2 ask #2 53e4066c again",
-        "Event approve carol task 0/0  trust outcome 1 ask #2 53e4066c",
-        "Event refuse admin task 0/0  trust outcome 1 ask #6",
+        // Each answer as its person, with the ask's task and agent (M6.4
+        // review F8, #330): the refused requester, `bob`, his second yes,
+        // `carol`, and the change refused. Each yes of two says which.
+        "Event approve admin task 1/0  trust outcome 2 ask #2 53e4066c fetcher requester",
+        "Event approve dave task 1/0  trust outcome 2 ask #2 53e4066c fetcher not theirs",
+        "Event approve bob task 1/0  trust outcome 1 ask #2 53e4066c fetcher 1 of 2",
+        "Event approve bob task 1/0  trust outcome 2 ask #2 53e4066c fetcher again",
+        "Event approve carol task 1/0  trust outcome 1 ask #2 53e4066c fetcher 2 of 2",
+        "Event refuse admin task 1/0  trust outcome 1 ask #6 fetcher",
+        // The runtime's record of each ask, before it is put (#330).
+        "Event approve fetcher task 1/1 https two  outcome 0 ask #2 https 18 bytes 53e4066c needs 2",
+        "outcome 0 ask #1 https 23 bytes fc6c2f9c needs 1",
+        // `c`, unanswered at its deadline: an expiry, not a refusal.
+        "Event expire fetcher task 1/1 https two  outcome 2 no answer",
         // The gateway kept each approval, by its count, and used it.
         "approval two 53e4066c by 2 for c1",
         "approved two 53e4066c",
@@ -5516,7 +5524,8 @@ fn tools_audit(image: &Path) -> Result<()> {
         "client 3 Event refuse reader task 1/1   outcome 2 malformed",
         "client 3 Intent tool reader task 1/1 net 10.0.2.2:47000 net outcome 0 send",
         "client 3 Event approve reader task 1/1 net 10.0.2.2:47000  outcome 1 user",
-        "client 3 Event refuse reader task 1/1 net 10.0.2.2:47000  outcome 2 no answer",
+        // An ask no one answered is recorded `expire` (#330).
+        "client 3 Event expire reader task 1/1 net 10.0.2.2:47000  outcome 2 no answer",
         "client 3 Event revoke reader task 1/1 net 10.0.2.2:47000  outcome 1 user",
         "client 3 Event refuse reader task 1/1 file big.txt  outcome 2 over files",
         "client 3 Event refuse plain task 2/1   outcome 2 tool not listed",
