@@ -198,7 +198,7 @@ Design: [approval.md](../architecture/approval.md) (accepted 2026-11-27, #323; D
 
 ### Runtime policy (M6.6)
 
-Design: [policy.md](../architecture/policy.md) (accepted 2026-11-28, #335; D-039). **Implemented** (#336–#339) and reviewed ([review-m6.6-policy.md](review-m6.6-policy.md)); the `policy` kernel tests the rows together.
+Design: [policy.md](../architecture/policy.md) (accepted 2026-11-28, #335; D-039). **Implemented** (#336–#339) and reviewed ([review-m6.6-policy.md](review-m6.6-policy.md); gate passed 2026-11-30, #340); the `policy` kernel tests the rows together.
 
 | Threat | Mitigation |
 | --- | --- |
