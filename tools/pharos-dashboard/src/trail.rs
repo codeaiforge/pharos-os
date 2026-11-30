@@ -14,6 +14,23 @@ use pharos_image::head::Head;
 /// Errors are what failed and what to do next.
 pub type Result<T> = std::result::Result<T, String>;
 
+/// The largest file of the copy read, in bytes (M6.8 review F9).
+pub const MAX_FILE: u64 = 1 << 30;
+
+/// The regular file at `path`, refused if it is anything else (a link, a
+/// FIFO, a device) or larger than `max` (M6.8 review F9).
+pub fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() || meta.len() > max {
+        return Err(format!(
+            "{}: not a regular file of at most {max} bytes; the collector writes only those",
+            path.display()
+        ));
+    }
+    fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
 /// A boot's number as `audit` writes it: decimal digits, no sign, no
 /// leading zero (M6.7 review I1).
 pub fn boot_number(s: &str) -> Option<u32> {
@@ -30,7 +47,7 @@ pub fn checked_logs(dir: &Path, public: &[u8; 32]) -> Result<BTreeMap<u32, Vec<V
     let logs = read_logs(dir)?;
     for (boot, records) in &logs {
         let path = dir.join(format!("head-{boot}"));
-        let heads = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let heads = read(&path, MAX_FILE)?;
         let last = heads
             .len()
             .checked_sub(pharos_image::head::LEN)
@@ -69,8 +86,7 @@ pub fn read_logs(dir: &Path) -> Result<BTreeMap<u32, Vec<Vec<u8>>>> {
         else {
             continue;
         };
-        let bytes = fs::read(entry.path())
-            .map_err(|e| format!("cannot read {}: {e}", entry.path().display()))?;
+        let bytes = read(&entry.path(), MAX_FILE)?;
         let mut records = Vec::new();
         let mut rest = &bytes[..];
         while !rest.is_empty() {

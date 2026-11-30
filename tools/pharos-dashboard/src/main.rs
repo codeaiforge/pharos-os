@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pharos_dashboard::page::{Options, render};
+use pharos_dashboard::page::{Options, refused, render};
 use pharos_dashboard::trail::Result;
 
 const USAGE: &str = "usage: pharos-dashboard <DIR> --public <HEX> --out <FILE.html> \
@@ -75,9 +75,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
     })
 }
 
-/// Writes the page beside its final name, then renames it, so a browser
-/// never reads half of one.
-fn write(a: &Args) -> Result<()> {
+/// The page and the proposal, or why the copy was refused.
+fn rendered(a: &Args) -> Result<(String, Option<String>)> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -91,18 +90,34 @@ fn write(a: &Args) -> Result<()> {
         since: a.since,
         policy,
     };
-    let (html, proposal) = render(&a.dir, &a.public, now, &options)?;
+    render(&a.dir, &a.public, now, &options)
+}
+
+/// Writes the page, or a refusal in its place so a browser reloading it
+/// does not keep showing the last good one (M6.8 review F2).
+fn write(a: &Args) -> Result<()> {
+    let (html, proposal, result) = match rendered(a) {
+        Ok((html, proposal)) => (html, proposal, Ok(())),
+        Err(e) => (refused(&e), None, Err(e)),
+    };
     if let Some(text) = proposal {
         replace(&a.out.with_extension("proposal.txt"), &text)?;
     }
-    replace(&a.out, &html)
+    replace(&a.out, &html)?;
+    result
 }
 
-/// Writes `text` beside `path`, then renames it over `path`. The only
-/// files the dashboard writes are its page and the proposal beside it.
+/// Writes `text` to a new file beside `path`, then renames it over
+/// `path`, so a browser never reads half of one. The new file must not
+/// exist, so a link left in its place is not written through (M6.8
+/// review F10). The only files the dashboard writes are its page and the
+/// proposal beside it.
 fn replace(path: &std::path::Path, text: &str) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    use std::io::Write as _;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let cannot = |e: std::io::Error| format!("cannot write {}: {e}", tmp.display());
+    let mut file = std::fs::File::create_new(&tmp).map_err(cannot)?;
+    file.write_all(text.as_bytes()).map_err(cannot)?;
     std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
@@ -151,5 +166,35 @@ mod tests {
         assert!(args(&["d", "--public", "xy", "--out", "p"]).is_err());
         assert!(args(&["d", "--public", &key, "--out", "p", "--watch", "0"]).is_err());
         assert!(args(&["d", "--public", &key, "--out", "p", "--serve", "1"]).is_err());
+    }
+
+    #[test]
+    fn a_refused_copy_replaces_the_page_and_links_are_not_written_through() {
+        let dir =
+            std::env::temp_dir().join(format!("pharos-dashboard-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("page.html");
+        std::fs::write(&out, "the last good page").unwrap();
+        std::fs::write(dir.join("log-1"), [9, 0, 0, 0]).unwrap(); // cut short
+        let a = Args {
+            dir: dir.clone(),
+            public: [0; 32],
+            out: out.clone(),
+            watch: Some(5),
+            since: 0,
+            policy: None,
+        };
+        assert!(write(&a).is_err());
+        let page = std::fs::read_to_string(&out).unwrap();
+        assert!(page.contains("<strong>Refused:</strong>"), "{page}");
+        // A link where the new file goes is refused, and its target kept.
+        let target = dir.join("target");
+        std::fs::write(&target, "kept").unwrap();
+        let tmp = out.with_extension(format!("{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        assert!(replace(&out, "x").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

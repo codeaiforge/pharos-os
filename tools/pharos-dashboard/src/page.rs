@@ -2,7 +2,6 @@
 //! `<meta http-equiv="refresh">` while `--watch` rewrites it.
 
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
 
 use pharos_image::head::{Head, LEN};
@@ -30,13 +29,27 @@ pub fn escape(text: &str) -> String {
 }
 
 /// The Unix time of the collector's last batch taken, from
-/// `collector.log`.
+/// `collector.log`, which is not signed (M6.8 review F1).
 fn last_taken(dir: &Path) -> Option<u64> {
-    let log = fs::read_to_string(dir.join("collector.log")).ok()?;
+    let log = crate::trail::read(&dir.join("collector.log"), crate::trail::MAX_FILE).ok()?;
+    let log = String::from_utf8_lossy(&log);
     log.lines()
         .filter(|l| l.split(' ').nth(1) == Some("ok"))
         .filter_map(|l| l.split(' ').next()?.parse().ok())
         .next_back()
+}
+
+/// The page when the copy is refused: the reason, and no views, so a
+/// browser reloading it does not keep showing the last good page (M6.8
+/// review F2).
+pub fn refused(why: &str) -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"refresh\" content=\"{REFRESH}\">\
+         <title>Pharos dashboard: refused</title></head><body>\n<h1>Pharos dashboard</h1>\n\
+         <p><strong>Refused:</strong> {}</p>\n</body></html>\n",
+        escape(why)
+    )
 }
 
 /// What the page takes beyond the copy: the first boot drift counts
@@ -74,12 +87,16 @@ pub fn render(
         escape(&key)
     );
     let age = match last_taken(dir) {
-        Some(t) => format!("{} s ago", now.saturating_sub(t)),
+        Some(t) if t > now => "later than the clock here".into(),
+        Some(t) => format!("{} s ago", now - t),
         None => "never".into(),
     };
     let _ = writeln!(
         html,
-        "<p>Last batch the collector took: {}</p>",
+        "<p>Last batch the collector took: {}, from <code>collector.log</code>, which is \
+         not signed. What is signed is each boot's last head, below. A copy cut back to an \
+         earlier signed head is shown as it is: compare the boots and counts with Pharos's \
+         own trail.</p>",
         escape(&age)
     );
     let _ = writeln!(
@@ -88,7 +105,8 @@ pub fn render(
          <th>Last head, after boot</th></tr>"
     );
     for (boot, records) in &logs {
-        let heads = fs::read(dir.join(format!("head-{boot}"))).unwrap_or_default();
+        let heads = crate::trail::read(&dir.join(format!("head-{boot}")), crate::trail::MAX_FILE)
+            .unwrap_or_default();
         let uptime = heads
             .len()
             .checked_sub(LEN)
@@ -128,9 +146,22 @@ pub fn render(
         );
     }
     html.push_str("</table>\n");
-    let proposal = match &options.policy {
-        Some(text) => {
-            let (proposal, changed) = crate::drift::propose(text, &drift)?;
+    let proposal = match options
+        .policy
+        .as_deref()
+        .map(|t| crate::drift::propose(t, &drift))
+    {
+        // The page is still written, saying why (M6.8 review F3), and the
+        // file beside it replaced, so an older proposal is not taken for it.
+        Some(Err(e)) => {
+            let _ = writeln!(
+                html,
+                "<h2>Proposal</h2>\n<p><strong>No proposal written:</strong> {}</p>",
+                escape(&e)
+            );
+            Some(format!("# No proposal written: {e}\n"))
+        }
+        Some(Ok((proposal, changed))) => {
             let _ = writeln!(
                 html,
                 "<h2>Proposal</h2>\n<p><strong>{}</strong></p>\n<p>Written beside this page. \
@@ -157,6 +188,7 @@ pub(crate) mod tests {
     use super::*;
     use pharos_crypto::sha256;
     use pharos_image::head::anchor_seed;
+    use std::fs;
     use std::path::PathBuf;
 
     /// A collector directory holding `records` as boot 1, with its head;
@@ -197,7 +229,9 @@ pub(crate) mod tests {
             html.contains("<tr><td>1</td><td>2</td><td>12.3 s</td></tr>"),
             "{html}"
         );
-        assert!(html.contains("Last batch the collector took: 30 s ago"));
+        assert!(html.contains("Last batch the collector took: 30 s ago, from"));
+        let (html, _) = render(&dir, &public, 999, &Options::default()).unwrap();
+        assert!(html.contains("took: later than the clock here"));
         assert!(html.contains("approvals happen only on Pharos's trusted console"));
         assert!(!html.contains("<script"), "no script");
         let _ = fs::remove_dir_all(&dir);
@@ -210,7 +244,9 @@ pub(crate) mod tests {
         let last = log.len() - 1;
         log[last] ^= 1;
         fs::write(dir.join("log-1"), log).unwrap();
-        assert!(render(&dir, &public, 0, &Options::default()).is_err());
+        let why = render(&dir, &public, 0, &Options::default()).unwrap_err();
+        let page = refused(&why);
+        assert!(page.contains("<strong>Refused:</strong>") && !page.contains("<h2>"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -220,5 +256,15 @@ pub(crate) mod tests {
             escape("<a href='x'>&\"</a>"),
             "&lt;a href=&#39;x&#39;&gt;&amp;&quot;&lt;/a&gt;"
         );
+    }
+
+    #[test]
+    fn a_link_in_the_copy_is_refused() {
+        let (dir, public) = collector("link", &[b"a".to_vec()]);
+        fs::rename(dir.join("log-1"), dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("log-1")).unwrap();
+        let why = render(&dir, &public, 0, &Options::default()).unwrap_err();
+        assert!(why.contains("not a regular file"), "{why}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

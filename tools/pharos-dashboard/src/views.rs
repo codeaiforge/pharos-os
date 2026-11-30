@@ -36,21 +36,22 @@ fn text(p: Permission) -> String {
     String::from_utf8_lossy(p.text(&mut t)).into_owned()
 }
 
-/// `usage` counts: CPU ms, tokens, bytes in and out, requests.
+/// `usage` counts: CPU ms, tokens, datagrams sent and their bytes
+/// (`net <datagrams>/<bytes>`, resources.md), requests. Sums saturate.
 fn usage(detail: &str) -> [u64; 5] {
     let mut out = [0u64; 5];
     let mut words = detail.split_whitespace();
     while let Some(w) = words.next() {
         let value = words.next().unwrap_or("");
         match w {
-            "cpu" => out[0] += value.parse().unwrap_or(0),
-            "tok" => out[1] += value.parse().unwrap_or(0),
+            "cpu" => out[0] = out[0].saturating_add(value.parse().unwrap_or(0)),
+            "tok" => out[1] = out[1].saturating_add(value.parse().unwrap_or(0)),
             "net" => {
                 let (i, o) = value.split_once('/').unwrap_or(("0", "0"));
-                out[2] += i.parse().unwrap_or(0);
-                out[3] += o.parse().unwrap_or(0);
+                out[2] = out[2].saturating_add(i.parse().unwrap_or(0));
+                out[3] = out[3].saturating_add(o.parse().unwrap_or(0));
             }
-            "req" => out[4] += value.parse().unwrap_or(0),
+            "req" => out[4] = out[4].saturating_add(value.parse().unwrap_or(0)),
             _ => {}
         }
     }
@@ -72,10 +73,15 @@ pub fn render(logs: &BTreeMap<u32, Vec<Vec<u8>>>) -> String {
         .collect();
     let mut html = String::new();
 
-    // Each agent's last start: its owner, and whether that attempt ended.
+    // Each agent's last start that was not refused (a refused one is in
+    // Refusals): its owner, and whether that attempt ended (M6.8 review F5).
     let mut starts: BTreeMap<String, usize> = BTreeMap::new();
     for (i, a) in all.iter().enumerate() {
-        if a.runtime() && a.r.entry.action == action::START && a.r.entry.kind == Kind::Event {
+        if a.runtime()
+            && a.r.entry.action == action::START
+            && a.r.entry.kind == Kind::Event
+            && a.r.entry.outcome == outcome::OK
+        {
             starts.insert(a.actor(), i);
         }
     }
@@ -91,9 +97,12 @@ pub fn render(logs: &BTreeMap<u32, Vec<Vec<u8>>>) -> String {
             .unwrap_or("")
             .to_owned()
     };
+    let last_boot = logs.keys().next_back().copied().unwrap_or(0);
     let _ = writeln!(
         html,
-        "<h2>Agents</h2>\n<table>\n<tr><th>Agent</th><th>Owner</th><th>Task/attempt</th>\
+        "<h2>Agents</h2>\n<p>Running means no <code>usage</code> is recorded for the \
+         attempt yet, in the last boot: an attempt that failed to spawn records none.</p>\n\
+         <table>\n<tr><th>Agent</th><th>Owner</th><th>Task/attempt</th>\
          <th>State</th><th>Start</th></tr>"
     );
     for (name, &i) in &starts {
@@ -108,7 +117,11 @@ pub fn render(logs: &BTreeMap<u32, Vec<Vec<u8>>>) -> String {
             escape(&owner(s)),
             s.r.entry.task,
             s.r.entry.attempt,
-            if ended { "ended" } else { "running" },
+            match (ended, s.boot < last_boot) {
+                (true, _) => "ended",
+                (false, true) => "ended with its boot",
+                (false, false) => "running",
+            },
             escape(&s.detail()),
             s.cite()
         );
@@ -128,7 +141,6 @@ pub fn render(logs: &BTreeMap<u32, Vec<Vec<u8>>>) -> String {
             let Some(p) = a.r.entry.permission else {
                 continue;
             };
-            let mine = a.actor() == *name;
             match a.r.entry.action {
                 action::GRANT if a.runtime() && same_attempt(s, a) => {
                     held.insert(text(p), a.cite());
@@ -138,9 +150,9 @@ pub fn render(logs: &BTreeMap<u32, Vec<Vec<u8>>>) -> String {
                 {
                     held.insert(text(p), format!("{} approved", a.cite()));
                 }
-                action::REVOKE | action::EXPIRE
-                    if mine && (a.runtime() || a.r.client == client::TRUST) =>
-                {
+                // The runtime records each, `trust`'s revocations too,
+                // with the agent as actor (M6.8 review F8).
+                action::REVOKE | action::EXPIRE if a.runtime() && same_attempt(s, a) => {
                     held.remove(&text(p));
                 }
                 _ => {}
@@ -182,7 +194,7 @@ pub fn render(logs: &BTreeMap<u32, Vec<Vec<u8>>>) -> String {
         for (map, key) in [(&mut by_agent, a.actor()), (&mut by_owner, who)] {
             let sum = map.entry(key).or_default();
             for k in 0..5 {
-                sum[k] += u[k];
+                sum[k] = sum[k].saturating_add(u[k]);
             }
         }
     }
@@ -190,8 +202,8 @@ pub fn render(logs: &BTreeMap<u32, Vec<Vec<u8>>>) -> String {
     for (title, map) in [("Agent", &by_agent), ("Owner", &by_owner)] {
         let _ = writeln!(
             html,
-            "<table>\n<tr><th>{title}</th><th>CPU ms</th><th>Tokens</th><th>Bytes in</th>\
-             <th>Bytes out</th><th>Requests</th></tr>"
+            "<table>\n<tr><th>{title}</th><th>CPU ms</th><th>Tokens</th><th>Datagrams</th>\
+             <th>Datagram bytes</th><th>Requests</th></tr>"
         );
         for (k, u) in map {
             let _ = writeln!(
@@ -310,14 +322,14 @@ pub(crate) mod tests {
             ),
             rec(
                 3,
-                client::TRUST,
+                rt,
                 action::REVOKE,
                 ev,
                 "worker",
-                0,
+                1,
                 Some(Permission::DataWrite),
                 ok,
-                "worker",
+                "user",
             ),
             rec(
                 4,
@@ -387,5 +399,95 @@ pub(crate) mod tests {
         assert!(html.contains("<tr><td>alice</td><td>41</td>"), "by owner");
         assert!(html.contains("<td>1/5</td><td>3</td><td>worker</td><td>refuse</td><td>&lt;b&gt;nope&lt;/b&gt;</td>"), "{html}");
         assert!(!html.contains("<b>nope"), "escaped");
+    }
+
+    #[test]
+    fn states_revocations_and_sums() {
+        let (rt, ev, ok) = (client::RUNTIME, Kind::Event, outcome::OK);
+        let m2 = Some(Permission::Model(2));
+        let boot1 = vec![
+            rec(
+                0,
+                rt,
+                action::START,
+                ev,
+                "old",
+                1,
+                None,
+                ok,
+                "owner a policy 1",
+            ),
+            rec(1, rt, action::GRANT, ev, "w", 2, m2, ok, ""),
+        ];
+        let boot2 = vec![
+            rec(
+                0,
+                rt,
+                action::START,
+                ev,
+                "w",
+                3,
+                None,
+                ok,
+                "owner a policy 1",
+            ),
+            rec(1, rt, action::GRANT, ev, "w", 3, m2, ok, ""),
+            // `trust`'s own record: a person named like the agent.
+            rec(2, client::TRUST, action::REVOKE, ev, "w", 0, m2, ok, "x"),
+            // Another task's expiry.
+            rec(3, rt, action::EXPIRE, ev, "w", 2, m2, ok, ""),
+            rec(
+                4,
+                rt,
+                action::START,
+                ev,
+                "w",
+                4,
+                None,
+                outcome::REFUSED,
+                "no such person",
+            ),
+            rec(
+                5,
+                rt,
+                action::USAGE,
+                ev,
+                "old",
+                1,
+                None,
+                ok,
+                "cpu 18446744073709551615",
+            ),
+            rec(
+                6,
+                rt,
+                action::USAGE,
+                ev,
+                "old",
+                1,
+                None,
+                ok,
+                "cpu 1 net 3/700",
+            ),
+        ];
+        let html = render(&[(1, boot1), (2, boot2)].into());
+        assert!(
+            html.contains("<tr><td>w</td><td>a</td><td>3/1</td><td>running</td>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<tr><td>old</td><td>a</td><td>1/1</td><td>ended with its boot</td>")
+        );
+        assert!(
+            html.contains("<tr><td>w</td><td>model 2</td><td>2/1</td></tr>"),
+            "{html}"
+        );
+        assert!(html.contains("<th>Datagrams</th><th>Datagram bytes</th>"));
+        assert!(
+            html.contains(
+                "<tr><td>old</td><td>18446744073709551615</td><td>0</td><td>3</td><td>700</td>"
+            ),
+            "{html}"
+        );
     }
 }

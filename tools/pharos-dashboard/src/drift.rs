@@ -3,8 +3,9 @@
 //! An agent's permission is **unused** if it was granted (at a start, or
 //! approved) and no record of the agent's names it otherwise, and **used
 //! without a grant** if a record of its use names one it was never
-//! granted. Reading its own files (`data read`) leaves no record, so it is
-//! never listed as unused.
+//! granted. Reading its own files (`data read`) and reading knowledge
+//! (`knowledge read`, knowledge.md: reads are not audited) leave no
+//! record, so neither is ever listed as unused (M6.8 review F6).
 //!
 //! A proposal is the policy text given, with each unused permission's
 //! value removed from its agent's section: it only narrows. The dashboard
@@ -68,7 +69,10 @@ pub fn drift(logs: &BTreeMap<u32, Vec<Vec<u8>>>, since: u32) -> BTreeMap<String,
                 used.get(a).unwrap_or(&none),
             );
             // Writing includes reading; reading leaves no record.
-            let covered = |p: &Permission| u.contains(p) || *p == Permission::DataRead;
+            let covered = |p: &Permission| {
+                u.contains(p)
+                    || matches!(p, Permission::DataRead | Permission::KnowledgeRead { .. })
+            };
             let d = Drift {
                 unused: g.iter().filter(|p| !covered(p)).copied().collect(),
                 ungranted: u
@@ -123,15 +127,26 @@ pub fn propose(text: &str, drift: &BTreeMap<String, Drift>) -> Result<(String, V
         if key == "agent" {
             agent = value.to_owned();
         }
+        // An `approve` mark goes with its route (M6.8 review F3): a mark
+        // on a route no longer in `https` does not parse.
+        let wanted = if key == "approve" { "https" } else { key };
         let remove: Vec<String> = drift
             .get(&agent)
             .map(|d| {
                 (d.unused.iter().filter_map(|p| key_value(*p)))
-                    .filter(|(k, _)| *k == key)
+                    .filter(|(k, _)| *k == wanted)
                     .map(|(_, v)| v)
                     .collect()
             })
             .unwrap_or_default();
+        let gone = |v: &str| {
+            let route = if key == "approve" {
+                v.split(':').next().unwrap_or(v)
+            } else {
+                v
+            };
+            remove.iter().any(|r| r == route)
+        };
         let new = match key {
             _ if remove.is_empty() => value.to_owned(),
             // `write` narrows to `read`; `propose` to nothing.
@@ -141,7 +156,7 @@ pub fn propose(text: &str, drift: &BTreeMap<String, Drift>) -> Result<(String, V
             _ => value
                 .split(',')
                 .map(str::trim)
-                .filter(|v| !v.is_empty() && !remove.iter().any(|r| r == v))
+                .filter(|v| !v.is_empty() && !gone(v))
                 .collect::<Vec<_>>()
                 .join(", "),
         };
@@ -286,5 +301,72 @@ mod tests {
             none.is_empty() && same.contains("\nmodels = 2\n") && same.contains("\ndata = read\n")
         );
         assert!(propose("not a policy", &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn knowledge_read_is_never_unused() {
+        let k = Permission::knowledge(b"notes", false);
+        let logs = [(
+            1,
+            vec![rec(
+                0,
+                client::RUNTIME,
+                action::GRANT,
+                Kind::Event,
+                "w",
+                1,
+                k,
+                outcome::OK,
+                "",
+            )],
+        )]
+        .into();
+        assert!(
+            drift(&logs, 0)["w"].unused.is_empty(),
+            "reads are not audited"
+        );
+    }
+
+    #[test]
+    fn an_approve_mark_goes_with_its_route() {
+        let d: BTreeMap<String, Drift> = [(
+            "worker".to_owned(),
+            Drift {
+                unused: vec![Permission::https(b"mail").unwrap()],
+                ungranted: Vec::new(),
+            },
+        )]
+        .into();
+        let text = policy("2", "read")
+            .replace(
+                "
+approve =
+",
+                "
+approve = mail:one
+",
+            )
+            .replace(
+                "
+https =
+",
+                "
+https = mail, news
+",
+            );
+        let (out, changed) = propose(&text, &d).unwrap();
+        assert!(
+            out.contains(
+                "
+https = news
+"
+            ) && out.contains(
+                "
+approve =
+"
+            ),
+            "{out}"
+        );
+        assert_eq!(changed.len(), 2, "{changed:?}");
     }
 }
