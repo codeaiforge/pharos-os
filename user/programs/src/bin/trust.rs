@@ -677,8 +677,11 @@ impl Trust {
     /// [`GATEWAY_US`] for its `OK`.
     fn tell_gateway(&self, route: &[u8], approvers: u8, digest: [u8; 32]) -> Result<(), u8> {
         let mut msg = [0u8; 80];
+        // Every HTTPS ask is the runtime's, for a request it sends as
+        // its own gateway client: only it may use the approval (#331).
         let req = pharos_proto::gateway::Request::Approved {
             route,
+            client: pharos_services::GATEWAY_RUNTIME,
             approvers,
             digest,
         };

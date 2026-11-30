@@ -849,17 +849,16 @@ fn approval(c: Client) -> u64 {
         return 1;
     }
     say(b"ok approval: every ask ended as the trusted console answered it");
+    // As test client 2: `f`, which no one approved, and `e`, approved for
+    // the runtime's request, which the agent then gave up (M6.4 review
+    // F10, #331: an approval is only for the client it was given for).
     let direct = |body: &[u8]| gateway_request(b"approved", b"/items", body);
-    let ok = pharos_proto::gateway::OK;
     let not = Some(pharos_proto::gateway::NOT_APPROVED);
-    if direct(b"{\"f\":1}") != not
-        || direct(b"{\"e\":1}") != Some(ok)
-        || direct(b"{\"e\":1}") != not
-    {
-        say(b"FAILED approval: the gateway sent bytes no one approved, or one approval twice");
+    if direct(b"{\"f\":1}") != not || direct(b"{\"e\":1}") != not {
+        say(b"FAILED approval: the gateway sent bytes no one approved, or another client's");
         return 1;
     }
-    say(b"ok approval: the gateway sends only approved bytes, once");
+    say(b"ok approval: the gateway sends only bytes approved for their client");
     say(b"approval: kill trust");
     sleep(5_000_000);
     if run(b"after-trust", b"after-trust ok", 60).is_none() {

@@ -209,6 +209,10 @@ pub const MAX_TARGET: usize = 256 + 1 + 256;
 /// `trust`'s badge at the gateway (#325): it sends approvals, never
 /// requests, and attaches no buffer.
 pub const GATEWAY_TRUST: u8 = 3;
+/// The runtime's badge at the gateway: every approval `trust` sends is
+/// for a request the runtime asked about, so only this client may use it
+/// (M6.4 review F10, #331).
+pub const GATEWAY_RUNTIME: u8 = 1;
 
 /// Most fixed headers on a route.
 pub const MAX_ROUTE_HEADERS: usize = 4;

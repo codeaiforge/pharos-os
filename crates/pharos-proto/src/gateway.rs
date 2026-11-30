@@ -10,10 +10,11 @@
 //! Requests: `[1, ATTACH, size (u64)]` (a `send` with the buffer),
 //! `[1, REQUEST, name length, route name, path length (u16), body length
 //! (u32)]`, `[1, INFO]`, and, from `trust` only (badge 3, #325,
-//! approval.md), `[1, APPROVED, name length, route name, approvers, digest
-//! (32)]`: the request on that route whose approved bytes (`route ‖ 0 ‖
-//! target ‖ 0 ‖ body`) have that SHA-256 may be sent once, within
-//! [`APPROVAL_US`], if `approvers` meets the route's mark. Its reply is one
+//! approval.md), `[1, APPROVED, name length, route name, client,
+//! approvers, digest (32)]`: the request on that route whose approved
+//! bytes (`route ‖ 0 ‖ target ‖ 0 ‖ body`) have that SHA-256 may be sent
+//! once, within [`APPROVAL_US`], by that gateway client only (since the
+//! M6.4 review, F10, #331), if `approvers` meets the route's mark. Its reply is one
 //! byte: `OK`, `NOT_FOUND` (no such route; since the M6.4 review, F4, an
 //! unmarked route takes one too, for a manifest's `approve`), or `BUSY`
 //! ([`MAX_APPROVALS`] held). `[1, MARK, name length, route name, path
@@ -109,9 +110,11 @@ pub enum Request<'a> {
         path_len: u16,
         body_len: u32,
     },
-    /// From `trust`: one request's bytes approved by `approvers` people.
+    /// From `trust`: one request's bytes approved by `approvers` people,
+    /// for gateway client `client` (not 0) to send (#331).
     Approved {
         route: &'a [u8],
+        client: u8,
         approvers: u8,
         digest: [u8; 32],
     },
@@ -143,6 +146,7 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
             let n = usize::from(r.u8()?);
             Some(Request::Approved {
                 route: r.take(n).filter(|n| crate::vault::valid_name(n))?,
+                client: r.u8().filter(|c| *c != 0)?,
                 approvers: r
                     .u8()
                     .filter(|a| (1..=crate::trust::MAX_APPROVERS).contains(a))?,
@@ -193,17 +197,19 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
         }
         Request::Approved {
             route,
+            client,
             approvers,
             digest,
         } => {
             if !crate::vault::valid_name(route)
+                || client == 0
                 || !(1..=crate::trust::MAX_APPROVERS).contains(&approvers)
             {
                 return None;
             }
             w.bytes(&[VERSION, op::APPROVED, route.len() as u8])?;
             w.bytes(route)?;
-            w.bytes(&[approvers])?;
+            w.bytes(&[client, approvers])?;
             w.bytes(&digest)?;
         }
     }
@@ -287,6 +293,7 @@ mod tests {
             Request::Info,
             Request::Approved {
                 route: b"issues",
+                client: 1,
                 approvers: 2,
                 digest: [7; 32],
             },
@@ -307,14 +314,23 @@ mod tests {
             assert_eq!(parse(&long[..=n]), Err(Refused::Bad));
         }
         assert_eq!(parse(&[2, op::REQUEST]), Err(Refused::Version));
-        let approved = |approvers| {
-            let mut m = std::vec![1, op::APPROVED, 1, b'a', approvers];
+        let approved = |client, approvers| {
+            let mut m = std::vec![1, op::APPROVED, 1, b'a', client, approvers];
             m.extend_from_slice(&[0; 32]);
             m
         };
-        assert!(parse(&approved(1)).is_ok());
-        assert_eq!(parse(&approved(0)), Err(Refused::Bad));
-        assert_eq!(parse(&approved(3)), Err(Refused::Bad));
+        assert!(parse(&approved(1, 1)).is_ok());
+        assert_eq!(parse(&approved(1, 0)), Err(Refused::Bad));
+        assert_eq!(parse(&approved(1, 3)), Err(Refused::Bad));
+        // No client: the approval would be no one's (#331).
+        assert_eq!(parse(&approved(0, 1)), Err(Refused::Bad));
+        let unbound = Request::Approved {
+            route: b"a",
+            client: 0,
+            approvers: 1,
+            digest: [0; 32],
+        };
+        assert_eq!(encode(&unbound, &mut [0u8; 64]), None);
         assert_eq!(parse(&[1, 7]), Err(Refused::Bad));
         assert_eq!(
             parse(&[1, op::REQUEST, 1, b'A', 0, 0, 0, 0, 0, 0]),

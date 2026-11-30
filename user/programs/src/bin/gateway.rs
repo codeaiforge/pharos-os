@@ -153,10 +153,11 @@ impl Gateway {
             }
             Request::Approved {
                 route,
+                client,
                 approvers,
                 digest,
             } => {
-                let status = self.approved(badge, route, approvers, digest);
+                let status = self.approved(badge, route, client, approvers, digest);
                 answer(cap, &[status]);
             }
             // A route's mark, for a client (#326), once the request is
@@ -181,15 +182,24 @@ impl Gateway {
         }
     }
 
-    /// `APPROVED` (#325): only from `trust`'s badge; kept only once
-    /// recorded.
-    fn approved(&mut self, badge: u32, name: &[u8], approvers: u8, digest: [u8; 32]) -> u8 {
+    /// `APPROVED` (#325): only from `trust`'s badge, for one of the
+    /// gateway's clients (#331); kept only once recorded.
+    fn approved(
+        &mut self,
+        badge: u32,
+        name: &[u8],
+        client: u8,
+        approvers: u8,
+        digest: [u8; 32],
+    ) -> u8 {
         if badge != u32::from(pharos_services::GATEWAY_TRUST) {
             let client = u8::try_from(badge).unwrap_or(u8::MAX);
             let d = logic::refusal_detail(client, name, NO_ACCESS);
             return self.refused(NO_ACCESS, &d).status;
         }
         let found = self.routes.iter().position(|r| r.name.as_bytes() == name);
+        // An approval no client could use is no route's.
+        let found = found.filter(|_| (1..=CLIENTS).contains(&usize::from(client)));
         let route = found.map(|i| (i as u8, &self.routes[i]));
         let now = uptime();
         let status = self.approvals.room(route, now);
@@ -197,11 +207,11 @@ impl Gateway {
             let d = logic::refusal_detail(pharos_services::GATEWAY_TRUST, name, status);
             return self.refused(status, &d).status;
         }
-        let d = logic::approval_detail(name, &digest, approvers);
+        let d = logic::approval_detail(name, &digest, approvers, client);
         if self.audit(Kind::Event, 0, outcome::OK, &d).is_none() {
             return NO_AUDIT;
         }
-        self.approvals.add(route, approvers, digest, now)
+        self.approvals.add(route, client, approvers, digest, now)
     }
 
     fn attach(&mut self, client: Option<u8>, memory: Handle, len: u64) {
@@ -273,7 +283,7 @@ impl Gateway {
         // bytes (#325), before anything is recorded as intended.
         if r.approve.count() > 0 {
             let digest = approval::digest(&logic::approved_bytes(name, &target, &body));
-            if !self.approvals.take(index, r, &digest, uptime()) {
+            if !self.approvals.take(client, index, r, &digest, uptime()) {
                 let d = logic::refusal_detail(client, name, NOT_APPROVED);
                 return self.refused(NOT_APPROVED, &d);
             }

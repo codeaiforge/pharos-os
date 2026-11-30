@@ -125,7 +125,7 @@ fn run(t: &mut TestRun) {
     let has = |want: &[u8]| lines.iter().any(|l| l == want);
     for step in [
         "every ask ended as the trusted console answered it",
-        "the gateway sends only approved bytes, once",
+        "the gateway sends only bytes approved for their client",
     ] {
         t.check(step, has(alloc::format!("ok approval: {step}").as_bytes()));
     }

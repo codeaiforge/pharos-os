@@ -302,7 +302,8 @@ pub fn runtime_outcome_detail(a: &Answered) -> Vec<u8> {
 
 /// The approvals `trust` sent (#325, approval.md): each lets one request
 /// on its route, whose approved bytes have its digest, be sent once within
-/// [`APPROVAL_US`]. At most [`MAX_APPROVALS`].
+/// [`APPROVAL_US`], by the client it names (#331). At most
+/// [`MAX_APPROVALS`].
 #[derive(Default)]
 pub struct Approvals {
     held: Vec<Approval>,
@@ -310,6 +311,7 @@ pub struct Approvals {
 
 struct Approval {
     route: u8,
+    client: u8,
     approvers: u8,
     digest: [u8; 32],
     until: u64,
@@ -331,12 +333,13 @@ impl Approvals {
     }
 
     /// Keeps an approval of request bytes with `digest` on `route` by
-    /// `approvers` people, if [`Self::room`] allows; its status. One for
-    /// the same route and bytes replaces it, so one decision never leaves
-    /// two uses (M6.4 review F2).
+    /// `approvers` people, for `client` to use, if [`Self::room`] allows;
+    /// its status. One for the same route and bytes replaces it, so one
+    /// decision never leaves two uses (M6.4 review F2).
     pub fn add(
         &mut self,
         route: Option<(u8, &Route)>,
+        client: u8,
         approvers: u8,
         digest: [u8; 32],
         now: u64,
@@ -349,6 +352,7 @@ impl Approvals {
         if let (OK, Some((route, _))) = (status, route) {
             self.held.push(Approval {
                 route,
+                client,
                 approvers,
                 digest,
                 until: now + APPROVAL_US,
@@ -357,20 +361,20 @@ impl Approvals {
         status
     }
 
-    /// Whether a request on route `route` (`r`) whose approved bytes have
-    /// `digest` may go: a route not marked always may; a marked one only
-    /// with an unused, unexpired approval of that digest by at least its
-    /// mark's approvers, which this uses up.
-    pub fn take(&mut self, route: u8, r: &Route, digest: &[u8; 32], now: u64) -> bool {
+    /// Whether `client`'s request on route `route` (`r`) whose approved
+    /// bytes have `digest` may go: a route not marked always may; a marked
+    /// one only with an unused, unexpired approval of that digest by at
+    /// least its mark's approvers, given for `client` (M6.4 review F10,
+    /// #331), which this uses up.
+    pub fn take(&mut self, client: u8, route: u8, r: &Route, digest: &[u8; 32], now: u64) -> bool {
         let need = r.approve.count();
         if need == 0 {
             return true;
         }
         self.held.retain(|a| a.until > now);
-        let found = self
-            .held
-            .iter()
-            .position(|a| a.route == route && a.approvers >= need && &a.digest == digest);
+        let found = self.held.iter().position(|a| {
+            a.route == route && a.client == client && a.approvers >= need && &a.digest == digest
+        });
         found.map(|i| self.held.remove(i)).is_some()
     }
 }
@@ -392,8 +396,9 @@ pub fn approved_detail(route: &[u8], digest: &[u8; 32]) -> Vec<u8> {
     cut(d)
 }
 
-/// The record of an approval kept: `approval <route> <8 hex> by <k>`.
-pub fn approval_detail(route: &[u8], digest: &[u8; 32], approvers: u8) -> Vec<u8> {
+/// The record of an approval kept: `approval <route> <8 hex> by <k> for
+/// c<client>` (#331).
+pub fn approval_detail(route: &[u8], digest: &[u8; 32], approvers: u8, client: u8) -> Vec<u8> {
     let mut d = Vec::with_capacity(64);
     d.extend_from_slice(b"approval ");
     d.extend_from_slice(route);
@@ -401,6 +406,8 @@ pub fn approval_detail(route: &[u8], digest: &[u8; 32], approvers: u8) -> Vec<u8
     d.extend_from_slice(&crate::approval::hex8(digest));
     d.extend_from_slice(b" by ");
     number(&mut d, approvers.into());
+    d.extend_from_slice(b" for c");
+    number(&mut d, client.into());
     cut(d)
 }
 
@@ -423,35 +430,46 @@ mod tests {
         let other = crate::approval::digest(&approved_bytes(b"issues", b"/x", b"bodY"));
         let mut a = Approvals::default();
         // Not marked: always; marked: never without an approval.
-        assert!(a.take(0, &ROUTE, &d, 0));
-        assert!(!a.take(0, &one, &d, 0));
-        assert_eq!(a.add(None, 1, d, 0), NOT_FOUND);
+        assert!(a.take(1, 0, &ROUTE, &d, 0));
+        assert!(!a.take(1, 0, &one, &d, 0));
+        assert_eq!(a.add(None, 1, 1, d, 0), NOT_FOUND);
         // A route the table does not mark takes one (review F4); its
         // requests go without, and leave it unused.
-        assert_eq!(a.add(Some((0, &ROUTE)), 1, d, 0), OK, "not marked");
-        assert!(a.take(0, &ROUTE, &d, 0));
+        assert_eq!(a.add(Some((0, &ROUTE)), 1, 1, d, 0), OK, "not marked");
+        assert!(a.take(1, 0, &ROUTE, &d, 0));
         // The same bytes approved again replace the first (review F2).
-        assert_eq!(a.add(Some((0, &one)), 1, d, 0), OK);
-        assert_eq!(a.add(Some((0, &one)), 1, d, 0), OK);
-        assert!(!a.take(0, &one, &other, 1), "other bytes");
-        assert!(!a.take(1, &one, &d, 1), "another route");
-        assert!(a.take(0, &one, &d, 1));
-        assert!(!a.take(0, &one, &d, 2), "used once, though approved twice");
+        assert_eq!(a.add(Some((0, &one)), 1, 1, d, 0), OK);
+        assert_eq!(a.add(Some((0, &one)), 1, 1, d, 0), OK);
+        assert!(!a.take(1, 0, &one, &other, 1), "other bytes");
+        assert!(!a.take(1, 1, &one, &d, 1), "another route");
+        assert!(a.take(1, 0, &one, &d, 1));
+        assert!(
+            !a.take(1, 0, &one, &d, 2),
+            "used once, though approved twice"
+        );
+        // Only by the client it was given for (M6.4 review F10, #331).
+        assert_eq!(a.add(Some((0, &one)), 1, 1, d, 0), OK);
+        assert!(!a.take(2, 0, &one, &d, 1), "another client");
+        assert!(a.take(1, 0, &one, &d, 1), "still the runtime's");
         // Fewer approvers than the mark.
-        assert_eq!(a.add(Some((0, &two)), 1, d, 0), OK);
-        assert!(!a.take(0, &two, &d, 1));
+        assert_eq!(a.add(Some((0, &two)), 1, 1, d, 0), OK);
+        assert!(!a.take(1, 0, &two, &d, 1));
         // Expired.
-        assert_eq!(a.add(Some((0, &one)), 1, d, 0), OK);
-        assert!(!a.take(0, &one, &d, APPROVAL_US));
+        assert_eq!(a.add(Some((0, &one)), 1, 1, d, 0), OK);
+        assert!(!a.take(1, 0, &one, &d, APPROVAL_US));
         // At most MAX_APPROVALS (the one for `two` expired too).
         for i in 0..=MAX_APPROVALS {
             let want = if i < MAX_APPROVALS { OK } else { BUSY };
-            assert_eq!(a.add(Some((0, &one)), 1, [i as u8; 32], APPROVAL_US), want);
+            assert_eq!(
+                a.add(Some((0, &one)), 1, 1, [i as u8; 32], APPROVAL_US),
+                want
+            );
         }
         assert_eq!(
-            &approval_detail(b"issues", &d, 1)[..16],
+            &approval_detail(b"issues", &d, 1, 1)[..16],
             b"approval issues "
         );
+        assert!(approval_detail(b"issues", &d, 1, 1).ends_with(b" by 1 for c1"));
     }
 
     #[test]

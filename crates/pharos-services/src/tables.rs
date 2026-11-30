@@ -1110,7 +1110,7 @@ const VAULT_RUNTIME_CAPS: [Give; 12] = [
     CONSOLE,
     CONSOLE,
     CONSOLE,
-    send(Ep::Gateway, 1),
+    send(Ep::Gateway, crate::GATEWAY_RUNTIME as u32),
 ];
 
 const GATEWAY_CAPS: [Give; 6] = [

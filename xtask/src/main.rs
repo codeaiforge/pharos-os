@@ -5249,7 +5249,8 @@ fn approval_audit(image: &Path, server_log: &Path) -> Result<()> {
         ("{\"a\":1}", 1),
         ("{\"b\":1}", 1),
         ("{\"d\":1}", 1),
-        ("{\"e\":1}", 1),
+        // Approved for the runtime, given up, and refused to client 2 (#331).
+        ("{\"e\":1}", 0),
         ("{\"c\":1}", 0),
         ("{\"f\":1}", 0),
         ("{\"g\":1}", 0),
@@ -5273,9 +5274,9 @@ fn approval_audit(image: &Path, server_log: &Path) -> Result<()> {
         "Event approve carol task 0/0  trust outcome 1 ask #2 53e4066c",
         "Event refuse admin task 0/0  trust outcome 1 ask #6",
         // The gateway kept each approval, by its count, and used it.
-        "approval two 53e4066c by 2",
+        "approval two 53e4066c by 2 for c1",
         "approved two 53e4066c",
-        "approval approved 89570a61 by 1",
+        "approval approved 89570a61 by 1 for c1",
         "c2 approved status 45",
     ] {
         if !lines.iter().any(|l| l.contains(want)) {
