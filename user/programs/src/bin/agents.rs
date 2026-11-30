@@ -1286,6 +1286,16 @@ struct Store {
 }
 
 impl Store {
+    /// The length of the file at `path`, `None` if there is none.
+    fn len(&mut self, path: &[u8]) -> Result<Option<u64>, StoreFailed> {
+        let mut out = [0u8; 256];
+        match self.call(&StoreRequest::Stat { path }, &mut out)? {
+            StoreStatus::NotFound => Ok(None),
+            StoreStatus::Ok => Ok(Some(u64_at(&out, 2))),
+            _ => Err(StoreFailed),
+        }
+    }
+
     /// The size of file `path` in bytes; 0 if there is none.
     fn size(&self, path: &[u8]) -> Result<u64, StoreFailed> {
         Ok(self.stat(path)?.unwrap_or(0))
@@ -1526,12 +1536,9 @@ impl Files for Store {
 
     fn read(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>, StoreFailed> {
         let mut out = [0u8; 256];
-        match self.call(&StoreRequest::Stat { path }, &mut out)? {
-            StoreStatus::NotFound => return Ok(None),
-            StoreStatus::Ok => {}
-            _ => return Err(StoreFailed),
-        }
-        let len = u64_at(&out, 2);
+        let Some(len) = Store::len(self, path)? else {
+            return Ok(None);
+        };
         if len > self.buffer.len() as u64 {
             return Err(StoreFailed);
         }
@@ -2293,7 +2300,13 @@ impl Runtime {
             None => b"compiled",
         };
         let detail = match &checked {
-            Ok(()) => [&b"owner "[..], owner, b" policy ", under].concat(),
+            // A long owner is cut, never the version (#342).
+            Ok(()) => pharos_programs::policy::fit(
+                b"owner ",
+                owner,
+                &[&b" policy "[..], under].concat(),
+                audit::MAX_DETAIL,
+            ),
             Err(why) => why.clone(),
         };
         let detail = &detail[..detail.len().min(audit::MAX_DETAIL)];
@@ -4556,6 +4569,18 @@ impl Runtime {
         let Some(incoming) = self.incoming.as_mut() else {
             return self.policy_line(&[b"no incoming store; nothing loads"]);
         };
+        // Larger than the buffer is not a store failure (#342).
+        if let Ok(Some(len)) = incoming.len(b"policy")
+            && len > incoming.buffer.len() as u64
+        {
+            let mut d = [0u8; 20];
+            let kib = decimal((incoming.buffer.len() / 1024) as u64, &mut d).to_vec();
+            return self.policy_line(&[
+                b"system/incoming/policy is too large (over ",
+                &kib,
+                b" KiB); nothing loads",
+            ]);
+        }
         let file = match incoming.read(b"policy") {
             Ok(Some(f)) => f,
             Ok(None) => return self.policy_line(&[b"nothing staged at system/incoming/policy"]),

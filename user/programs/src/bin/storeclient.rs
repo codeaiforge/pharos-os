@@ -547,7 +547,8 @@ fn stage(f: &mut u64, k: u64) {
     let mut path = *b"test/policy/0";
     path[12] += k as u8;
     let c = Client::new(SERVICE);
-    let len = 68 << 10;
+    // Over the runtime's 68 KiB, for bundle 7 (#342).
+    let len = 72 << 10;
     let Some(buf) = c.attach(len) else {
         return report(f, "attach a buffer", false);
     };

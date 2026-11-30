@@ -3836,7 +3836,7 @@ fn policy_body(worker_pages: u32, tokens: u32, spare_pages: u32) -> String {
     )
 }
 
-/// The `policy` kernel's bundles, `test/policy/0` to `6` in the programs
+/// The `policy` kernel's bundles, `test/policy/0` to `7` in the programs
 /// image (the kernel's doc comment says what each is for), signed with the
 /// test policy key the runtime is built with.
 fn policy_bundles(paths: &Paths) -> Result<Vec<ImageFile>> {
@@ -3863,6 +3863,8 @@ fn policy_bundles(paths: &Paths) -> Result<Vec<ImageFile>> {
         signed(&policy_body(256, 2000, 256), 2, &seed),
         v4,
         corrupt,
+        // Over the runtime's 68 KiB buffer (#342).
+        vec![b'#'; 69 << 10],
     ];
     Ok((bundles.into_iter().enumerate())
         .map(|(k, b)| (format!("test/policy/{k}"), b))
@@ -3879,6 +3881,11 @@ const POLICY_SCRIPT: &[console::Step] = &[
     (">policy: refused: bad signature", ""),
     (">serial: policy: staged 1", "policy\n"),
     (">policy: refused: bad signature", ""),
+    (">serial: policy: staged 7", "policy\n"),
+    (
+        ">policy: system/incoming/policy is too large (over 68 KiB); nothing loads",
+        "",
+    ),
     (">serial: policy: staged 2", "policy\n"),
     (
         ">policy: refused version 3: worker pages over its ceiling",

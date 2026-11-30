@@ -8,6 +8,7 @@
 use alloc::vec::Vec;
 
 use pharos_image::{Error as ImageError, HEADER_LEN, POLICY_MAGIC};
+use pharos_proto::audit::MAX_DETAIL;
 use pharos_proto::manifest::{Entry, Why};
 use pharos_proto::policy::{self, Current, Over};
 use pharos_proto::trust::MAX_PAYLOAD;
@@ -22,8 +23,32 @@ pub struct Offer {
     pub bytes: Vec<u8>,
 }
 
-/// A refusal's text, as `trust` shows it after `policy: `.
+/// A refusal's text, as `trust` shows it after `policy: `: at most
+/// [`MAX_DETAIL`] bytes, so the audit record holds all of it (#342).
 pub type Refusal = Vec<u8>;
+
+/// The longest reason a stored bundle is refused at start with ([`stored`]):
+/// `refused at start: <why>; running compiled` is one 80-byte console line,
+/// and `compiled <why>` one audit detail (#342).
+pub const MAX_STORED_WHY: usize = 45;
+
+/// `head ‖ middle ‖ tail` in at most `max` bytes (#342, M6.6 review F8):
+/// if it is longer, `middle` (a name) is cut and marked with `~`, so the
+/// tail (a version, a key, a reason) is kept; if `head ‖ tail` alone is
+/// longer, the end is cut.
+pub fn fit(head: &[u8], middle: &[u8], tail: &[u8], max: usize) -> Vec<u8> {
+    let whole = head.len() + middle.len() + tail.len();
+    let mut out = if whole <= max {
+        [head, middle, tail].concat()
+    } else {
+        match max.checked_sub(head.len() + tail.len() + 1) {
+            Some(room) => [head, &middle[..room.min(middle.len())], b"~", tail].concat(),
+            None => [head, tail].concat(),
+        }
+    };
+    out.truncate(max);
+    out
+}
 
 /// Text for a manifest or policy parse refusal.
 pub fn why(w: Why) -> &'static [u8] {
@@ -89,16 +114,22 @@ pub fn offer(
     table: &[Entry],
 ) -> Result<Offer, Refusal> {
     let now = current.map_or(0, |c| c.0).max(floor);
-    let refused = |v: u64, parts: &[&[u8]]| -> Refusal {
-        [
-            &b"refused version "[..],
-            &decimal(v),
-            b": ",
-            &parts.concat(),
-        ]
-        .concat()
+    // A name, if any, is cut before the reason is (#342).
+    let named = |v: u64, name: &[u8], parts: &[&[u8]]| -> Refusal {
+        let head = [&b"refused version "[..], &decimal(v), b": "].concat();
+        fit(&head, name, &parts.concat(), MAX_DETAIL)
     };
-    let old = || refused(header_version(file), &[b"not newer than ", &decimal(now)]);
+    let refused = |v: u64, parts: &[&[u8]]| named(v, b"", parts);
+    // Two versions of 20 digits do not fit: the first is cut.
+    let old = || {
+        let tail = [&b": not newer than "[..], &decimal(now)].concat();
+        fit(
+            b"refused version ",
+            &decimal(header_version(file)),
+            &tail,
+            MAX_DETAIL,
+        )
+    };
     // Nothing is newer than u64::MAX (M6.6 review F6).
     let Some(min) = now.checked_add(1) else {
         return Err(old());
@@ -113,8 +144,8 @@ pub fn offer(
     let new = policy::parse(verified.image)
         .map_err(|r| refused(v, &[b"line ", &decimal(r.line as u64), b": ", why(r.why)]))?;
     new.check(table).map_err(|o| match o {
-        Over::NoEntry(agent) => refused(v, &[agent, b" has no compiled entry"]),
-        Over::Ceiling(agent, key) => refused(v, &[agent, b" ", key, b" over its ceiling"]),
+        Over::NoEntry(agent) => named(v, agent, &[b" has no compiled entry"]),
+        Over::Ceiling(agent, key) => named(v, agent, &[b" ", key, b" over its ceiling"]),
     })?;
     let in_force = match current {
         // ponytail: the policy in force passed these checks when applied.
@@ -130,7 +161,7 @@ pub fn offer(
     };
     let mut diff = alloc::vec![0u8; MAX_PAYLOAD];
     let changes = policy::diff(&new, against, &mut diff)
-        .ok_or_else(|| refused(v, &[b"the diff is too long to show; change less at once"]))?;
+        .ok_or_else(|| refused(v, &[b"diff too long to show; change less at once"]))?;
     if changes.len == 0 {
         return Err(refused(v, &[b"changes nothing"]));
     }
@@ -155,10 +186,7 @@ pub fn offer(
     .concat();
     let bytes = [&header[..], &[0], &diff[..changes.len]].concat();
     if bytes.len() > MAX_PAYLOAD {
-        return Err(refused(
-            v,
-            &[b"the diff is too long to show; change less at once"],
-        ));
+        return Err(refused(v, &[b"diff too long to show; change less at once"]));
     }
     Ok(Offer {
         version: v,
@@ -176,14 +204,19 @@ pub fn stored<'a>(
     key: Option<&[u8; 32]>,
     table: &[Entry],
 ) -> Result<(u64, policy::Policy<'a>), Refusal> {
+    let max = MAX_STORED_WHY;
     let key = key.ok_or_else(|| b"no policy key".to_vec())?;
     let v = pharos_image::verify_kind(file, &POLICY_MAGIC, key, 0)
-        .map_err(|e| e.reason().as_bytes().to_vec())?;
-    let p = policy::parse(v.image)
-        .map_err(|r| [&b"line "[..], &decimal(r.line as u64), b": ", why(r.why)].concat())?;
+        .map_err(|e| fit(b"", b"", e.reason().as_bytes(), max))?;
+    let p = policy::parse(v.image).map_err(|r| {
+        let head = [&b"line "[..], &decimal(r.line as u64), b": "].concat();
+        fit(&head, b"", why(r.why), max)
+    })?;
     p.check(table).map_err(|o| match o {
-        Over::NoEntry(agent) => [agent, b" has no compiled entry"].concat(),
-        Over::Ceiling(agent, key) => [agent, b" ", key, b" over its ceiling"].concat(),
+        Over::NoEntry(agent) => fit(b"", agent, b" has no compiled entry", max),
+        Over::Ceiling(agent, key) => {
+            fit(b"", agent, &[b" ", key, b" over its ceiling"].concat(), max)
+        }
     })?;
     Ok((v.version, p))
 }
@@ -197,6 +230,26 @@ pub fn body(file: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_fits_with_its_tail_kept() {
+        assert_eq!(fit(b"a ", b"name", b" tail", 64), b"a name tail");
+        assert_eq!(fit(b"a ", b"longname", b" tail", 12), b"a long~ tail");
+        assert_eq!(fit(b"head ", b"x", b"a long tail", 8), b"head a l");
+        let long = [b'w'; 32];
+        let t = fit(
+            b"refused version 4294967: ",
+            &long,
+            b" budget.knowledge over its ceiling",
+            64,
+        );
+        assert_eq!(t.len(), 64);
+        assert!(
+            t.ends_with(b"~ budget.knowledge over its ceiling"),
+            "{}",
+            core::str::from_utf8(&t).unwrap()
+        );
+    }
     use pharos_proto::manifest::{Budget, Data};
     use pharos_proto::trust::Kind;
     use std::string::String;
@@ -324,7 +377,7 @@ progress_ms = 2000\ntask_ms = 20000\ntools =\nupdate =\n"
         let top = signed(text(64).as_bytes(), u64::MAX, &SEED);
         assert_eq!(
             refusal(offer(&top, &key, Some((u64::MAX, body(&good))), 0, TABLE)),
-            "refused version 18446744073709551615: not newer than 18446744073709551615"
+            "refused version 1844674407~: not newer than 18446744073709551615"
         );
         let bad = signed(b"policy = 1\nagent = worker\n", 3, &SEED);
         assert_eq!(
@@ -414,7 +467,7 @@ progress_ms = 2000\ntask_ms = 20000\ntools =\nupdate =\n"
         let file = signed(std::format!("policy = 1\n{all}").as_bytes(), 2, &SEED);
         assert_eq!(
             refusal(offer(&file, &key, Some((1, body(&empty))), 0, &table)),
-            "refused version 2: the diff is too long to show; change less at once"
+            "refused version 2: diff too long to show; change less at once"
         );
     }
 }

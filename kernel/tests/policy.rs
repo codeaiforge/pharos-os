@@ -3,7 +3,7 @@
 //! network service, and the runtime on its `policy` table (6: `worker`
 //! and `spare`, short approval timeouts), with handle 12 on
 //! `system/incoming`, as the `tools` kernel does. `cargo xtask runner`
-//! builds the runtime with the test policy key and puts seven bundles in
+//! builds the runtime with the test policy key and puts eight bundles in
 //! the programs image as `test/policy/<k>`. For each, the kernel stages it
 //! with `storeclient` 100 + k, says `policy: staged <k>` on serial, and
 //! waits for the runtime's answer, while the runner types `policy` and the
@@ -11,6 +11,8 @@
 //!
 //! 0. version 3 with its signature zeroed: refused;
 //! 1. version 3 signed with another key: refused;
+//! 7. a 69 KiB file, over the runtime's 68 KiB buffer: refused as too
+//!    large, not as a store failure (#342);
 //! 2. version 3 over `worker`'s pages ceiling: refused, not narrowed;
 //! 3. version 3: `worker`'s tokens and `spare`'s pages narrowed, shown and
 //!    approved; then `agentclient` 21 runs a `worker` task under it, and
@@ -54,7 +56,7 @@ const AGENTS: u32 = 5;
 
 /// Each bundle, the namespace it goes to, and the runtime line that ends
 /// its step.
-const STEPS: [(u64, u32, &str); 6] = [
+const STEPS: [(u64, u32, &str); 7] = [
     (
         0,
         common::INCOMING,
@@ -64,6 +66,11 @@ const STEPS: [(u64, u32, &str); 6] = [
         1,
         common::INCOMING,
         "agents: policy: refused: bad signature",
+    ),
+    (
+        7,
+        common::INCOMING,
+        "agents: policy: system/incoming/policy is too large (over 68 KiB); nothing loads",
     ),
     (
         2,
