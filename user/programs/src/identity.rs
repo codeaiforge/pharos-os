@@ -16,6 +16,10 @@ pub const IDLE_US: u64 = 15 * 60 * 1_000_000;
 /// A refused login delays the next by 1 s, doubling to at most 60 s.
 pub const FIRST_WAIT_US: u64 = 1_000_000;
 pub const MAX_WAIT_US: u64 = 60_000_000;
+/// Longest a passphrase prompt waits for its line (#317): a passphrase is
+/// typed right after its prompt, and the refusal delay's longest wait is
+/// as long.
+pub const PROMPT_US: u64 = 60_000_000;
 
 fn path(name: &[u8]) -> Vec<u8> {
     [PEOPLE, name].concat()
@@ -142,6 +146,9 @@ pub struct Session {
     refused_len: usize,
     /// The idle limit in microseconds; 0 for [`IDLE_US`].
     idle_us: u64,
+    /// When a timed-out prompt's discard started (#317): its own clock,
+    /// which is not a typed line, so the session's idle time ignores it.
+    discard_from: u64,
 }
 
 impl Session {
@@ -217,6 +224,27 @@ impl Session {
     /// When the session runs out, if someone is logged in.
     pub fn idle_at(&self) -> Option<u64> {
         (self.len > 0).then(|| self.last.saturating_add(self.idle_limit()))
+    }
+
+    /// When a pending passphrase prompt ends (M6.5 review F7, #317): one
+    /// idle limit after the last typed line or answer (or after the
+    /// discard began, see [`Session::discard`]), at most [`PROMPT_US`],
+    /// logged in or not, so the next operator's lines are not held.
+    pub fn prompt_at(&self) -> u64 {
+        self.last
+            .max(self.discard_from)
+            .saturating_add(self.idle_limit().min(PROMPT_US))
+    }
+
+    /// A prompt timed out at `now`: the line that may follow it is
+    /// discarded until one more [`Session::prompt_at`] has passed.
+    pub fn discard(&mut self, now: u64) {
+        self.discard_from = now;
+    }
+
+    /// Whether a pending passphrase prompt has run out.
+    pub fn prompt_ended(&self, now: u64) -> bool {
+        now >= self.prompt_at()
     }
 }
 
@@ -412,6 +440,26 @@ mod tests {
         s.end();
         assert_eq!(s.person(), None);
         assert!(!s.idle(u64::MAX));
+    }
+
+    #[test]
+    fn a_passphrase_prompt_ends_after_a_minute_logged_in_or_not() {
+        let mut s = Session::default();
+        s.touch(10);
+        assert_eq!(s.prompt_at(), 10 + PROMPT_US, "logged out");
+        assert!(!s.prompt_ended(10 + PROMPT_US - 1));
+        assert!(s.prompt_ended(10 + PROMPT_US));
+        s.start(b"alice", 20);
+        s.touch(30);
+        assert_eq!(s.prompt_at(), 30 + PROMPT_US, "logged in, under 15 minutes");
+        let mut s = Session::with_idle(3);
+        s.touch(10);
+        assert!(!s.prompt_ended(10 + 2_999_999));
+        assert!(s.prompt_ended(10 + 3_000_000), "a shorter idle limit");
+        s.discard(10 + 3_000_000);
+        assert!(!s.prompt_ended(10 + 5_999_999), "the discard's own clock");
+        assert!(s.prompt_ended(10 + 6_000_000));
+        assert_eq!(s.idle_at(), None, "a discard is not a typed line");
     }
 
     #[test]

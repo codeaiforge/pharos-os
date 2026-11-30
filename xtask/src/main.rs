@@ -4283,7 +4283,17 @@ const IDENTITY_SCRIPT: &[console::Step] = &[
     (">login refused", "login admin\n"),
     (">login: wait 1 s", "waiting-passphrase\n"),
     (">login: not tried", ""),
+    // A pending prompt runs out (M6.5 review F7, #317): after the 3 s idle
+    // limit, the next line is discarded and wiped, then the one after is a
+    // command again.
     ("registered asker", "login admin\n"),
+    (">passphrase:", ""),
+    (
+        ">passphrase prompt timed out; the next line is not read",
+        "late-passphrase\n",
+    ),
+    (">login: not tried", "whoami\n"),
+    (">log in first: login <name>", "login admin\n"),
     (">passphrase:", "pharos-test-passphrase\n"),
     // The M6.5 review (Gemini): a stop typed at a passphrase prompt stops,
     // and ends the prompt.
@@ -4310,6 +4320,7 @@ const IDENTITY_REFUSED: &[&str] = &[
     "bob-passphrase-1",
     "unparsed-passphrase",
     "waiting-passphrase",
+    "late-passphrase",
 ];
 
 /// A test kernel that `runner` first boots `rounds` times on one store

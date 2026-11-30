@@ -2575,10 +2575,29 @@ fn main(arg: u64) -> u64 {
             .idle_at()
             .map_or(pharos_user::FOREVER, |at| at.saturating_sub(now).max(1));
         let wait = wait.min(t.expire_asks());
+        // A pending prompt runs out too, logged in or not (#317).
+        let wait = if matches!(t.prompt, Prompt::None) {
+            wait
+        } else {
+            wait.min(t.session.prompt_at().saturating_sub(now).max(1))
+        };
         let got = t.next_event(&mut msg, wait);
         if t.session.idle(uptime()) {
             t.prompt = Prompt::None;
             t.logout(true);
+        }
+        // A line typed just after the deadline may still be a passphrase:
+        // the next line is discarded, until the discard runs out too.
+        let now = uptime();
+        if !matches!(t.prompt, Prompt::None) && t.session.prompt_ended(now) {
+            if matches!(t.prompt, Prompt::Discard) {
+                t.prompt = Prompt::None;
+            } else {
+                t.end_prompt();
+                t.prompt = Prompt::Discard;
+                t.session.discard(now);
+                t.say(&[b"passphrase prompt timed out; the next line is not read"]);
+            }
         }
         match got {
             Ok(Received::Notification(_)) => {
