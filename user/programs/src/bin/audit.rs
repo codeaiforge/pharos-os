@@ -38,6 +38,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use pharos_programs::appends::{self, Admit, Appends};
 use pharos_programs::sequence::Sequence;
 use pharos_proto::audit::{
     self, Entry, Head, Kind, MAX_RECORD, NO_EXPORT, Record, Request, UNWRITABLE, WARN_AT, action,
@@ -61,6 +62,8 @@ const STORE_US: u64 = 10_000_000;
 
 struct Audit {
     reply: Handle,
+    /// Each limited client's rate of appends (#354).
+    appends: Appends,
     /// `log/<boot>`.
     path: [u8; 16],
     path_len: usize,
@@ -416,6 +419,42 @@ impl Audit {
         false
     }
 
+    /// Appends `entry` from `client` and writes the answer into `out`.
+    fn stored(&mut self, client: u8, entry: Entry<'_>, out: &mut [u8; 256]) -> usize {
+        match self.append(client, entry) {
+            Some(seq) => {
+                out[0] = status::OK;
+                out[1..9].copy_from_slice(&seq.to_le_bytes());
+                9
+            }
+            None => {
+                out[0] = UNWRITABLE;
+                1
+            }
+        }
+    }
+
+    /// Records that `n` appends from `client` were refused over its rate
+    /// (#354); best effort, as the next append's answer does not depend
+    /// on it.
+    fn record_dropped(&mut self, client: u8, n: u64) {
+        let detail = appends::dropped_detail(client, n);
+        say(&[b"audit: ", &detail]);
+        let entry = Entry {
+            kind: Kind::Event,
+            refers: 0,
+            actor: b"audit",
+            task: 0,
+            attempt: 0,
+            action: action::SERVICE,
+            permission: None,
+            service: b"audit",
+            outcome: outcome::REFUSED,
+            detail: &detail[..detail.len().min(audit::MAX_DETAIL)],
+        };
+        let _ = self.append(client::AUDIT, entry);
+    }
+
     /// One `call` from `badge`; writes the reply into `out`.
     fn handle(&mut self, msg: &[u8], badge: u32, out: &mut [u8; 256]) -> usize {
         let req = match audit::parse(msg) {
@@ -454,15 +493,18 @@ impl Audit {
                 out[0] = status::NO_ACCESS;
                 1
             }
-            Request::Append(entry) => match self.append(client, entry) {
-                Some(seq) => {
-                    out[0] = status::OK;
-                    out[1..9].copy_from_slice(&seq.to_le_bytes());
-                    9
-                }
-                None => {
-                    out[0] = UNWRITABLE;
+            // A limited client over its rate (#354): refused, counted, and
+            // the count recorded before its next append taken.
+            Request::Append(entry) => match self.appends.admit(client, uptime()) {
+                Admit::No => {
+                    out[0] = status::OVER_LIMIT;
                     1
+                }
+                Admit::Yes { dropped } => {
+                    if dropped > 0 {
+                        self.record_dropped(client, dropped);
+                    }
+                    self.stored(client, entry, out)
                 }
             },
             // Opened first if it is not yet (#214): boot 0 means none.
@@ -496,6 +538,7 @@ fn main(_: u64) -> u64 {
     };
     let mut a = Audit {
         reply,
+        appends: Appends::new(),
         path: [0; 16],
         path_len: 0,
         boot: 0,

@@ -78,7 +78,7 @@ Each view names the records it comes from (boot and sequence numbers), and the p
 | A record's text injects into the page | Every value is HTML-escaped; the page has no script |
 | A proposal widens a grant | It only removes values from the text given; `trust`'s diff marks any widening |
 | A copy cut back to an earlier signed head, or a boot's files removed | Not detected: each is a genuine signed prefix. The page says the last batch's time comes from `collector.log`, which is not signed, and shows each boot's last signed count and uptime to compare with Pharos's own trail (review F1) |
-| **Limits** | It shows what is anchored, about a second behind; permission asks waiting for an answer are not in the trail (open question 3); a compromised `evidence` can add its own events, shown with their client (#354) |
+| **Limits** | It shows what is anchored, about a second behind; permission asks waiting for an answer are not in the trail (open question 3); a compromised `evidence` can add its own events, at its audit client's rate, shown with their client (#354) |
 
 ## 5. Testing
 

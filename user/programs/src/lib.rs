@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+pub mod appends;
 pub mod approval;
 pub mod budgets;
 pub mod evidence;
