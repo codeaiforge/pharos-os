@@ -19,9 +19,9 @@
   - the proposal is presented as applied, or applies itself;
   - a malformed copy crashes or hangs it.
 - **Dates:** 2026-11-30, milestone M6.8. Code under review: `main` at `7babd8b` (#357–#360).
-- **Status:** **awaiting the independent review and the maintainer's sign-off** (the M6.8 gate, #362).
+- **Status:** **awaiting the maintainer's sign-off** (the M6.8 gate, #362).
   - CI: passed on `main` at `7babd8b` (run 46455129078), the boundary test's 3 checks with it. The throwaway branch `m6.8-gate-negative` (`83d0fbc`), where the dashboard opens a socket to Pharos (`10.0.2.15:443`) and writes `apply`, failed CI (run 46458203364): the boundary test's `no_network_process_or_store` failed with "main.rs names std::net", in the host test job and the Rust 1.91 job; the four QEMU jobs passed.
-  - Fixed: F1 (on the page and in the design), F2–F11.
+  - Fixed: F1 (on the page and in the design), F2–F11, and Gemini's G1 and G2.
   - Documented: F12 and F13.
 
 ## Reviewers and their independence
@@ -29,6 +29,7 @@
 | Reviewer | Family | Independence |
 | --- | --- | --- |
 | Claude (a separate agent, Claude Code). It could read the code and run host tests. It could not edit the repository or boot QEMU, and it was not given the CHANGELOG, the roadmap, or earlier reviews | Same family as the authoring model | **Not independent**: it saw only the code, the design, and the method. It reviewed `7babd8b` |
+| gemini-3.8-flash (GitHub Copilot CLI, read-only: shell, write, and URL tools denied; approved by the maintainer for M6.8) | Different family (Google) | **Independent of the authoring model**, as M5.4's minimum asks. It had the same scope, threat model, and method, was not given the CHANGELOG, the roadmap, or earlier reviews, and reviewed `8d91f5b`, after the Claude reviewer's fixes |
 
 The reviewer worked from one written method:
 
@@ -40,7 +41,7 @@ The reviewer worked from one written method:
 6. the boundary test: what it catches and what it misses;
 7. limits and failure: panics, overflow, large files, links, `--watch`.
 
-Each finding had to quote code with `file:line` and give a trigger. The main session (Claude Code, which wrote the code) checked each finding against the code before fixing it. The reviewer rated F1–F6 Medium, F7–F10 Low, and F11–F13 Info.
+Each finding had to quote code with `file:line` and give a trigger. The main session (Claude Code, which wrote the code) checked each finding against the code before fixing it. The Claude reviewer rated F1–F6 Medium, F7–F10 Low, and F11–F13 Info. Gemini found two more, G1 and G2 (both Low), both in `main.rs`'s writing that the fixes for F2 and F10 added, and found the rest of what it checked sound, the same properties as below.
 
 ## Findings fixed
 
@@ -57,6 +58,8 @@ Each finding had to quote code with `file:line` and give a trigger. The main ses
 | F9 | Low | **The copy's files were read with no type or size limit:** a link to `/dev/zero` or a FIFO hung it | Each must be a regular file (not a link) of at most 1 GiB. Host test |
 | F10 | Low | **The temporary file had a fixed name and was written through any link there** | Created new (`create_new`) under a per-process name, then renamed. Host test |
 | F11 | Info | **Spend sums could overflow** (a panic in debug builds) | They saturate. Host test |
+| G1 | Low | **A refused copy left an older proposal beside the refusal page,** which an operator might sign | With `--policy`, the proposal is replaced by the reason too. Host test |
+| G2 | Low | **A write that failed left its temporary file, and every later try under `--watch` failed on it,** as the name was the same | Each try takes a new name (the process and a counter). Host test |
 
 ## Documented, not changed
 
@@ -76,7 +79,8 @@ Each finding had to quote code with `file:line` and give a trigger. The main ses
 
 - On the fixes, locally, 2026-11-30:
   - `scripts/check.sh` passed. Its Rust 1.91 minimum-version check was skipped because that toolchain is not installed.
-  - New host tests: states, revocations, and sums; `knowledge read`; an `approve` mark with its route; a refused copy replacing the page; a link not written through; a link in the copy refused; a future collector time.
+  - On G1 and G2, `scripts/check.sh` passed again, as above.
+  - New host tests: states, revocations, and sums; `knowledge read`; an `approve` mark with its route; a refused copy replacing the page and the proposal; a link not written through, and the next try going on; a link in the copy refused; a future collector time.
   - The boundary test mutation-checked as in F4.
   - No QEMU kernel: the dashboard runs only on the host.
 - The reviewer ran `cargo test -p pharos-dashboard` (10 passed) and `cargo test -p xtask` (108 passed) on `7babd8b`, and reproduced F1, F3, F5, F6, F7, and F11 in a scratch copy.

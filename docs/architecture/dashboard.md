@@ -66,7 +66,7 @@ Each view names the records it comes from (boot and sequence numbers), and the p
   - a file written anywhere but `--out` and the proposal beside it.
 - A throwaway branch adding a write path (for example a `TcpStream` to Pharos's port) must fail CI.
 - *As built (#360, hardened in #362):* sources are matched with whitespace removed and only a final `#[cfg(test)] mod tests` left out; a renamed or grouped import, `#[path]`, `include!`, a build script, another target or table, or a dependency other than the three by their paths fails it. It checks direct dependencies only: `pharos-image` brings in `pharos-store` and `pharos-fs` (review F12).
-- *Writing (#362):* the page, or a refusal in its place when the copy is refused, and the proposal are written to a new file (`create_new`, under a per-process name) and renamed, so a link left there is not written through. The copy's files must be regular files of at most 1 GiB.
+- *Writing (#362):* the page, or a refusal in its place when the copy is refused, and the proposal are written to a new file (`create_new`, named by the process and a counter, so a file a failed write left does not stop the next) and renamed, so a link left there is not written through. A refused copy replaces the proposal too, with the reason. The copy's files must be regular files of at most 1 GiB.
 
 ## 4. Security
 

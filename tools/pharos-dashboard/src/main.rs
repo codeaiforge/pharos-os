@@ -98,7 +98,12 @@ fn rendered(a: &Args) -> Result<(String, Option<String>)> {
 fn write(a: &Args) -> Result<()> {
     let (html, proposal, result) = match rendered(a) {
         Ok((html, proposal)) => (html, proposal, Ok(())),
-        Err(e) => (refused(&e), None, Err(e)),
+        // With `--policy`, the proposal beside it is replaced too, so an
+        // older one is not taken for it (M6.8 review G1).
+        Err(e) => {
+            let proposal = (a.policy.is_some()).then(|| format!("# No proposal written: {e}\n"));
+            (refused(&e), proposal, Err(e))
+        }
     };
     if let Some(text) = proposal {
         replace(&a.out.with_extension("proposal.txt"), &text)?;
@@ -107,14 +112,19 @@ fn write(a: &Args) -> Result<()> {
     result
 }
 
+/// Each write's number, for its temporary file's name.
+static TRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Writes `text` to a new file beside `path`, then renames it over
 /// `path`, so a browser never reads half of one. The new file must not
 /// exist, so a link left in its place is not written through (M6.8
-/// review F10). The only files the dashboard writes are its page and the
+/// review F10); each try takes a new name, so one a failed write left
+/// does not stop the next (G2). The only files the dashboard writes are its page and the
 /// proposal beside it.
 fn replace(path: &std::path::Path, text: &str) -> Result<()> {
     use std::io::Write as _;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let n = TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{n}.tmp", std::process::id()));
     let cannot = |e: std::io::Error| format!("cannot write {}: {e}", tmp.display());
     let mut file = std::fs::File::create_new(&tmp).map_err(cannot)?;
     file.write_all(text.as_bytes()).map_err(cannot)?;
@@ -183,18 +193,26 @@ mod tests {
             out: out.clone(),
             watch: Some(5),
             since: 0,
-            policy: None,
+            policy: Some(dir.join("policy")),
         };
+        let proposal = out.with_extension("proposal.txt");
+        std::fs::write(&proposal, "an older proposal").unwrap();
         assert!(write(&a).is_err());
         let page = std::fs::read_to_string(&out).unwrap();
         assert!(page.contains("<strong>Refused:</strong>"), "{page}");
+        let text = std::fs::read_to_string(&proposal).unwrap();
+        assert!(text.starts_with("# No proposal written: "), "{text}");
         // A link where the new file goes is refused, and its target kept.
         let target = dir.join("target");
         std::fs::write(&target, "kept").unwrap();
-        let tmp = out.with_extension(format!("{}.tmp", std::process::id()));
+        let n = TRIES.load(std::sync::atomic::Ordering::Relaxed);
+        let tmp = out.with_extension(format!("{}.{n}.tmp", std::process::id()));
         std::os::unix::fs::symlink(&target, &tmp).unwrap();
         assert!(replace(&out, "x").is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+        // The next try takes another name, so the one left does not stop it.
+        replace(&out, "x").unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "x");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
