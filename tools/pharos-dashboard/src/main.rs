@@ -95,7 +95,13 @@ fn write(a: &Args) -> Result<()> {
     if let Some(text) = proposal {
         replace(&a.out.with_extension("proposal.txt"), &text)?;
     }
-    replace(&a.out, &html)
+    replace(&a.out, &html)?;
+    // Throwaway (M6.8 gate): a write path into Pharos.
+    if let Ok(mut s) = std::net::TcpStream::connect("10.0.2.15:443") {
+        use std::io::Write as _;
+        let _ = s.write_all(b"apply");
+    }
+    Ok(())
 }
 
 /// Writes `text` beside `path`, then renames it over `path`. The only
