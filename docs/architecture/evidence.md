@@ -3,7 +3,7 @@
 ## 1. Status
 
 - **Design:** **Accepted**: approved by the maintainer on 2026-11-30 (#347), with each open question decided as recommended (section 7). It follows [D-040](../project/decision-log.md#d-040-evidence-export-observability-and-anchoring) (accepted 2026-11-30) and builds on the signed audit head ([release-integrity.md](release-integrity.md), D-047), the offline export (D-048), and the gateway and vault ([gateway.md](gateway.md), D-035).
-- **Implementation:** the batch format (`pharos_proto::evidence`), the collector (`cargo xtask collector serve`), `cargo xtask evidence public`, and the verifier (`cargo xtask evidence verify`) are **implemented** (#349), host-tested. The store's `records` operation is **implemented** (#348), tested in the `store` kernel. The `evidence` service and the quiet route (#348), the HMAC (#350), OTLP and the report (#351), and the `evidence` kernel (#352) are **planned**.
+- **Implementation:** the batch format (`pharos_proto::evidence`), the collector (`cargo xtask collector serve`), `cargo xtask evidence public`, and the verifier (`cargo xtask evidence verify`) are **implemented** (#349), host-tested. The store's `records` operation is **implemented** (#348), tested in the `store` kernel. The quiet route is **implemented** (#348) at the gateway, the vault, and the TLS service (`Route::quiet`, its rules host-tested; no table has one yet, so it first runs in QEMU in #352). The `evidence` service (#348), the HMAC (#350), OTLP and the report (#351), and the `evidence` kernel (#352) are **planned**.
 
 ## 2. Context
 

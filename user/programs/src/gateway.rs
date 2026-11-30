@@ -411,10 +411,12 @@ mod tests {
         use pharos_services::Approve;
         let one = Route {
             approve: Approve::One,
+            quiet: false,
             ..ROUTE
         };
         let two = Route {
             approve: Approve::Two,
+            quiet: false,
             ..ROUTE
         };
         let d = crate::approval::digest(&approved_bytes(b"issues", b"/x", b"body"));
@@ -502,6 +504,7 @@ mod tests {
         max_answer: 200,
         clients: &[1],
         approve: pharos_services::Approve::None,
+        quiet: false,
     };
 
     #[test]

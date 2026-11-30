@@ -258,6 +258,7 @@ fn tls_smoke(reply: Handle) -> u64 {
             ip: GATEWAY,
             port: 443,
             name: b"elsewhere.test",
+            quiet: false,
         },
     };
     report(

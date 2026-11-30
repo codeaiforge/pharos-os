@@ -78,12 +78,15 @@ pub const MAX_NAME: usize = 64;
 /// Largest buffer a client may attach.
 pub const MAX_BUFFER: u64 = 64 * 1024;
 
-/// A destination: address, port, and the server's name.
+/// A destination: address, port, the server's name, and whether a
+/// connection that succeeds goes unrecorded (the evidence route's,
+/// evidence.md, #348; `init` sets it from the gateway's quiet route).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Destination<'a> {
     pub ip: [u8; 4],
     pub port: u16,
     pub name: &'a [u8],
+    pub quiet: bool,
 }
 
 /// Whether `name` is a DNS name this interface accepts: 1 to 64 bytes of
@@ -151,6 +154,11 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
             let port = r.u16()?;
             let n = usize::from(r.u8()?);
             let name = r.take(n)?;
+            let quiet = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
             let ok = (1..=MAX_CLIENTS).contains(&client)
                 && destination < MAX_DESTINATIONS
                 && port != 0
@@ -158,7 +166,12 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
             ok.then_some(Request::Allow {
                 client,
                 destination,
-                dest: Destination { ip, port, name },
+                dest: Destination {
+                    ip,
+                    port,
+                    name,
+                    quiet,
+                },
             })
         })(),
         common::INFO => Some(Request::Info),
@@ -202,6 +215,7 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
             w.u16(dest.port)?;
             w.bytes(&[dest.name.len() as u8])?;
             w.bytes(dest.name)?;
+            w.bytes(&[u8::from(dest.quiet)])?;
         }
         Request::Info => w.bytes(&[VERSION, common::INFO])?,
     }
@@ -232,6 +246,7 @@ mod tests {
         ip: [10, 0, 2, 2],
         port: 47_443,
         name: b"pharos-test.local",
+        quiet: true,
     };
 
     fn all() -> [Request<'static>; 7] {
@@ -291,6 +306,7 @@ mod tests {
             w.u16(port).unwrap();
             w.bytes(&[name.len() as u8]).unwrap();
             w.bytes(name).unwrap();
+            w.bytes(&[0]).unwrap();
             let n = w.len();
             parse(&buf[..n]).is_ok()
         };
@@ -320,6 +336,15 @@ mod tests {
             },
         };
         assert_eq!(encode(&bad, &mut buf), None);
+        // The quiet flag is 0 or 1 (#348).
+        let good = Request::Allow {
+            client: 1,
+            destination: 0,
+            dest: DEST,
+        };
+        let n = encode(&good, &mut buf).unwrap();
+        buf[n - 1] = 2;
+        assert_eq!(parse(&buf[..n]), Err(Refused::Bad), "quiet 2");
     }
 
     #[test]

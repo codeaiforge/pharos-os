@@ -95,7 +95,7 @@ flowchart LR
   | 2 `WRITE` | `[1, 2, conn, offset:u32, len:u32]` | `[status, 0, written:u32]` |
   | 3 `READ` | `[1, 3, conn, offset:u32, max:u32]` | `[status, 0, read:u32]`, deferred; 0 bytes is the server's `close_notify` |
   | 4 `CLOSE` | `[1, 4, conn]` | `[status]` (sends `close_notify`) |
-  | 5 `ALLOW` | `[1, 5, client, destination, ip:[u8;4], port:u16, len, name…]` (badge 0 only) | `[status]` |
+  | 5 `ALLOW` | `[1, 5, client, destination, ip:[u8;4], port:u16, len, name…, quiet:u8]` (badge 0 only; `quiet` 0 or 1, since #348: on a quiet destination a connection that succeeds writes no record, and a failure writes one event, `quiet open failed <reason>`; `init` sets it for the gateway's destination of a quiet route, [evidence.md](evidence.md)) | `[status]` |
   | 0xF0 `INFO` (common) | `[1, 0xF0]` | `[status, 1, 1, 3, "tls"]` |
 
   Statuses: the common ones (D-019; `OVER_LIMIT` for a client's third connection or the service's fifth, and since #275 for an `OPEN` over the client's rate), and 32 `HANDSHAKE` with a reason: 1 unknown issuer, 2 expired or not yet valid, 3 name mismatch, 4 another certificate error, 5 protocol error or alert, 6 TCP refused, 7 the handshake's 10 s ran out (added in #271); 33 `NO_CLOCK`; 34 `NO_RANDOM`; 35 `CLOSED` (the server reset or a record failed to decrypt); 36 `NO_AUDIT` (the intent could not be stored, added in #271). The codec is `pharos_proto::tls` (#271): a server name is 1 to 64 bytes of DNS labels with at least one letter, so an IP address is refused; clients are 1 to 8 and destinations 0 to 7. Limits: 2 connections per client, 4 in all, each budgeted at 64 KiB for rustls's buffers (measured in #271).
