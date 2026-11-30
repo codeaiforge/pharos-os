@@ -467,6 +467,18 @@ fn wider(new: &Value<'_>, old: &Value<'_>) -> bool {
     }
 }
 
+/// Whether `new` marks a route `old` did not list: `wider` compares marks
+/// only on routes both list, and the diff must show this one too, a
+/// narrowing (the M6.6 review's F7 and G1).
+fn marks_new_route(new: &Value<'_>, old: &Value<'_>) -> bool {
+    match (new, old) {
+        (Value::Approve(n, https), Value::Approve(_, old_https)) => {
+            (https.iter()).any(|r| !old_https.contains(r) && approvers(n, r) > 0)
+        }
+        _ => false,
+    }
+}
+
 fn write(w: &mut Writer<'_>, v: &Value<'_>) -> Option<()> {
     let start = w.len();
     let sep = |w: &mut Writer<'_>| {
@@ -697,7 +709,7 @@ pub fn diff(new: &Policy<'_>, current: Current<'_, '_>, out: &mut [u8]) -> Optio
             (Some(old), Some(a)) => {
                 for (k, (n, o)) in a.values().iter().zip(&old).enumerate() {
                     let widens = wider(n, o);
-                    if !widens && !wider(o, n) {
+                    if !widens && !wider(o, n) && !marks_new_route(n, o) {
                         continue;
                     }
                     w.bytes(if widens { b"! " } else { b"- " })?;

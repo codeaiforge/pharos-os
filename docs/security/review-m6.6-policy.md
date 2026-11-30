@@ -26,19 +26,22 @@
   - the runtime or `trust` hangs, or the stops stop working;
   - the trail misrecords what happened.
 - **Dates:** 2026-11-29, milestone M6.6. Code under review: `main` at `4ee2e72` (#336–#339).
-- **Status:** **awaiting the independent review and the maintainer's sign-off** (the M6.6 gate, #340).
-  - CI: `policy` passed on `main` at `3eedcbb` (run 46294393968, 18.0 s). It had failed at `4ee2e72` (see "Found by the gate's own run"). The throwaway branch, where `verify_kind` skips the signature, has not been pushed.
+- **Status:** **awaiting the maintainer's sign-off** (the M6.6 gate, #340).
+  - CI: `policy` passed on `main` at `3eedcbb` (run 46294393968, 18.0 s) and at `eed3e68` (run 46353106418, 13.5 s). It had failed at `4ee2e72` (see "Found by the gate's own run"). The throwaway branch `m6.6-gate-negative` (`c9cbf8a`), where `verify_kind` skips the signature, failed CI (run 46357754504):
+    - `policy` failed at `bundle 0: refused: bad signature` and `bundle 1`, then at the steps that follow, and timed out at 240 s;
+    - `update` failed, as images go through the same check;
+    - the host-test job failed.
   - Locally, the throwaway change fails `policy` at bundles 0 and 1 and at the ask that follows.
-  - Fixed: F1, F3, F4, F5, F6, F9, and F11.
+  - Fixed: F1, F3, F4, F5, F6, F7 / G1, F9, and F11.
   - Documented: F2.
-  - To be filed: F7, F8, F10, and F12. `gh` cannot reach this repository's host from the session.
+  - Filed: #341 (F7, fixed before the gate), #342 (F8), #343 (F10), #344 (F12), and #345, found by the gate's CI run.
 
 ## Reviewers and their independence
 
 | Reviewer | Family | Independence |
 | --- | --- | --- |
 | Claude (a separate agent, Claude Code). It could read the code and run host tests. It could not edit the repository or boot QEMU, and it was not given the CHANGELOG, the roadmap, or earlier reviews | Same family as the authoring model | **Not independent**: it saw only the code, the design, and the method. It reviewed `4ee2e72` |
-| *To be added:* an independent reviewer from another model family, as M5.4's minimum asks | | |
+| gemini-3.8-flash (GitHub Copilot CLI, read-only: shell, write, and URL tools denied; approved by the maintainer for M6.6) | Different family (Google) | **Independent of the authoring model**, as M5.4's minimum asks. It had the same scope, threat model, and method, was not given the CHANGELOG, the roadmap, or earlier reviews, and reviewed `eed3e68`, after the Claude reviewer's fixes |
 
 The reviewer worked from one written method:
 
@@ -52,7 +55,7 @@ The reviewer worked from one written method:
 
 Each finding had to quote code with `file:line` and give a trigger.
 
-The main session (Claude Code, which wrote the code) checked each finding against the code before fixing or filing it. The reviewer found no High findings. It rated F1–F3 Medium, F4–F6 Low, and F7–F12 Info.
+The main session (Claude Code, which wrote the code) checked each finding against the code before fixing or filing it. The reviewer found no High findings. It rated F1–F3 Medium, F4–F6 Low, and F7–F12 Info. Gemini found one, G1, which is F7, and rated it Medium: the diff did not list exactly the grants that change, an acceptance criterion, so it was fixed before the gate. Gemini found the rest of what it checked sound, the same properties as below.
 
 ## Findings fixed
 
@@ -63,6 +66,7 @@ The main session (Claude Code, which wrote the code) checked each finding agains
 | F4 | Low | **An approval kept for a task survived a narrowing into the task's next attempt** | `Kept::apply` takes only what `askable` still allows under the entry then in force. Host test |
 | F5 | Low | **Agents could have a policy load refused in the person's name.** With `trust`'s 4 slots held by permission asks, `trust` refused the load at once, and the runtime recorded `no`. A yes whose digest did not match was also recorded as `no` | A policy load has a fifth slot of its own. `trust` frees it once the runtime has the answer, as `RESOLVED` can be lost while `trust` is busy: the first `policy` run on this fix lost it after `no 2`. A yes for other bytes is recorded as `refused <v> the digest did not match`. The `policy` kernel's three asks for version 4 run through the slot |
 | F6 | Low | **The same version was accepted again at `u64::MAX`** (`saturating_add`) | Nothing is newer than `u64::MAX`. Host test |
+| F7 / G1 | Info (Gemini: Medium) | **The diff omitted the approval mark on a route the bundle adds, and its count.** `wider` compares marks only on routes both sides list, so adding `https = r` with `approve = r:two` showed only `! <agent> https ... -> r`, and the header counted no narrowing | The diff also shows a mark on a route the old side did not list, as a narrowing (`marks_new_route`). Host test, seen failing before the fix: `- fetcher approve (none) -> issues:two` beside the `https` widening, 1 widen and 1 narrow. #341 |
 | F9 | Info | **policy.md said manifests are checked when a bundle is offered; they are not.** `policy::Entry::admits` was used only by tests | policy.md now says that manifests are checked from the agent's next start, and that the diff shows such a change only as a narrowing. `admits` and its test are deleted |
 | F11 | Info | **The threat model had no rows for runtime policy, and D-039 (f) named the `system` namespace** | The threat model has a "Runtime policy (M6.6)" section. D-039 (f) notes that the bundle is kept at `agents/policy` |
 
@@ -78,7 +82,7 @@ The main session (Claude Code, which wrote the code) checked each finding agains
   - The runtime now sends `RESOLVED` first and the console line last. A person or script acting on the line then cannot collide with the runtime.
   - The two steps that type after a runtime line now start with a newline, so they match the console line only.
   - Locally, `policy` went from 14.5 s to 10.5 s: the lost seconds were the same collisions, there without failing.
-- The general case remains, and is to be filed:
+- The general case remains, filed as #345:
   - `trust` and the runtime each busy-send to the other, so any two crossing messages can fail together;
   - M6.4's F3 is one case of it;
   - the fix is for each side to take messages while it waits to send.
@@ -90,14 +94,13 @@ The main session (Claude Code, which wrote the code) checked each finding agains
   - Matching the bundle against the trail's last `applied` record would not stop the host, which can rewrite the trail too until M6.7 anchors it outside the system.
   - policy.md and the threat model now say so.
 
-## Findings to be filed
+## Findings filed
 
-| ID | Proposed severity | Finding |
-| --- | --- | --- |
-| F7 | Info | The diff omits the approval mark on a route that the bundle adds. It is a narrowing, so no widening is hidden, but the person does not see that the new route needs two approvers |
-| F8 | Info | Some text is cut short. A `start` detail is cut at 64 bytes, so a long owner name can lose `policy <v>`. Policy event details are cut at 64 bytes and console lines at 80. An incoming file over 68 KiB is reported as `the store did not answer` |
-| F10 | Info | `init`'s `update` lists `system/incoming/policy` as a proposed image and refuses it, which adds console noise. The file also counts against the runtime's proposal limit |
-| F12 | Info | Test gaps: no kernel checks that a running attempt keeps its limits across a load, that a policy's token budget is applied, that the incoming file is replaced while an ask is open, or that a diff runs over several pages |
+| Issue | ID | Proposed severity | Finding |
+| --- | --- | --- | --- |
+| #342 | F8 | Info | Some text is cut short. A `start` detail is cut at 64 bytes, so a long owner name can lose `policy <v>`. Policy event details are cut at 64 bytes and console lines at 80. An incoming file over 68 KiB is reported as `the store did not answer` |
+| #343 | F10 | Info | `init`'s `update` lists `system/incoming/policy` as a proposed image and refuses it, which adds console noise. The file also counts against the runtime's proposal limit |
+| #344 | F12 | Info | Test gaps: no kernel checks that a running attempt keeps its limits across a load, that a policy's token budget is applied, that the incoming file is replaced while an ask is open, or that a diff runs over several pages |
 
 ## Checked and found sound
 

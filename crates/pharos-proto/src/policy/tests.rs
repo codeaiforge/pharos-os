@@ -472,6 +472,14 @@ fn the_diff() {
         diff_text(&d, Current::Policy(&m)).0,
         "- fetcher https issues, search -> search\n"
     );
+    // Adding a route with a mark shows the mark too, a narrowing
+    // (M6.6 review F7 / G1).
+    let (text, c) = diff_text(&m, Current::Policy(&d));
+    assert_eq!(
+        text,
+        "- fetcher approve (none) -> issues:two\n! fetcher https search -> issues, search\n"
+    );
+    assert_eq!((c.widen, c.narrow), (1, 1));
     // Every kind of value shows.
     for (key, value, line) in [
         ("models", "1", "- fetcher models 1, 2 -> 1\n"),
