@@ -1603,21 +1603,63 @@ The read operation, the stream's format, the collector's API, the route, the rep
 
 ### D-041: Model broker
 
-- **Status:** Open
+- **Status:** Accepted (#364)
 - **Needed by:** M6.9
-- **Date accepted:**
+- **Date accepted:** 2026-11-30
 
-**Context.** Cloud inference is a non-goal today; D-033 makes it brokered. Larger local models need GPUs, which Pharos has no driver for (D-011).
+**Context.** D-033 moved cloud inference from a non-goal to brokered: never reached by an agent directly, its output untrusted input. Larger local models need GPUs, which Pharos has no driver for (D-011). What exists at M6.8 (checked 2026-11-30):
+- **Local inference:** an unprivileged inference service runs `pharos-infer` (D-010) on models from a compiled manifest, by number (1: Qwen2.5-0.5B-Instruct q8_0; 2: the test model). Its interface, `inference` v1, is `GENERATE` (model, maximum tokens, a prompt of at most 64 KiB in an attached buffer), `NEXT` (up to 240 bytes of text a step), `CANCEL`, and `RESULT` (the model's SHA-256, settings, token counts, stop reason). Greedy decoding only, so a result replays exactly.
+- **Agents and models:** an agent asks the runtime, which holds the service's capability; `Permission::Model(n)` grants model `n` (the manifest's and the policy's `models`); `budget.tokens` bounds a task, and `init`'s `LIMIT` bounds a client's tokens a minute (D-022). The runtime's `infer` record carries the model, token counts, and HMACs of the prompt and output (D-040), never their text.
+- **The way out:** the gateway sends HTTPS requests on compiled routes, a route's secret injected from the vault, bodies and answers at most 60 KiB, no streaming; its clients are the runtime (1) and `evidence` (2) (M6.2, M6.7). A route can carry fixed headers.
+- **Providers:** the two common request formats both answer in one JSON body that names the model that answered and the tokens used: Anthropic's Messages API (`POST /v1/messages`, `x-api-key` and a fixed `anthropic-version` header; `model`, `content`, `stop_reason`, `usage.input_tokens`, `usage.output_tokens`) and the OpenAI-style chat completions (`POST /v1/chat/completions`, a bearer token; `model`, `choices[].message.content`, `finish_reason`, `usage.prompt_tokens`, `usage.completion_tokens`), which servers for local models on a GPU host (llama.cpp's, vLLM, Ollama) also speak.
+- **Tenants:** one tenant per runtime, named in the image (M6.5); several tenants are M6.10's (D-042). So "per tenant" is per runtime until then, and an agent's owner is the finest unit above the agent.
 
-**Options.** Providers through the gateway (M6.2) with an allow-list; redaction before a prompt leaves; local models off Pharos (a GPU host reached through a capability, over the guest-to-host channel); `pharos-infer` as the deterministic local fallback; costs in D-022's budgets.
+**Options.**
+- **Where the broker runs.**
+  - (a) **A new unprivileged `broker` service that speaks `inference` v1 to the runtime,** in place of the inference service. A model number in its compiled table is either local (passed on to the inference service unchanged) or remote (sent through the gateway as its client 3, the answer returned through `NEXT` and `RESULT`). The runtime's grants, budgets, and records stay where they are; it learns only a longer `RESULT`.
+  - (b) In the runtime: no new service, but the reference monitor every agent depends on gains provider formats and their JSON.
+  - (c) The agent's own route through the gateway: no broker, but an agent reaches a provider directly, which D-033 rules out.
+- **The allow-list.**
+  - (d) **A compiled table of remote models in the broker,** each a number (from 32, after the local manifest's), a gateway route, the provider's model name sent in every request, the request format, and a context and maximum tokens; a remote model is granted as any model is, by `models` in the manifest and the signed policy, so the person approving a policy sees it in the diff (M6.6).
+  - (e) A table read from the store: changing a model would not be a reviewed change.
+- **Data leaving: redaction and opt-in.**
+  - (f) **Redaction in the broker before a prompt leaves,** with compiled, test-checked rules (credentials by their known shapes, private keys, card numbers that pass Luhn, email addresses), each match replaced by a fixed marker, and the count recorded; a prompt is never sent with a match left in it. A remote model is used only if the signed policy grants it, so each agent's data leaving is an opt-in approved on `trust`.
+  - (g) Refuse a prompt with a match instead of redacting it: the model never sees a marker, but an agent fails where a redacted prompt would do.
+  - (h) No redaction, opt-in only.
+- **Off-Pharos local models.**
+  - (i) **A GPU host the operator runs, reached as one more provider:** an OpenAI-style server behind a gateway route, its token in the vault, redacted as any provider is. No new channel, no driver on Pharos (D-011 stands).
+  - (j) A guest-to-host channel to the VM's host: no TLS, but a new device path, and the host is trusted only until M8.2.
+- **Fallback.**
+  - (k) **Explicit per agent:** a remote model's table entry may name a local model to answer when the provider cannot be reached or refuses; the answer is recorded as the local model's, with `fallback` and the provider's status, never silently. Off by default.
+  - (l) Always fall back: an agent may get a much weaker model unaware.
+- **Costs.**
+  - (m) **Tokens as the provider reports them,** counted against the task's `budget.tokens` and the client's tokens a minute as local tokens are, the prompt checked against the model's context before it leaves, and recorded per agent and owner; prices stay off Pharos: the dashboard (M6.8) or `evidence report` multiplies the recorded tokens by an operator's price table.
+  - (n) A price table on Pharos: money in the trusted base, which changes with every provider's pricing.
+- **What the evidence names.**
+  - (o) **The `infer` record gains the route, the model name the provider reported, its token counts, the redaction count, and whether it fell back;** the HMACs of prompt and output (D-040) cover the redacted prompt sent and the text returned.
 
-**Evaluation criteria.** No agent reaches a provider; model output stays untrusted input, parsed and checked by the runtime (D-023); evidence names the model and version; per-tenant opt-in for data leaving.
+**Evaluation criteria.** No agent reaches a provider; model output stays untrusted input, parsed and checked by the runtime (D-023); evidence names the model and version that answered; data leaves only with a per-tenant (now per-policy) opt-in, redacted; least new trusted code, no new dependency on Pharos.
 
-**Decision.** (empty while Open)
+**Recommendation.** (a), (d), (f), (i), (k), (m), (o). A broker that speaks the inference interface keeps the runtime's grants, budgets, and records as they are and puts every provider format and its JSON in one unprivileged service that holds no key (the vault does) and no agent's capability. The compiled table and the signed policy make every remote model a reviewed, approved act. Redaction (f) rather than refusal (g), since a marker in place of a secret costs less than a failed task, and the count is recorded. A GPU host as a provider (i) needs nothing new. Rejected: (b), (c), (e), (h), (j), (l), (n).
 
-**Consequences.** D-011 stands for inference on Pharos.
+**Decision.** Accepted by the maintainer on 2026-11-30, as proposed:
+1. **An unprivileged `broker` service speaks `inference` v1 to the runtime** (a), in place of the inference service: local models passed on unchanged, remote ones sent through the gateway as its client 3. Not in the runtime (b); no agent route to a provider (c).
+2. **Remote models are a compiled table in the broker** (d), numbered from 32, each a route, the provider's model name, a request format, a context, and maximum tokens, granted by `models` in the manifest and the signed policy. Not a table in the store (e).
+3. **Every prompt is redacted before it leaves** (f), by compiled, test-checked rules, each match replaced by a fixed marker and counted; a remote model granted in the signed policy is the opt-in for an agent's data leaving. Not refusal (g), not opt-in alone (h).
+4. **A GPU host is one more provider** (i), an OpenAI-style server behind a gateway route. No guest-to-host channel (j).
+5. **Fallback is explicit per model and recorded** (k), off by default; never silent (l).
+6. **Costs are the provider's reported tokens** (m), against `budget.tokens` and the tokens a minute, recorded per agent and owner; prices stay off Pharos (n).
+7. **The `infer` record names the route, the model that answered, its tokens, the redactions, and any fallback** (o).
+The broker's capabilities, the longer `RESULT`, the table's numbers, the adapters' parsing, the redaction rules, and the `broker` test kernel are the design's (#365).
 
-**Evidence.** None yet.
+**Consequences.**
+- The trusted base grows by the `broker` service (unprivileged: the inference service's capability, gateway client 3, an audit client), a provider-answer parser (fuzzed), and redaction rules; the runtime talks to the broker where it talked to the inference service. No kernel code, no `unsafe`, no new dependency.
+- Model output from a provider is the same untrusted text a local model's is: parsed and checked by the runtime (D-023), never acted on by the broker.
+- Remote answers are not deterministic: a replay is exact only for local models; the record says which answered.
+- D-011 stands for inference on Pharos.
+- Next: the design (#365), the broker (#366), the adapters (#367), redaction (#368), costs, fallback, and the evidence fields (#369), the `broker` test kernel with a mock provider (#370), the gate (#371). A throwaway branch with redaction off must fail CI.
+
+**Evidence.** Pharos: inference.md, gateway.md, resources.md, identity.md, evidence.md, D-010, D-011, D-022, D-023, D-033, D-040. Providers: Context7 on `anthropics/anthropic-sdk-python` (Messages: `POST /v1/messages`, the `anthropic-version` header, `usage.input_tokens` and `output_tokens`) and on the OpenAI API reference (chat completions: `model`, `choices[].message.content`, `finish_reason`, `usage.prompt_tokens` and `completion_tokens`), 2026-11-30.
 
 ### D-042: Multi-tenant runtime and scale
 
