@@ -42,8 +42,10 @@ impl Sha256 {
             self.used += n;
             data = &data[n..];
             if self.used == 64 {
-                let block = self.buf;
-                self.compress(&block);
+                compress(&mut self.state, &self.buf);
+                // No copy of a hashed block is kept: it may be a key
+                // (M6.5 review F9, #319).
+                self.buf.fill(0);
                 self.used = 0;
             }
         }
@@ -63,37 +65,52 @@ impl Sha256 {
         out
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            (h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
-        }
-        for (s, v) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *s = s.wrapping_add(v);
-        }
+    /// Zeroes the state and the buffered bytes: for a hash keyed with a
+    /// secret, such as HMAC's padded-key midstates (#319). The hash is
+    /// spent afterwards.
+    pub fn wipe(&mut self) {
+        self.state.fill(0);
+        self.buf.fill(0);
+        self.used = 0;
+        self.bytes = 0;
+        core::hint::black_box(&*self);
     }
+}
+
+/// One SHA-256 compression of `block` into `state`. The message schedule,
+/// which starts as the block, is zeroed before returning (#319).
+fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        (h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+    }
+    for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *s = s.wrapping_add(v);
+    }
+    w.fill(0);
+    core::hint::black_box(&w);
 }
 
 impl Default for Sha256 {
@@ -109,4 +126,23 @@ pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
         h.update(p);
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hashed block, which for HMAC and PBKDF2 is the padded key, is not
+    /// left in the buffer, and `wipe` clears the midstate (#319).
+    #[test]
+    fn no_copy_of_a_hashed_block_is_kept() {
+        let mut h = Sha256::new();
+        h.update(&[0xaa; 64]);
+        assert_eq!(h.buf, [0; 64], "the padded key's block");
+        h.update(&[0xbb; 70]);
+        assert_eq!(&h.buf[..6], &[0xbb; 6], "the bytes not yet hashed");
+        assert_eq!(&h.buf[6..], &[0; 58]);
+        h.wipe();
+        assert_eq!((h.state, h.buf, h.used, h.bytes), ([0; 8], [0; 64], 0, 0));
+    }
 }

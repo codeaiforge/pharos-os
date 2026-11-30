@@ -278,8 +278,9 @@ impl Name {
     }
 }
 
-/// A console line's bytes (roles, or a passphrase, wiped after use).
-#[derive(Clone, Copy)]
+/// A console line's bytes (roles, or a passphrase), wiped when dropped,
+/// and not `Copy`, so no implicit copy of a passphrase is left behind
+/// (M6.5 review F9, #319).
 struct Name64 {
     b: [u8; MAX_PASSPHRASE],
     len: usize,
@@ -298,6 +299,12 @@ impl Name64 {
     fn wipe(&mut self) {
         self.b.fill(0);
         core::hint::black_box(&self.b);
+    }
+}
+
+impl Drop for Name64 {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -1466,13 +1473,8 @@ export them first (cargo xtask store export)",
 
     /// Ends a pending passphrase prompt, wiping what it holds.
     fn end_prompt(&mut self) {
-        if let Prompt::New {
-            first: Some(mut first),
-            ..
-        } = core::mem::replace(&mut self.prompt, Prompt::None)
-        {
-            first.wipe();
-        }
+        // Dropping a `Name64` wipes it (#319).
+        self.prompt = Prompt::None;
     }
 
     fn person_remove(&mut self, name: &[u8]) {
@@ -2583,7 +2585,9 @@ fn main(arg: u64) -> u64 {
         };
         let got = t.next_event(&mut msg, wait);
         if t.session.idle(uptime()) {
-            t.prompt = Prompt::None;
+            // A part-typed passphrase goes too (#319).
+            t.end_prompt();
+            lines.wipe();
             t.logout(true);
         }
         // A line typed just after the deadline may still be a passphrase:
@@ -2594,6 +2598,7 @@ fn main(arg: u64) -> u64 {
                 t.prompt = Prompt::None;
             } else {
                 t.end_prompt();
+                lines.wipe();
                 t.prompt = Prompt::Discard;
                 t.session.discard(now);
                 t.say(&[b"passphrase prompt timed out; the next line is not read"]);
@@ -2636,11 +2641,23 @@ fn main(arg: u64) -> u64 {
                                         // seconds (#313).
                                         t.session.touch(uptime());
                                     }
+                                    // Over 64 bytes, no passphrase: the
+                                    // prompt ends, and the bytes are
+                                    // wiped (`Lines` keeps none, #319).
+                                    Line::TooLong if !matches!(t.prompt, Prompt::None) => {
+                                        t.session.touch(uptime());
+                                        t.end_prompt();
+                                        secret = true;
+                                        t.say(&[b"line too long; passphrase prompt ended"]);
+                                        t.session.touch(uptime());
+                                    }
                                     Line::TooLong => t.say(&[b"line too long"]),
                                     Line::None => {}
                                 }
                             }
-                            if secret {
+                            // With a prompt pending, a passphrase may
+                            // be split across chunks (#319).
+                            if secret || !matches!(t.prompt, Prompt::None) {
                                 bytes.fill(0);
                                 core::hint::black_box(&bytes);
                             }

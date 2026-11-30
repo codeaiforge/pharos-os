@@ -27,13 +27,34 @@ pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     } else {
         k[..key.len()].copy_from_slice(key);
     }
-    let pad = |byte: u8| k.map(|b| b ^ byte);
-    let mut inner = Sha256::new();
-    inner.update(&pad(0x36));
+    let mut inner = keyed(&k, 0x36);
+    let mut outer = keyed(&k, 0x5c);
+    wipe(&mut k);
     for p in parts {
         inner.update(p);
     }
-    sha256(&[&pad(0x5c), &inner.finish()])
+    let inner_hash = inner.clone().finish();
+    inner.wipe();
+    let mut o = outer.clone();
+    outer.wipe();
+    o.update(&inner_hash);
+    o.finish()
+}
+
+/// A hash started with `key` XOR `byte` (HMAC's ipad or opad), keeping no
+/// other copy of that padded key (M6.5 review F9, #319).
+fn keyed(key: &[u8; BLOCK], byte: u8) -> Sha256 {
+    let mut pad = key.map(|b| b ^ byte);
+    let mut h = Sha256::new();
+    h.update(&pad);
+    wipe(&mut pad);
+    h
+}
+
+/// Zeroes `b`, kept by `black_box` from being optimised away.
+fn wipe(b: &mut [u8]) {
+    b.fill(0);
+    core::hint::black_box(&*b);
 }
 
 /// The first 32-byte block of PBKDF2-HMAC-SHA256 (RFC 8018 section 5.2)
@@ -47,12 +68,8 @@ pub fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     } else {
         k[..password.len()].copy_from_slice(password);
     }
-    let keyed = |byte: u8| {
-        let mut h = Sha256::new();
-        h.update(&k.map(|b| b ^ byte));
-        h
-    };
-    let (inner, outer) = (keyed(0x36), keyed(0x5c));
+    let (mut inner, mut outer) = (keyed(&k, 0x36), keyed(&k, 0x5c));
+    wipe(&mut k);
     let mac = |parts: &[&[u8]]| {
         let mut i = inner.clone();
         for p in parts {
@@ -70,8 +87,10 @@ pub fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
             *a ^= b;
         }
     }
-    k.fill(0);
-    core::hint::black_box(&k);
+    // The midstates stand for the passphrase: no copy is kept (#319).
+    inner.wipe();
+    outer.wipe();
+    wipe(&mut u);
     t
 }
 

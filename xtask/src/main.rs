@@ -4293,6 +4293,14 @@ const IDENTITY_SCRIPT: &[console::Step] = &[
         "late-passphrase\n",
     ),
     (">login: not tried", "whoami\n"),
+    // A line over 64 bytes at a prompt is no passphrase: the prompt ends,
+    // and none of it is kept (M6.5 review F9, #319).
+    (">log in first: login <name>", "login admin\n"),
+    (
+        ">passphrase:",
+        "overlong-passphrase-01234567890123456789012345678901234567890123456789\n",
+    ),
+    (">line too long; passphrase prompt ended", "whoami\n"),
     (">log in first: login <name>", "login admin\n"),
     (">passphrase:", "pharos-test-passphrase\n"),
     // The M6.5 review (Gemini): a stop typed at a passphrase prompt stops,
@@ -4321,6 +4329,7 @@ const IDENTITY_REFUSED: &[&str] = &[
     "unparsed-passphrase",
     "waiting-passphrase",
     "late-passphrase",
+    "overlong-passphrase",
 ];
 
 /// A test kernel that `runner` first boots `rounds` times on one store

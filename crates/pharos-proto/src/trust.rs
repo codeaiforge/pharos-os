@@ -1190,7 +1190,12 @@ impl Lines {
                 self.len = 0;
                 self.over = false;
                 match (over, len) {
-                    (true, _) => Line::TooLong,
+                    // It may be a passphrase: none of it is kept (M6.5
+                    // review F9, #319).
+                    (true, _) => {
+                        self.wipe();
+                        Line::TooLong
+                    }
                     (false, 0) => Line::None,
                     (false, n) => Line::Done(n),
                 }
@@ -1913,5 +1918,14 @@ mod tests {
             "the next line is whole"
         );
         assert_eq!(l.line(8), b"stop all");
+    }
+
+    #[test]
+    fn a_line_too_long_is_not_kept() {
+        let mut l = Lines::new();
+        for b in [b'p'; Lines::MAX + 6].iter().chain(b"\n") {
+            l.push(*b);
+        }
+        assert_eq!(l.buf, [0; Lines::MAX], "a passphrase over 64 bytes (#319)");
     }
 }
