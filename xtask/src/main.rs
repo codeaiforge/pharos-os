@@ -4270,10 +4270,19 @@ const IDENTITY_SCRIPT: &[console::Step] = &[
         ">commands: login <name>, stop all, stop <agent>, stop group <group>, stop service <service>, help",
         "stop nosuch\n",
     ),
-    (">no agent nosuch", "login admin\n"),
+    // A `login` that asks for no passphrase still takes the next line, and
+    // wipes it (M6.5 review F6, #316): a name that does not parse, then a
+    // login during the refusal's wait.
+    (">no agent nosuch", "login Al!ce\n"),
+    (
+        ">commands: login <name>, stop all, stop <agent>, stop group <group>, stop service <service>, help",
+        "unparsed-passphrase\n",
+    ),
+    (">login: not tried", "login admin\n"),
     (">passphrase:", "not-the-passphrase\n"),
     (">login refused", "login admin\n"),
-    (">login: wait 1 s", ""),
+    (">login: wait 1 s", "waiting-passphrase\n"),
+    (">login: not tried", ""),
     ("registered asker", "login admin\n"),
     (">passphrase:", "pharos-test-passphrase\n"),
     // The M6.5 review (Gemini): a stop typed at a passphrase prompt stops,
@@ -4299,6 +4308,8 @@ const IDENTITY_REFUSED: &[&str] = &[
     "pharos-test-passphrase",
     "not-the-passphrase",
     "bob-passphrase-1",
+    "unparsed-passphrase",
+    "waiting-passphrase",
 ];
 
 /// A test kernel that `runner` first boots `rounds` times on one store

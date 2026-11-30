@@ -247,6 +247,10 @@ struct Asked {
 enum Prompt {
     None,
     Login(Name),
+    /// A `login` that asks for no passphrase (its wait still running, or a
+    /// name that does not parse): the next line may be one anyway, so it is
+    /// wiped and not read as a command (M6.5 review F6, #316).
+    Discard,
     /// A new passphrase for `name` (with `roles` for `person add`), once,
     /// then again.
     New {
@@ -758,7 +762,21 @@ export them first (cargo xtask store export)",
         }
     }
 
+    /// A console line that is not a passphrase. A `login` that asks for
+    /// none (its wait still running, or a name that does not parse) still
+    /// takes the next line, which may be one (M6.5 review F6, #316).
     fn command(&mut self, line: &[u8]) {
+        self.run(line);
+        let login = line
+            .split(|b| *b == b' ' || *b == b'\t')
+            .find(|w| !w.is_empty())
+            == Some(&b"login"[..]);
+        if login && matches!(self.prompt, Prompt::None) {
+            self.prompt = Prompt::Discard;
+        }
+    }
+
+    fn run(&mut self, line: &[u8]) {
         let c = trust::command(line);
         // Logged out, only `login`, `stop all`, and `help` (#310).
         if self.session.person().is_none() && !people::allowed_logged_out(&c) {
@@ -1486,6 +1504,7 @@ export them first (cargo xtask store export)",
     fn passphrase(&mut self, line: &[u8]) {
         match core::mem::replace(&mut self.prompt, Prompt::None) {
             Prompt::None => {}
+            Prompt::Discard => self.say(&[b"login: not tried"]),
             Prompt::Login(name) => {
                 let found = match self.people.as_mut().map(|f| people::read(f, name.get())) {
                     Some(Ok(found)) => found,
