@@ -26,7 +26,7 @@
   - the runtime or `trust` hangs, or the stops stop working;
   - the trail misrecords what happened.
 - **Dates:** 2026-11-29, milestone M6.6. Code under review: `main` at `4ee2e72` (#336–#339).
-- **Status:** **awaiting the maintainer's sign-off** (the M6.6 gate, #340).
+- **Status:** **signed off by the maintainer on 2026-11-30** (the M6.6 gate, #340), with the severities as proposed, F2 documented, and #342–#345 filed rather than fixed before the gate. The throwaway branch `m6.6-gate-negative` is kept, not merged.
   - CI: `policy` passed on `main` at `3eedcbb` (run 46294393968, 18.0 s) and at `eed3e68` (run 46353106418, 13.5 s). It had failed at `4ee2e72` (see "Found by the gate's own run"). The throwaway branch `m6.6-gate-negative` (`c9cbf8a`), where `verify_kind` skips the signature, failed CI (run 46357754504):
     - `policy` failed at `bundle 0: refused: bad signature` and `bundle 1`, then at the steps that follow, and timed out at 240 s;
     - `update` failed, as images go through the same check;
