@@ -151,7 +151,7 @@ Retries follow the manifest's `attempts`, as for any agent. The guest VM is not 
 - **No network configuration at all:** the kernel sees no network device; `lo` is the only interface.
 - **Licenses:** Alpine's packages and the wheels are recorded in NOTICE. They run only in the guest and never link with Pharos.
 - *As built (#296):*
-  - `scripts/guest-image.py` (Python's standard library only) does the work; `cargo xtask guest` runs it, and `cargo xtask guest lock` rewrites the lock.
+  - `scripts/guest-image.py` (Python's standard library only) does the work; `cargo xtask guest` runs it, and `cargo xtask guest lock` rewrites the lock. Alpine's CDN keeps only the latest build of each package in a branch, so a pinned `apk` can disappear (#363): the build then says so, and `cargo xtask guest repin` moves only the pins no longer served to their package's current build, keeping every other line; CI restores the last cache for a changed lock (`restore-keys`), so only the moved files are downloaded. The first, on 2026-11-30: `libffi` 3.8.1-r0 to 3.8.2-r0.
   - The lock has one line per download (`<kind> <sha256> <url>`): Alpine 3.24.4's minirootfs, `linux-virt` 6.18.65, `python3` 3.14.10 and its 16 dependencies resolved from Alpine's index, and 38 wheels from pip's resolver for LangGraph 1.2.24 (langchain-core 1.8.4, pydantic 2.14.4).
   - The wheels are for musllinux 1.1 and 1.2, both of which Alpine's musl 1.2 runs; pydantic-core ships only 1.1. With only one tag given, pip falls back to LangGraph 0.1.
   - `virtio_console` and `virtio_pci` are built into `linux-virt`, so the image carries only `vmlinuz-virt` and no modules. The kernel has a network stack, but the guest has no network device.

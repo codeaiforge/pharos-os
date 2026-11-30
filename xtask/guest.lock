@@ -5,7 +5,7 @@ kernel 364e4276a4e758bfdf0056ec9601bcbec15e511234593cdc6e6ae4cb8ae9ee75 https://
 apk 2737e2b23ed08d4911ee62cd0163b5f4bf0379cacf4dc35b23a00209584c98fd https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libbz2-1.0.8-r6.apk
 apk 042026082cc9bc7872d1baa81755c50efa70b05f03b5369fdc5f0a1303009720 https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libcrypto3-3.5.9-r1.apk
 apk e7e7408ea787ed06d00159b0ff1f9b65a63cf634f36d9e0fa7512ce2c489a503 https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libexpat-2.10.0-r0.apk
-apk b26d26991fb66b7b3ba0e9f38b46f7f0bc0a84dfe4c274e4ab713aed51ddaa79 https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libffi-3.8.1-r0.apk
+apk 626b8ca00072038446b7d3a369fa466e185f1d0de10125c00873768a65eeb368 https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libffi-3.8.2-r0.apk
 apk 393dcd32629f06d7d85409c272d142d0c082772d10b87ef55ee82f47de3be637 https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libgcc-15.2.0-r5.apk
 apk cf8caa8a88bc4ce9d9e395567fefaf9ef7fbd55c50ae6155b35c1b58f3755023 https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libncursesw-6.6_p20260516-r0.apk
 apk 057be8b1b788580f4cb72c382a6dcc03467d15bd69700f32192bd709e7a57a12 https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/libpanelw-6.6_p20260516-r0.apk

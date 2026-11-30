@@ -350,9 +350,10 @@ enum Task {
         minutes: u64,
     },
     S1,
-    /// The Tier 3 guest image (#296); `lock`: re-resolve its pins.
+    /// The Tier 3 guest image (#296); `lock`: re-resolve its pins;
+    /// `repin`: move only the pins Alpine no longer serves (#363).
     Guest {
-        lock: bool,
+        mode: Option<&'static str>,
     },
     FsBuild {
         dir: PathBuf,
@@ -714,9 +715,14 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
             return Ok(Task::Soak { minutes });
         }
         Some("guest") => match args.next().as_deref() {
-            None => Task::Guest { lock: false },
-            Some("lock") => Task::Guest { lock: true },
-            Some(other) => return Err(format!("guest takes only 'lock', got '{other}'")),
+            None => Task::Guest { mode: None },
+            Some("lock") => Task::Guest { mode: Some("lock") },
+            Some("repin") => Task::Guest {
+                mode: Some("repin"),
+            },
+            Some(other) => {
+                return Err(format!("guest takes only 'lock' or 'repin', got '{other}'"));
+            }
         },
         Some("s1") => {
             if let Some(extra) = args.next() {
@@ -1096,16 +1102,16 @@ const BRIDGE_HOSTILE: [(&str, &str); 9] = [
     ("flood", "guest protocol: bad magic"),
 ];
 
-/// `cargo xtask guest [lock]`: runs `scripts/guest-image.py` (Python's
-/// standard library only, as the vault test server is).
-fn guest(paths: &Paths, lock: bool) -> Result<()> {
+/// `cargo xtask guest [lock | repin]`: runs `scripts/guest-image.py`
+/// (Python's standard library only, as the vault test server is).
+fn guest(paths: &Paths, mode: Option<&str>) -> Result<()> {
     let script = paths.root.join("scripts/guest-image.py");
     let lockfile = paths.root.join("xtask/guest.lock");
     let out = guest_image(paths);
     let mut cmd = Command::new("python3");
     cmd.arg("-I").arg(&script);
-    if lock {
-        cmd.arg("lock").arg(&lockfile);
+    if let Some(mode) = mode {
+        cmd.arg(mode).arg(&lockfile);
     } else {
         cmd.arg("build")
             .arg(&lockfile)
@@ -6462,7 +6468,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
     // socket, and both are checked over QMP while they run; a failed check
     // stops both.
     let guest = if name == BRIDGE_TEST {
-        guest(paths, false)?;
+        guest(paths, None)?;
         for f in [
             bridge::SOCKET,
             bridge::PHAROS_QMP,
@@ -6840,7 +6846,7 @@ fn main() -> ExitCode {
                 } => matrix::run(&cell, &test_args),
                 Task::Soak { minutes } => soak(&paths, minutes),
                 Task::S1 => s1(&paths),
-                Task::Guest { lock } => guest(&paths, lock),
+                Task::Guest { mode } => guest(&paths, mode),
                 Task::FsBuild { dir, image } => fs_image::build(&dir, &image),
                 Task::FsLs { image } => fs_image::ls(&image),
                 Task::StoreBuild { dir, image, blocks } => store_image::build(&dir, &image, blocks),
@@ -7195,8 +7201,10 @@ mod tests {
     #[test]
     fn guest_parses() {
         let p = |list: &[&str]| parse(args(list));
-        assert_eq!(p(&["guest"]), Ok(Task::Guest { lock: false }));
-        assert_eq!(p(&["guest", "lock"]), Ok(Task::Guest { lock: true }));
+        assert_eq!(p(&["guest"]), Ok(Task::Guest { mode: None }));
+        let mode = |m| Ok(Task::Guest { mode: Some(m) });
+        assert_eq!(p(&["guest", "lock"]), mode("lock"));
+        assert_eq!(p(&["guest", "repin"]), mode("repin"));
         assert!(p(&["guest", "build"]).is_err());
         assert!(p(&["guest", "lock", "x"]).is_err());
     }

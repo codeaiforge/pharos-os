@@ -151,5 +151,37 @@ class Init(unittest.TestCase):
         self.assertIn("/agent/main.py", text)
 
 
+
+class Repin(unittest.TestCase):
+    """#363: only a pinned Alpine file that is gone moves."""
+
+    def test_only_a_gone_apk_moves_to_its_current_build(self):
+        a = guest.ALPINE + "/v3.24/main/x86_64/"
+        lines = [
+            "# a comment",
+            "rootfs " + "1" * 64 + " " + guest.ALPINE + "/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz",
+            "kernel " + "2" * 64 + " " + a + "linux-virt-6.18.65-r0.apk",
+            "apk " + "3" * 64 + " " + a + "libffi-3.8.1-r0.apk",
+            "apk " + "4" * 64 + " " + a + "libncursesw-6.6_p20260516-r0.apk",
+            "wheel " + "5" * 64 + " https://files.pythonhosted.org/x.whl",
+        ]
+        pkgs = {"libffi": {"V": "3.8.1-r1"}, "libncursesw": {"V": "6.6_p20260601-r0"},
+                "linux-virt": {"V": "6.18.70-r0"}}
+        gone = {a + "libffi-3.8.1-r0.apk"}
+        out, moved = guest.repinned(lines, lambda u: u in gone, pkgs, lambda u: "f" * 64)
+        self.assertEqual(moved, [(a + "libffi-3.8.1-r0.apk", a + "libffi-3.8.1-r1.apk")])
+        self.assertEqual(out[3], "apk " + "f" * 64 + " " + a + "libffi-3.8.1-r1.apk")
+        self.assertEqual(out[:3] + out[4:], lines[:3] + lines[4:], "the rest is kept")
+        self.assertEqual(guest.package_name(a + "libncursesw-6.6_p20260516-r0.apk"), "libncursesw")
+        self.assertEqual(guest.package_name(a + "linux-virt-6.18.65-r0.apk"), "linux-virt")
+
+    def test_a_gone_file_still_current_or_unknown_fails(self):
+        a = guest.ALPINE + "/v3.24/main/x86_64/"
+        line = ["apk " + "3" * 64 + " " + a + "libffi-3.8.1-r0.apk"]
+        with self.assertRaises(SystemExit):
+            guest.repinned(line, lambda u: True, {"libffi": {"V": "3.8.1-r0"}}, lambda u: "f" * 64)
+        with self.assertRaises(SystemExit):
+            guest.repinned(line, lambda u: True, {}, lambda u: "f" * 64)
+
 if __name__ == "__main__":
     unittest.main()

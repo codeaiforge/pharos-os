@@ -224,6 +224,9 @@ jobs:
         with:
           path: target/guest/cache
           key: guest-${{ hashFiles('xtask/guest.lock') }}
+          # A changed lock (a repin, #363) restores the last cache, so only
+          # the files that moved are downloaded; each is checked by hash.
+          restore-keys: guest-
 
       - name: Tier 3 bridge under KVM
         if: matrix.shard == 1

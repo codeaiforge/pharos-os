@@ -10,6 +10,13 @@ nothing else. Python's standard library only; run by `cargo xtask guest`.
       Writes one line per download: `<kind> <sha256> <url>`. A maintainer
       runs this to move a pin; the lock is reviewed like code.
 
+  guest-image.py repin <lockfile>
+      Re-pins only the Alpine files (`apk` and `kernel` lines) that Alpine's
+      CDN no longer serves: its release branch keeps only the latest build of
+      each package (#363). Each such line moves to the same package's current
+      build, from the index; every other line is kept as it is. Run it when a
+      build fails on a pinned file that is gone, and review the lock's diff.
+
   guest-image.py build <lockfile> <cache dir> <out dir>
       Downloads what the cache lacks, checks every file against its SHA-256
       in the lock (any mismatch fails the build), and writes `vmlinuz-virt`
@@ -27,6 +34,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -77,8 +85,26 @@ def sha256(data):
 
 
 def fetch(url):
-    with urllib.request.urlopen(url, timeout=120) as r:
-        return r.read()
+    try:
+        with urllib.request.urlopen(url, timeout=120) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404 and url.startswith(ALPINE) and url.endswith(".apk"):
+            fail(f"{url} is gone: Alpine's CDN keeps only the latest build of each package "
+                 "(#363). Run `cargo xtask guest repin`, review and commit xtask/guest.lock")
+        raise
+
+
+def served(url):
+    """Whether `url` still answers (a HEAD request); `False` on 404."""
+    req = urllib.request.Request(url, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=60):
+            return True
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False
+        raise
 
 
 # --- lock ----------------------------------------------------------------
@@ -149,6 +175,46 @@ def lock(path):
             info = item["download_info"]
             lines.append(f"wheel {info['archive_info']['hashes']['sha256']} {info['url']}")
     pathlib.Path(path).write_text("\n".join(lines) + "\n")
+
+
+def package_name(url):
+    """`libffi` from `.../libffi-3.8.1-r0.apk`: the name before the version
+    and the release."""
+    return url.rsplit("/", 1)[1].removesuffix(".apk").rsplit("-", 2)[0]
+
+
+def repinned(lines, gone, pkgs, digest):
+    """The lock's `lines` with each `apk` or `kernel` line whose URL `gone`
+    says is no longer served moved to its package's current build in `pkgs`
+    (Alpine's index), hashed with `digest(url)`; and what moved. Every other
+    line is kept as it is."""
+    out, moved = [], []
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 3 or parts[0] not in ("apk", "kernel") or not gone(parts[2]):
+            out.append(line)
+            continue
+        name = package_name(parts[2])
+        if name not in pkgs:
+            fail(f"{parts[2]} is gone and Alpine's index has no {name}; run `lock`")
+        url = f"{ALPINE}/{BRANCH}/main/{ARCH}/{name}-{pkgs[name]['V']}.apk"
+        if url == parts[2]:
+            fail(f"{url} is gone but is still the index's current build; try again later")
+        out.append(f"{parts[0]} {digest(url)} {url}")
+        moved.append((parts[2], url))
+    return out, moved
+
+
+def repin(path):
+    lines = pathlib.Path(path).read_text().splitlines()
+    pkgs, _ = apk_index()
+    out, moved = repinned(lines, lambda u: u.startswith(ALPINE) and not served(u), pkgs,
+                          lambda u: sha256(fetch(u)))
+    pathlib.Path(path).write_text("\n".join(out) + "\n")
+    for old, new in moved:
+        print(f"guest-image: repinned {old.rsplit('/', 1)[1]} -> {new.rsplit('/', 1)[1]}")
+    if not moved:
+        print("guest-image: every pinned file is still served; nothing changed")
 
 
 # --- build ---------------------------------------------------------------
@@ -296,7 +362,9 @@ def write_image(out, kernel, image):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["lock"] and len(sys.argv) == 3:
         lock(sys.argv[2])
+    elif sys.argv[1:2] == ["repin"] and len(sys.argv) == 3:
+        repin(sys.argv[2])
     elif sys.argv[1:2] == ["build"] and len(sys.argv) == 5:
         build(*sys.argv[2:])
     else:
-        fail("usage: guest-image.py lock <lockfile> | build <lockfile> <cache dir> <out dir>")
+        fail("usage: guest-image.py lock <lockfile> | repin <lockfile> | build <lockfile> <cache dir> <out dir>")

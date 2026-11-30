@@ -146,6 +146,9 @@ jobs:
         with:
           path: target/guest/cache
           key: guest-${{ hashFiles('xtask/guest.lock') }}
+          # A changed lock (a repin, #363) restores the last cache, so only
+          # the files that moved are downloaded; each is checked by hash.
+          restore-keys: guest-
 
       # Pass = QEMU exit status 33 and the marker within 60 s (D-009), as on
       # push. Failing kernels are also listed in the job summary.
