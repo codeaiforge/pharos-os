@@ -32,6 +32,7 @@ Each document's own Status section says what is **implemented**, **placeholder**
 - [Runtime policy](policy.md) — signed, versioned bundles within the compiled ceilings; the diff on the trusted console; applied on a yes (M6.6, D-039; accepted, implemented).
 - [Evidence](evidence.md) — the `evidence` service streams records and signed heads through a quiet gateway route to a collector off the host; OTLP, the report, and the verifier on the host (M6.7, D-040; accepted, implemented).
 - [The read-only dashboard](dashboard.md) — a static page from the collector's copy, outside the trusted base: agents, grants, pending approvals, spend, refusals, drift, and narrowing proposals approved only through `trust` (M6.8, D-040; accepted, planned).
+- [The model broker](broker.md) — an unprivileged `broker` in front of the inference service: local models passed on, remote ones from a compiled table through the gateway, every prompt redacted before it leaves, the model that answered recorded (M6.9, D-041; accepted, planned).
 - [The foreign-agent bridge](bridge.md) — a Linux guest with no network, one virtio-serial port joined by a host socket, the bridge service and `BIND`, frames, the launch tool's checks, and the guest image (M6.3, D-036; accepted, planned).
 
 **AI and agents**
