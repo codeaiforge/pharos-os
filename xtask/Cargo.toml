@@ -12,6 +12,8 @@ workspace = true
 
 [dependencies]
 pharos-crypto = { path = "../crates/pharos-crypto" }
+# The collector's copy, read and checked (dashboard.md).
+pharos-dashboard = { path = "../tools/pharos-dashboard" }
 pharos-elf = { path = "../crates/pharos-elf" }
 pharos-fs = { path = "../crates/pharos-fs" }
 pharos-image = { path = "../crates/pharos-image" }

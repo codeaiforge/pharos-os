@@ -3,7 +3,7 @@
 ## 1. Status
 
 - **Design:** **Accepted**: approved by the maintainer on 2026-11-30, with each open question decided as recommended (section 7). It follows [D-040](../project/decision-log.md#d-040-evidence-export-observability-and-anchoring) (accepted 2026-11-30: "the dashboard reads only the export") and builds on the collector's copy of the trail ([evidence.md](evidence.md)).
-- **Implementation:** **planned**. Nothing in this document is built yet.
+- **Implementation:** the crate and the trail check are **implemented** (#357): `tools/pharos-dashboard`, its page so far the boots and the last batch's age, and `trail` (`checked_logs`, `read_logs`, `boot_number`), moved from `xtask`, which uses them from here. The views (#358), drift and proposals (#359), and the boundary test (#360) are **planned**.
 
 ## 2. Context
 

@@ -1,0 +1,17 @@
+[package]
+name = "pharos-dashboard"
+description = "The read-only dashboard: a static page from the evidence collector's copy, outside the trusted base (dashboard.md)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Only pharos-crypto, pharos-image, and pharos-proto (dashboard.md): the
+# boundary test refuses any other.
+[dependencies]
+pharos-crypto = { path = "../../crates/pharos-crypto" }
+pharos-image = { path = "../../crates/pharos-image" }
+
+[lints]
+workspace = true
