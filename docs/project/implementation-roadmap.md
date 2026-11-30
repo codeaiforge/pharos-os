@@ -761,7 +761,7 @@ Rules for every planned milestone below: nothing moves into the kernel (each com
 
 ### M6.8 — Read-only dashboard
 
-- **Objective and scope:** A web dashboard **outside the trusted base**, fed from the evidence export: agents, grants, pending approvals, spend, refusals, and drift between declared and used capabilities. It displays and proposes; only `trust` commits. Decision: D-040. **Status: Current** (since 2026-11-30): its design (from D-040, which covers it) to be proposed first.
+- **Objective and scope:** A web dashboard **outside the trusted base**, fed from the evidence export: agents, grants, pending approvals, spend, refusals, and drift between declared and used capabilities. It displays and proposes; only `trust` commits. Decision: D-040. **Status: Current** (since 2026-11-30): the [design](../architecture/dashboard.md) accepted 2026-11-30; issues #357–#360, #362.
 - **Deliverables:** The dashboard, outside Pharos; a drift report.
 - **Prerequisites:** M6.7.
 - **Acceptance criteria:** Everything shown comes from exported records; the dashboard holds no capability or credential for Pharos, and a proposal is a file the user loads through `trust`.
