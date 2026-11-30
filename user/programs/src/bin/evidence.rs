@@ -29,7 +29,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use pharos_programs::evidence::{head_at, head_count, plan};
+use pharos_programs::evidence::{Window, head_at, head_count, plan, window};
 use pharos_proto::audit::{self, Entry, Kind, action, outcome};
 use pharos_proto::evidence::{self as batch, HEAD, MAX_BODY, RECORDS, parse_answer, silent_report};
 use pharos_proto::gateway::{self, Answered, Request as GatewayRequest};
@@ -128,6 +128,8 @@ struct Evidence {
     failing: Option<Failure>,
     /// When `failing` or `ok` was last recorded.
     last_state: u64,
+    /// A recovery not yet recorded as `ok`.
+    unrecorded_ok: bool,
     last_silent: u64,
     alive_us: u64,
     silent_us: u64,
@@ -301,10 +303,9 @@ impl Evidence {
             .records(&log, held, 0, RECORD_ROOM)
             .ok_or(Failure::Answer)?;
         let read = pharos_programs::evidence::framed(&records).count() as u64;
-        let first = (held + read).saturating_sub(HEADS).max(held);
-        let heads = self
-            .records(&heads, first, RECORD_ROOM, HEAD_ROOM)
-            .ok_or(Failure::Answer)?;
+        let Some(heads) = self.heads_in(&heads, n_heads, held, held + read)? else {
+            return Ok(Sent::Nothing);
+        };
         let Some((head, bytes, count)) = plan(held, &records, &heads) else {
             return Ok(Sent::Nothing);
         };
@@ -319,19 +320,45 @@ impl Evidence {
         Ok(Sent::Anchored)
     }
 
+    /// A window of `path`'s `n` heads holding one that names a count in
+    /// `(lo, hi]`, or `None` if there is none. A head's index is at most
+    /// its count less one, and below that by each head the store had no
+    /// room for, so it starts there and steps a window at a time, at most
+    /// 8 (M6.7 review G1, G2).
+    fn heads_in(&self, path: &[u8], n: u64, lo: u64, hi: u64) -> Result<Option<Vec<u8>>, Failure> {
+        let mut first = hi.min(n).saturating_sub(HEADS);
+        for _ in 0..8 {
+            let bytes = self
+                .records(path, first, RECORD_ROOM, HEAD_ROOM)
+                .ok_or(Failure::Answer)?;
+            match window(&bytes, lo, hi) {
+                Window::Found => return Ok(Some(bytes)),
+                Window::Gap => return Ok(None),
+                Window::Earlier if first > 0 => first = first.saturating_sub(HEADS),
+                Window::Later if first + HEADS < n => first += HEADS,
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
     /// The latest boot's head for what the collector holds, alone: says
     /// Pharos is alive.
     fn alive(&mut self, boot: u32) -> Result<Sent, Failure> {
         let held = self.held.get(&boot).copied().unwrap_or(0);
-        let Some(index) = held.checked_sub(1) else {
+        let Some(below) = held.checked_sub(1) else {
             return Ok(Sent::Nothing);
         };
         let mut heads = Vec::from(&b"head/"[..]);
         number(&mut heads, boot.into());
-        let first = index.saturating_sub(HEADS - 1);
-        let bytes = self
-            .records(&heads, first, RECORD_ROOM, HEAD_ROOM)
-            .ok_or(Failure::Answer)?;
+        let mut out = [0u8; 256];
+        if self.store_call(&StoreRequest::Stat { path: &heads }, &mut out) != Some(StoreStatus::Ok)
+        {
+            return Ok(Sent::Nothing);
+        }
+        let Some(bytes) = self.heads_in(&heads, u64_at(&out, 10), below, held)? else {
+            return Ok(Sent::Nothing);
+        };
         let Some(head) = head_at(&bytes, held) else {
             return Ok(Sent::Nothing);
         };
@@ -373,6 +400,18 @@ impl Evidence {
         // `failing` and `ok` records at most once per longest wait, as
         // each failure writes records too (M6.7 review F1).
         let may_record = now.saturating_sub(self.last_state) >= self.retry_max_us;
+        if self.unrecorded_ok && self.failing.is_none() && may_record {
+            self.unrecorded_ok = false;
+            self.last_state = now;
+            let mut d = Vec::from(&b"ok "[..]);
+            if let Some((b, n)) = self.held.iter().next_back() {
+                number(&mut d, (*b).into());
+                d.push(b' ');
+                number(&mut d, *n);
+            }
+            self.record(outcome::OK, &d);
+        }
+        let may_record = now.saturating_sub(self.last_state) >= self.retry_max_us;
         match result {
             Ok(Sent::Nothing) => {}
             Ok(sent) => {
@@ -382,18 +421,10 @@ impl Evidence {
                 // failures and successes still grow it.
                 self.retry_us = (self.retry_us - self.retry_us / 4).max(TICK_US);
                 // Only records anchored end a failure, not an ask.
-                if sent == Sent::Anchored && self.failing.is_some() && may_record {
-                    self.failing = None;
-                    self.last_state = now;
-                    let mut d = Vec::from(&b"ok "[..]);
-                    if let Some((b, n)) = self.held.iter().next_back() {
-                        number(&mut d, (*b).into());
-                        d.push(b' ');
-                        number(&mut d, *n);
-                    }
-                    self.record(outcome::OK, &d);
-                } else if sent == Sent::Anchored {
-                    self.failing = None;
+                // A recovery before `ok` may be recorded is recorded once
+                // it may (M6.7 review G3).
+                if sent == Sent::Anchored && self.failing.take().is_some() {
+                    self.unrecorded_ok = true;
                 }
             }
             Err(f) => {
@@ -484,6 +515,7 @@ fn main(arg: u64) -> u64 {
         last_sent: 0,
         failing: None,
         last_state: 0,
+        unrecorded_ok: false,
         last_silent: uptime(),
         alive_us,
         silent_us,
