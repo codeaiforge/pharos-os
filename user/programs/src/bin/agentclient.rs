@@ -37,9 +37,13 @@
 //! `guest` in the `bridge` table (#298, #300), started by `init`.
 //! Argument 20: `fetcher` in the `approval` table (#328), started by
 //! `init`, with the gateway as test client 2 (handle 3). Argument 21: the
-//! `policy` kernel (#339), after its version 3 is applied: a `worker`
-//! task runs to its end, and `spare`, narrowed below its manifest, is
-//! not found. Argument 22: the `evidence` kernel (#352), started by
+//! `policy` kernel (#339), before its version 3 is loaded: a `worker`
+//! `hold` task, started before the load, keeps its compiled token budget
+//! after it (M6.6 review F12); then, under version 3, a `worker` task runs
+//! to its end, a `worker` `tokens` task has version 3's 1000 tokens, and
+//! `spare`, narrowed below its manifest, is not found. Argument 23: the
+//! `policy` kernel after its stored bundle failed: a `worker` task runs to
+//! its end under the compiled table. Argument 22: the `evidence` kernel (#352), started by
 //! `init`: one `worker` `infer` task (testagent's case: a session left
 //! idle, then the prompt `hello hello` generated to its end) runs to its
 //! end; it prints `ok evidence: an inference ran to its end`.
@@ -208,6 +212,9 @@ fn main(arg: u64) -> u64 {
     }
     if arg == 21 {
         return policy(c);
+    }
+    if arg == 23 {
+        return compiled(c);
     }
     if arg == 22 {
         return evidence(&c);
@@ -642,14 +649,37 @@ const FLOOD_US: u64 = 3_000_000;
 /// after giving its owner a role there; then an `asker` that must hold
 /// only what its manifest gives.
 fn policy(mut c: Client) -> u64 {
+    let held = (c.submit(b"worker", b"hold").ok()).and_then(|task| c.wait(task, 30));
+    c.step(
+        "a running attempt keeps its limits across a load",
+        held.is_some_and(|(s, r)| s.state == State::Done && r == b"kept"),
+    );
     let done = (c.submit(b"worker", b"complete").ok()).and_then(|task| c.wait(task, 20));
     c.step(
         "an agent runs under the loaded policy",
         done.is_some_and(|(s, _)| s.state == State::Done),
     );
+    let tokens = (c.submit(b"worker", b"tokens").ok()).and_then(|task| c.wait(task, 20));
+    c.step(
+        "a policy's token budget is what a task gets",
+        tokens.is_some_and(|(s, r)| s.state == State::Done && r == b"tokens 1000"),
+    );
     c.step(
         "an agent narrowed below its manifest does not run",
         c.submit(b"spare", b"complete") == Err(status::NOT_FOUND),
+    );
+    let _ = send(REPORT, b"done", 0, 0, 0);
+    c.failed
+}
+
+/// The `policy` kernel after its stored bundle failed (M6.6 review F12):
+/// a task runs under the compiled table; the runner checks its `start`
+/// record says so.
+fn compiled(mut c: Client) -> u64 {
+    let done = (c.submit(b"worker", b"complete").ok()).and_then(|task| c.wait(task, 20));
+    c.step(
+        "an agent runs under the compiled table after a fallback",
+        done.is_some_and(|(s, _)| s.state == State::Done),
     );
     let _ = send(REPORT, b"done", 0, 0, 0);
     c.failed

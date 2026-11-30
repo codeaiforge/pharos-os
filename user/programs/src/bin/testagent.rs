@@ -158,7 +158,7 @@
 //! - `hold` (agent `worker`, the `policy` kernel, M6.6 review F12): logs
 //!   `holding`, then asks `INFO` until the runtime has one agent, not two
 //!   (version 3 applied, which `spare` is refused under); then 1001 tokens
-//!   ([`over_tokens`]) must not be over its budget, the compiled one it
+//!   (`over_tokens`) must not be over its budget, the compiled one it
 //!   started with; completes with `kept`.
 //! - `tokens` (agent `worker`, under version 3, `budget.tokens = 1000`):
 //!   1001 tokens are over its budget, 1000 are not; completes with
@@ -1833,8 +1833,8 @@ impl Agent {
 
     /// Whether a session of `n` tokens ("hello hello", 11, and `n - 11`
     /// new) is over this attempt's token budget; one that starts is
-    /// cancelled. Any other answer (the test model's context is 64) is
-    /// not over it.
+    /// cancelled. Any other answer, such as the service's refusal of
+    /// the session, is not over it.
     fn over_tokens(&self, n: u16) -> bool {
         let (code, started) = self.generate(n - 11);
         if started {

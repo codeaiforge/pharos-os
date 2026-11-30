@@ -3,7 +3,7 @@
 //! network service, and the runtime on its `policy` table (6: `worker`
 //! and `spare`, short approval timeouts), with handle 12 on
 //! `system/incoming`, as the `tools` kernel does. `cargo xtask runner`
-//! builds the runtime with the test policy key and puts eight bundles in
+//! builds the runtime with the test policy key and puts nine bundles in
 //! the programs image as `test/policy/<k>`. For each, the kernel stages it
 //! with `storeclient` 100 + k, says `policy: staged <k>` on serial, and
 //! waits for the runtime's answer, while the runner types `policy` and the
@@ -14,9 +14,16 @@
 //! 7. a 69 KiB file, over the runtime's 68 KiB buffer: refused as too
 //!    large, not as a store failure (#342);
 //! 2. version 3 over `worker`'s pages ceiling: refused, not narrowed;
-//! 3. version 3: `worker`'s tokens and `spare`'s pages narrowed, shown and
-//!    approved; then `agentclient` 21 runs a `worker` task under it, and
-//!    `spare`, below its manifest, does not run;
+//! 3. version 3: `worker`'s tokens, `spare`'s pages, and six budgets of
+//!    each narrowed, a diff of three pages. `agentclient` 21 first starts a
+//!    `worker` `hold` attempt under the compiled table. While ask #1 is
+//!    open, `policy` again is refused, and the kernel stages bundle 8
+//!    (version 5, `worker`'s tokens and `spare`'s pages not narrowed)
+//!    over it. A `yes` after page 2 is refused; after page 3 it applies
+//!    version 3, the bundle diffed.
+//!    The `hold` attempt then still has its compiled token budget, a new
+//!    `worker` attempt has version 3's 1000 tokens (1001 refused), and
+//!    `spare`, below its manifest, does not run (M6.6 review F12);
 //! 4. version 2: older, refused;
 //! 5. version 4: `spare`'s pages widened back, refused with `no`, then
 //!    unanswered, then approved.
@@ -25,8 +32,10 @@
 //! bundle 6, version 4 with a byte flipped, as `agents/policy`; and
 //! restarts it again, which runs the compiled table, recorded and shown on
 //! the console; and bundle 3 again is refused, as the failed bundle's
-//! version is still the floor. The runner checks the trail. Runs under
-//! UEFI (D-009).
+//! version is still the floor; and `agentclient` 23 runs a `worker` task
+//! under the compiled table. The runner checks the trail, with that
+//! task's `start` record saying `policy compiled`. Runs under UEFI
+//! (D-009).
 
 #![no_std]
 #![no_main]
@@ -135,36 +144,55 @@ fn run(t: &mut TestRun) {
         said.wait(runtime, "agents: spare manifest accepted", 10),
     );
     for (k, namespace, until) in STEPS {
+        // An attempt running across version 3's load (M6.6 review F12).
+        let client = (k == 3).then(|| {
+            let c = common::client(t, &services, 21);
+            t.check(
+                "a worker attempt holds before version 3",
+                said.wait(runtime, "agents: worker: holding", 10),
+            );
+            c
+        });
         let staged = stage(&services, k, namespace);
         t.check(&alloc::format!("bundle {k} staged"), staged);
         kprintln!("policy: staged {k}");
+        if k == 3 {
+            // Ask #1 is open (`policy` again is refused): bundle 8 replaces
+            // the staged file; the yes still applies the bytes diffed.
+            t.check(
+                "a second load is refused while ask #1 is open",
+                said.wait(
+                    runtime,
+                    "agents: policy: a load is already waiting for an answer",
+                    60,
+                ),
+            );
+            t.check(
+                "bundle 8 staged while ask #1 is open",
+                stage(&services, 8, common::INCOMING),
+            );
+            kprintln!("policy: staged 8");
+        }
         t.check(
             &alloc::format!("bundle {k}: {}", &until[16..]),
             staged && said.wait(runtime, until, 60),
         );
-        if k == 3 {
+        if let Some((client, steps)) = client {
             t.check(
                 "version 3 refused spare's manifest",
                 said.has(runtime, "agents: spare manifest refused"),
             );
-            let (client, steps) = common::client(t, &services, 21);
-            let mut passed: Vec<Vec<u8>> = Vec::new();
-            let start = time::uptime();
-            while time::uptime() - start < Duration::from_secs(40) {
-                match ipc::poll(&steps, Duration::from_millis(100)) {
-                    Some(m) if m.bytes() == b"done" => break,
-                    Some(m) => passed.push(m.bytes().to_vec()),
-                    None => {}
-                }
-            }
-            for step in [
-                "an agent runs under the loaded policy",
-                "an agent narrowed below its manifest does not run",
-            ] {
-                let want = alloc::format!("ok {step}");
-                t.check(step, passed.iter().any(|l| l == want.as_bytes()));
-            }
-            t.check("the client exited with no failed step", exited(client));
+            client_steps(
+                t,
+                client,
+                &steps,
+                &[
+                    "a running attempt keeps its limits across a load",
+                    "an agent runs under the loaded policy",
+                    "a policy's token budget is what a task gets",
+                    "an agent narrowed below its manifest does not run",
+                ],
+            );
         }
     }
     // A restart keeps the policy applied.
@@ -198,6 +226,15 @@ fn run(t: &mut TestRun) {
                 "agents: policy: refused version 3: not newer than 4",
                 60,
             ),
+    );
+    // The next attempt runs under the compiled table; the runner checks
+    // its `start` record says `policy compiled` (M6.6 review F12).
+    let (client, steps) = common::client(t, &services, 23);
+    client_steps(
+        t,
+        client,
+        &steps,
+        &["an agent runs under the compiled table after a fallback"],
     );
     for (id, line) in process::debug_output() {
         if id == runtime {
@@ -263,6 +300,25 @@ fn stage(s: &common::Services, k: u64, namespace: u32) -> bool {
     ];
     let id = process::spawn_elf_limited(&s.programs, b"bin/storeclient", 100 + k, caps, 64);
     id.is_ok_and(exited)
+}
+
+/// Waits up to 60 s for control client `client`'s `done`, checks each of
+/// `want` passed, and that it exited with no failed step.
+fn client_steps(t: &mut TestRun, client: TaskId, steps: &ipc::Endpoint, want: &[&str]) {
+    let mut passed: Vec<Vec<u8>> = Vec::new();
+    let start = time::uptime();
+    while time::uptime() - start < Duration::from_secs(60) {
+        match ipc::poll(steps, Duration::from_millis(100)) {
+            Some(m) if m.bytes() == b"done" => break,
+            Some(m) => passed.push(m.bytes().to_vec()),
+            None => {}
+        }
+    }
+    for step in want {
+        let ok = alloc::format!("ok {step}");
+        t.check(step, passed.iter().any(|l| l == ok.as_bytes()));
+    }
+    t.check("the client exited with no failed step", exited(client));
 }
 
 /// Whether task `id` exits with 0 within 20 s.

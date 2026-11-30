@@ -101,7 +101,7 @@ The main session (Claude Code, which wrote the code) checked each finding agains
 | --- | --- | --- | --- |
 | #342 (fixed) | F8 | Info | Some text is cut short. A `start` detail is cut at 64 bytes, so a long owner name can lose `policy <v>`. Policy event details are cut at 64 bytes and console lines at 80. An incoming file over 68 KiB is reported as `the store did not answer` |
 | #343 (fixed) | F10 | Info | `init`'s `update` lists `system/incoming/policy` as a proposed image and refuses it, which adds console noise. The file also counts against the runtime's proposal limit |
-| #344 | F12 | Info | Test gaps: no kernel checks that a running attempt keeps its limits across a load, that a policy's token budget is applied, that the incoming file is replaced while an ask is open, or that a diff runs over several pages |
+| #344 (fixed) | F12 | Info | Test gaps: no kernel checks that a running attempt keeps its limits across a load, that a policy's token budget is applied, that the incoming file is replaced while an ask is open, or that a diff runs over several pages |
 
 ## Checked and found sound
 

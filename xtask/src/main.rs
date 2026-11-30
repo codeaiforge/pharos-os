@@ -3845,16 +3845,17 @@ const EVIDENCE_TEST: &str = "evidence";
 const EVIDENCE_STOP: &str = "evidence: stop the collector";
 
 /// One `policy` kernel bundle's body (#339): `worker` and `spare` as the
-/// runtime's table 6 has them, but for `worker`'s pages and tokens and
-/// `spare`'s pages.
+/// runtime's table 6 has them, but for `worker`'s pages and tokens,
+/// `spare`'s pages, and six budgets of each at 1000, so a diff from the
+/// compiled table runs over one page (M6.6 review F12).
 fn policy_body(worker_pages: u32, tokens: u32, spare_pages: u32) -> String {
     let section = |name: &str, pages: u32, tokens: u32| {
         format!(
             "agent = {name}\napprove =\nask_data = none\nask_files =\nask_knowledge =\n\
              ask_models =\nask_net =\nattempts = 3\nbudget.cpu_ms = 4294967295\n\
-             budget.data_kb = 4294967295\nbudget.file_kb = 4294967295\n\
-             budget.knowledge = 4294967295\nbudget.messages = 4294967295\n\
-             budget.net_bytes = 4294967295\nbudget.net_sends = 4294967295\n\
+             budget.data_kb = 1000\nbudget.file_kb = 1000\n\
+             budget.knowledge = 1000\nbudget.messages = 1000\n\
+             budget.net_bytes = 1000\nbudget.net_sends = 1000\n\
              budget.rate = 4294967295\nbudget.tokens = {tokens}\nchannels =\ndata = none\n\
              files =\nhttps =\nknowledge_read =\nknowledge_write =\nmodels = 2\nnet =\n\
              pages = {pages}\nprogress_ms = 2000\ntask_ms = 20000\ntools =\nupdate =\n"
@@ -3867,7 +3868,7 @@ fn policy_body(worker_pages: u32, tokens: u32, spare_pages: u32) -> String {
     )
 }
 
-/// The `policy` kernel's bundles, `test/policy/0` to `7` in the programs
+/// The `policy` kernel's bundles, `test/policy/0` to `8` in the programs
 /// image (the kernel's doc comment says what each is for), signed with the
 /// test policy key the runtime is built with.
 fn policy_bundles(paths: &Paths) -> Result<Vec<ImageFile>> {
@@ -3896,14 +3897,18 @@ fn policy_bundles(paths: &Paths) -> Result<Vec<ImageFile>> {
         corrupt,
         // Over the runtime's 68 KiB buffer (#342).
         vec![b'#'; 69 << 10],
+        // Staged while ask #1 is open; never applied (M6.6 review F12).
+        signed(&policy_body(256, u32::MAX, 256), 5, &seed),
     ];
     Ok((bundles.into_iter().enumerate())
         .map(|(k, b)| (format!("test/policy/{k}"), b))
         .collect())
 }
 /// The `policy` kernel's trusted console (#339): `policy` once the kernel
-/// staged each bundle; version 3 read and approved; version 4, a
-/// widening, refused with `no`, then left unanswered (5 s), then approved.
+/// staged each bundle; version 3 read and approved, its three pages read
+/// before a yes counts, while the kernel stages bundle 8 over it (M6.6
+/// review F12); version 4, a widening, refused with `no`, then left
+/// unanswered (5 s), then approved.
 /// Each ask's header says what is in force, so the second and third show
 /// `no` and no answer changed nothing.
 const POLICY_SCRIPT: &[console::Step] = &[
@@ -3924,16 +3929,19 @@ const POLICY_SCRIPT: &[console::Step] = &[
     ),
     (">serial: policy: staged 3", "policy\n"),
     (
-        ">ask #1: load policy version 3 (sha256 1aac05a6), now compiled; 0 widen, 2 narrow, 1 approver",
-        "",
+        ">ask #1: load policy version 3 (sha256 4f0ab411), now compiled; 0 widen, 14 narrow, 1 approver",
+        "policy\n",
     ),
+    // The kernel stages bundle 8 once the runtime refused this `policy`.
+    (">\npolicy: a load is already waiting for an answer", ""),
+    (">serial: policy: staged 8", "show 1\n"),
+    // A yes before the last page is refused.
+    (">#1: page 1 of 3; more 1", "more 1\n"),
+    (">#1: page 2 of 3; more 1", "yes 1 73e967a2\n"),
+    (">ask #1: read it to its last page first", "more 1\n"),
     (
-        ">#1: 128 bytes, sha256 34a0211f; yes 1 34a0211f / no 1",
-        "show 1\n",
-    ),
-    (
-        ">#1: 128 bytes, sha256 34a0211f; yes 1 34a0211f / no 1",
-        "yes 1 34a0211f\n",
+        ">#1: 653 bytes, sha256 73e967a2; yes 1 73e967a2 / no 1",
+        "yes 1 73e967a2\n",
     ),
     (
         ">policy: version 3 applied; from each agent's next attempt",
@@ -3946,30 +3954,30 @@ const POLICY_SCRIPT: &[console::Step] = &[
     (">\npolicy: refused version 2: not newer than 3", ""),
     (">serial: policy: staged 5", "policy\n"),
     (
-        ">ask #2: load policy version 4 (sha256 c8aadb12), now version 3; 1 widen, 0 narrow, 1 approver",
+        ">ask #2: load policy version 4 (sha256 a3448557), now version 3; 1 widen, 0 narrow, 1 approver",
         "",
     ),
     (
-        ">#2: 87 bytes, sha256 de1ed382; yes 2 de1ed382 / no 2",
+        ">#2: 87 bytes, sha256 8142087c; yes 2 8142087c / no 2",
         "no 2\n",
     ),
     (">\npolicy: version 4 not applied; no", "policy\n"),
     (
-        ">ask #3: load policy version 4 (sha256 c8aadb12), now version 3; 1 widen, 0 narrow, 1 approver",
+        ">ask #3: load policy version 4 (sha256 a3448557), now version 3; 1 widen, 0 narrow, 1 approver",
         "",
     ),
     (">\npolicy: version 4 not applied; no answer", "policy\n"),
     (
-        ">ask #4: load policy version 4 (sha256 c8aadb12), now version 3; 1 widen, 0 narrow, 1 approver",
+        ">ask #4: load policy version 4 (sha256 a3448557), now version 3; 1 widen, 0 narrow, 1 approver",
         "",
     ),
     (
-        ">#4: 87 bytes, sha256 de1ed382; yes 4 de1ed382 / no 4",
+        ">#4: 87 bytes, sha256 8142087c; yes 4 8142087c / no 4",
         "show 4\n",
     ),
     (
-        ">#4: 87 bytes, sha256 de1ed382; yes 4 de1ed382 / no 4",
-        "yes 4 de1ed382\n",
+        ">#4: 87 bytes, sha256 8142087c; yes 4 8142087c / no 4",
+        "yes 4 8142087c\n",
     ),
     (
         ">policy: version 4 applied; from each agent's next attempt",
@@ -3987,21 +3995,22 @@ const POLICY_SCRIPT: &[console::Step] = &[
 /// narrowed and offered, or an older one offered.
 const POLICY_REFUSED: &[&str] = &["ask #5", "no policy key", "version 2 ("];
 
-/// After the `policy` kernel (#339): its loads in the trail, and the
-/// `worker` attempt under version 3.
+/// After the `policy` kernel (#339): its loads in the trail, the `worker`
+/// attempt under version 3, and the one after the fallback under the
+/// compiled table (M6.6 review F12).
 fn policy_audit(image: &Path) -> Result<()> {
     let streams = store_image::audit(image)?;
     let lines: Vec<&String> = streams.iter().flat_map(|(_, l)| l).collect();
     for want in [
         "refused: bad signature",
         "refused version 3: worker pages over its ceiling",
-        "offered 3 1aac05a6",
-        "applied 3 1aac05a6",
+        "offered 3 4f0ab411",
+        "applied 3 4f0ab411",
         "owner admin policy 3",
         "refused version 2: not newer than 3",
         "refused 4 no",
         "refused 4 no answer",
-        "applied 4 c8aadb12",
+        "applied 4 a3448557",
         "compiled SHA-256 does not match",
         "refused version 3: not newer than 4",
     ] {
@@ -4013,6 +4022,18 @@ fn policy_audit(image: &Path) -> Result<()> {
             }
             return Err(format!("the audit trail has no record like {want:?}"));
         }
+    }
+    // The next attempt after the fallback runs under the compiled table;
+    // one stream (one boot), so the trail is in the kernel's order.
+    let fallback = lines
+        .iter()
+        .position(|l| l.ends_with("compiled SHA-256 does not match"));
+    let after = fallback.map_or(&[][..], |i| &lines[i..]);
+    if !after
+        .iter()
+        .any(|l| l.ends_with("owner admin policy compiled"))
+    {
+        return Err("no attempt after the fallback says owner admin policy compiled".into());
     }
     // `refused <v> <reason>`, the reason not saying it again.
     if let Some(l) = lines.iter().find(|l| l.contains("refused refused")) {
