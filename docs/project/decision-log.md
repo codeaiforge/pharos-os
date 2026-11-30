@@ -1545,21 +1545,61 @@ The bundle's layout and size bound, the commands, the diff's lines, and the reco
 
 ### D-040: Evidence export, observability, and anchoring
 
-- **Status:** Open
+- **Status:** Accepted (#346)
 - **Needed by:** M6.7, M6.8
-- **Date accepted:**
+- **Date accepted:** 2026-11-30
 
-**Context.** The audit trail is SHA-256-chained (D-017); M5.5 adds a secret-keyed anchor and a signed, exportable chain head. Auditors need evidence outside the system, anchored where Pharos cannot rewrite it.
+**Context.** Auditors need evidence outside the system, anchored where Pharos and its disk cannot rewrite it. What exists at M6.6 (checked 2026-11-30):
+- **The trail:** a SHA-256 chain per boot (D-017). After each record, `audit` appends a head signed with an Ed25519 key derived from the per-VM device secret, carrying the boot measurement (D-047, #256). The audit protocol has `APPEND`, `HEAD`, and `ROTATE`; nothing reads records back on Pharos.
+- **The export:** only offline. With the VM stopped, `cargo xtask store export` checks every stream against its signed head and writes it out, and `cargo xtask store audit --key` checks a trail (D-048). There is no channel from the VM to the host other than the disks and the network.
+- **The limit left open:** someone holding the disk can roll the trail back to an older genuine copy, and every head still verifies (release-integrity.md; the threat model). The host can rewrite the trail too, since it holds the device key (M6.6 review, F2). Detecting either needs a later head kept outside both.
+- **The network:** TCP and TLS 1.3 as user-space services (M6.1); the gateway sends HTTPS requests on compiled routes and injects the route's secret from the vault, so its clients never hold credentials (M6.2). It serves 2 clients; the runtime is client 1.
+- **Content:** prompts go to the inference service in an attached buffer. Its `RESULT` record holds the model's SHA-256, settings, and token counts, not the prompt. No audit record holds a prompt or an output today.
+- **The conventions:** the GenAI semantic conventions moved from `open-telemetry/semantic-conventions` to their own repository, `open-telemetry/semantic-conventions-genai`. Its first release, v0.1.0 (2026-11-21), depends on semantic-conventions v1.45.0 and lists breaking changes to spans, attributes, and metrics. The GenAI attributes are marked `development`.
 
-**Options.** Export over OTLP with the OpenTelemetry GenAI semantic conventions at a pinned version (still marked Development); an anchoring target (an append-only log outside the system, for example); a report format; content-addressed hashes of prompts and outputs linked to records.
+**Options.**
+- **How records leave Pharos.**
+  - (a) **Offline only, as today:** the host reads `store.img` with the VM stopped. No new code on Pharos, but nothing leaves while it runs, so a rollback between two exports goes unseen and the dashboard (M6.8) is never live.
+  - (b) **A new unprivileged `evidence` service streams records and heads out while Pharos runs.** It reads them from `audit` through a new read-only operation served only to it, and sends them through the gateway as gateway client 2, on a compiled route to a collector. The collector's credential stays in the vault. It holds no other capability: no store, no agents, no `trust`.
+  - (c) `audit` itself sends: no new service, but the service every other service depends on gains a network path and its failure modes.
+- **Where OTLP is produced.**
+  - (d) **Outside Pharos:** the collector, or `cargo xtask` on an offline export, maps verified records to OTLP JSON, using the GenAI conventions pinned at v0.1.0. Pharos sends its own record format, which is already stable and versioned. A change in the conventions then changes a host tool, not the trusted base.
+  - (e) On Pharos: an OTLP encoder in the trusted base, following conventions that broke in their first release.
+- **The anchor.**
+  - (f) **A collector run by the operator on a machine other than Pharos's host:** an append-only store of heads that accepts a head only if it verifies and its record count does not go back, for the same boot. A verifier compares an export with the latest head the collector holds: fewer records, or a different chain value at an anchored count, is reported. A small program in this repository (`pharos-collector`, host only), also run by the `evidence` test.
+  - (g) A public transparency log (Sigstore Rekor): third party and append-only, but each VM's heads and its record rate become public, it needs the internet, and CI still needs a local stand-in.
+  - (h) An RFC 3161 timestamping service: proves that a head existed at a time, not that no later head exists, so it does not detect a rollback alone.
+- **How often a head is anchored.**
+  - (i) **Every head `evidence` sends, at most one per second, and the latest at least every 60 s;** a collector that does not answer is retried, and `trust` shows `evidence: the collector has not answered for <n> s` once a minute while it lasts. Records never wait for the collector: the trail is the record, the collector a copy.
+- **Content addressing.**
+  - (j) **HMAC-SHA256 of each prompt and output** with a key derived from the device secret (`pharos evidence v1`, alongside D-047's keys), recorded in the `infer` record. Someone with the content and the key checks it; someone with only the trail cannot confirm a guessed short prompt.
+  - (k) Plain SHA-256: anyone can check it, and anyone can confirm a guess.
+- **The report.**
+  - (l) **One Markdown page from `cargo xtask evidence report` over a verified export and the collector's heads:** the run's boots, the measurement against `SHA256SUMS`, agents and owners, grants, approvals with their digests, refusals, policy versions, stops, and whether every record is anchored. Generated only from records that verified; anything that did not is listed, not summarised.
+- **Privacy.**
+  - (m) **No prompt or output text in any record, test-checked; the stream carries what the trail holds and nothing more,** over TLS to the operator's collector only.
 
-**Evaluation criteria.** An outside verifier detects a dropped or rewritten record; no private content by default; a stable format.
+**Evaluation criteria.** An outside verifier detects a dropped, rewritten, or rolled-back record; no private content by default; a stable format; least new trusted code, no new dependency on Pharos.
 
-**Decision.** (empty while Open)
+**Recommendation.** (b), (d), (f), (i), (j), (l), (m). The heads already carry the proof; what is missing is a copy outside the disk and the host, kept current, which (b) and (f) give with one small unprivileged service and reuse of the gateway and vault. Keeping OTLP out of Pharos (d) leaves the conventions' churn in a host tool. Rejected: (a) as the only path (kept for offline export), (c), (e); (g) and (h) are left for later, as a collector can forward heads to a public log without a change on Pharos.
 
-**Consequences.** The dashboard (M6.8) reads only the export.
+**Decision.** Accepted by the maintainer on 2026-11-30, as proposed:
+1. **An unprivileged `evidence` service streams records and signed heads while Pharos runs** (b), read from `audit` by a read-only operation served only to it and sent through the gateway as its client 2, the collector's credential in the vault. The offline export (D-048) stays. `audit` does not send (c).
+2. **OTLP is produced outside Pharos** (d), by the collector or `cargo xtask`, with the GenAI semantic conventions pinned at v0.1.0. No OTLP encoder on Pharos (e).
+3. **The anchor is a collector the operator runs off the host** (f), which accepts a head only if it verifies and does not go back. Rekor (g) and RFC 3161 (h) are not taken now; a collector can forward heads to them later.
+4. **A head at most every second and at least every 60 s** (i); records never wait for the collector, and `trust` shows when it does not answer.
+5. **Prompts and outputs as HMAC-SHA256 with a key derived from the device secret** (j), not plain SHA-256 (k).
+6. **One Markdown report from `cargo xtask evidence report`** (l), from verified records only.
+7. **No prompt or output text in any record** (m), test-checked.
+The read operation, the stream's format, the collector's API, the route, the report's contents, and the test kernel are the design's (#347).
 
-**Evidence.** None yet.
+**Consequences.**
+- The trusted base grows by the `evidence` service (unprivileged, network only through the gateway), one read operation on `audit`, the HMAC in `infer` records, and a second gateway client. No kernel code, no `unsafe`, no new dependency on Pharos.
+- Closes the rollback limit for any record anchored before the rollback, if the collector is outside the host's control; records not yet anchored are still lost unseen. A host that controls the collector too stays trusted (until M8.2).
+- The dashboard (M6.8) reads the collector's records, never Pharos.
+- Next: the design (#347), the stream (#348), the collector and verifier (#349), HMAC in `infer` records (#350), OTLP and the report (#351), the `evidence` test kernel (#352), the gate (#353). A throwaway branch whose `evidence` skips a record must fail CI.
+
+**Evidence.** GenAI conventions: Context7 on `open-telemetry/semantic-conventions` (the GenAI pages marked moved, attributes `development`) and the v0.1.0 release notes of `open-telemetry/semantic-conventions-genai` (`gh release view`, 2026-11-30). Pharos: D-047, D-048, release-integrity.md, gateway.md, inference.md, and the audit protocol (`pharos_proto::audit`).
 
 ### D-041: Model broker
 

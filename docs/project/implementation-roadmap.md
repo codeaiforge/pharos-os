@@ -749,7 +749,7 @@ Rules for every planned milestone below: nothing moves into the kernel (each com
 
 ### M6.7 — Evidence and observability
 
-- **Objective and scope:** Evidence an auditor can read, anchored outside the system. **Status: Current** (since 2026-11-30): D-040 to be proposed first.
+- **Objective and scope:** Evidence an auditor can read, anchored outside the system. **Status: Current** (since 2026-11-30): D-040 accepted (#346); issues #346–#353.
 - **Deliverables:** Export over OTLP using the OpenTelemetry GenAI semantic conventions at a pinned version (the conventions are still marked Development); the audit chain's signed heads (M5.5) anchored outside the system, target per D-040; a one-page evidence report generated from a real run; content-addressed hashes of prompts and outputs linked to audit records, with no content in the trail.
 - **Prerequisites:** D-040 accepted; M5.5, M6.1.
 - **Acceptance criteria:** Test `evidence`: the report regenerated from exported records matches the trail on Pharos; an outside verifier detects a dropped or rewritten record; no prompt text in any audit record.
@@ -966,7 +966,7 @@ Full entries are in the [decision log](decision-log.md). D-001 to D-003 were acc
 | D-037 | Payload approval and risk routing | M6.4 | **Accepted** (2026-11-27, #322): every byte shown, paged, on `trust`; the approved SHA-256 checked where the bytes leave; approval marked per route; two distinct approvers, neither the requester; no answer denies |
 | D-038 | Identity and organization model | M6.5 | **Accepted** (2026-11-25, #308): records in the store changed only from the trusted path, the first administrator in the image; a name and a passphrase at the console; the owner in the compiled policy entry; roles and tenants as data only; actors resolved from the trail; a directory import planned as a signed file |
 | D-039 | Runtime policy and its language | M6.6 | **Accepted** (2026-11-28, #334): no new language, a signed bundle of manifest-format entries each checked `within` its compiled ceiling; a policy key of its own; strictly increasing versions; every load shown as a diff and applied only on the user's yes |
-| D-040 | Evidence export, observability, and anchoring | M6.7, M6.8 | **Open:** OTLP and the GenAI conventions version, anchoring target, report format, content addressing, privacy |
+| D-040 | Evidence export, observability, and anchoring | M6.7, M6.8 | **Accepted** (2026-11-30, #346): an unprivileged `evidence` service streams records and signed heads through the gateway to an operator's collector off the host, which anchors them; OTLP made outside Pharos, GenAI conventions pinned at v0.1.0; HMAC of prompts and outputs; a one-page Markdown report |
 | D-041 | Model broker | M6.9 | **Open:** provider allow-list, redaction, cost accounting, off-Pharos local inference, fallback, model output as untrusted input |
 | D-042 | Multi-tenant runtime and scale | M6.10 | **Open:** one runtime per tenant, limits, message durability, the SMP decision |
 | D-043 | WASM runtime and WASI-to-capability mapping | M7.5 | **Open:** candidates, determinism, fuel or CPU limits on D-022, trusted-base size |
