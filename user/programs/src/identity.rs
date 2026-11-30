@@ -81,12 +81,20 @@ pub enum Removed {
     Last,
 }
 
+/// Removes `name`'s file, unless it is the last person's. Only records
+/// that [`read`] as people count: a file that does not parse is no one,
+/// and does not let the last person go (M6.5 review F12, #321); it may
+/// itself be removed.
 pub fn remove(f: &mut impl Files, name: &[u8]) -> Result<Removed, StoreFailed> {
     let names = names(f)?;
     if !names.iter().any(|n| n == name) {
         return Ok(Removed::NotFound);
     }
-    if names.len() == 1 {
+    let mut others = 0;
+    for n in names.iter().filter(|n| *n != name) {
+        others += usize::from(read(f, n)?.is_some());
+    }
+    if others == 0 && read(f, name)?.is_some() {
         return Ok(Removed::Last);
     }
     f.delete(&path(name))?;
@@ -333,6 +341,19 @@ mod tests {
             .unwrap();
         f.0.insert(b"people/eve".to_vec(), out[..n].to_vec());
         assert_eq!(read(&mut f, b"eve"), Ok(None));
+    }
+
+    #[test]
+    fn a_file_that_is_no_person_does_not_let_the_last_go() {
+        let mut f = Mem::default();
+        assert_eq!(
+            add(&mut f, &person(b"alice", b"alice's passphrase")),
+            Ok(Added::Done)
+        );
+        f.0.insert(b"people/carol".to_vec(), std::vec![b'x'; 8]);
+        assert_eq!(remove(&mut f, b"alice"), Ok(Removed::Last), "#321");
+        assert_eq!(remove(&mut f, b"carol"), Ok(Removed::Done), "no one");
+        assert_eq!(names(&mut f), Ok(std::vec![b"alice".to_vec()]));
     }
 
     #[test]

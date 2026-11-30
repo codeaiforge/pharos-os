@@ -12,7 +12,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -1870,6 +1870,30 @@ fn store_put(image: &Path, path: &str, file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `identity first` may read a passphrase (M6.5 review F12, #321):
+/// from a terminal only with its echo off (`echo_off` runs `stty -echo`),
+/// else it is refused, never shown; from a pipe or a file, which nothing
+/// echoes, with a note saying so.
+fn passphrase_echo(
+    terminal: bool,
+    echo_off: impl FnOnce() -> bool,
+) -> Result<Option<&'static str>> {
+    if !terminal {
+        return Ok(Some(
+            "standard input is not a terminal: reading the passphrase from it",
+        ));
+    }
+    if echo_off() {
+        Ok(None)
+    } else {
+        Err(
+            "cannot turn the terminal's echo off (`stty -echo` failed), so the passphrase \
+             would be shown; not read. Run it where `stty` works, or pipe the passphrase in"
+                .into(),
+        )
+    }
+}
+
 fn identity_first(name: &str, store: &Path) -> Result<()> {
     let people = store_image::paths(store, b"identity/people/")?;
     if !people.is_empty() {
@@ -1880,13 +1904,20 @@ fn identity_first(name: &str, store: &Path) -> Result<()> {
         ));
     }
     let ask = |prompt: &str| -> Result<Vec<u8>> {
+        let mut echo_off = false;
+        let note = passphrase_echo(io::stdin().is_terminal(), || {
+            echo_off = Command::new("stty")
+                .arg("-echo")
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            echo_off
+        })?;
+        if let Some(note) = note {
+            eprintln!("{note}");
+        }
         eprint!("{prompt}");
         let _ = io::stderr().flush();
-        let echo_off = Command::new("stty")
-            .arg("-echo")
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
         let mut line = String::new();
         let read = io::stdin().read_line(&mut line);
         if echo_off {
@@ -6956,6 +6987,17 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_passphrase_is_never_read_with_the_terminals_echo_on() {
+        // #321: `stty -echo` failed on a terminal: refused, not read.
+        let err = super::passphrase_echo(true, || false).unwrap_err();
+        assert!(err.contains("would be shown"), "{err}");
+        assert_eq!(super::passphrase_echo(true, || true), Ok(None));
+        // A pipe echoes nothing: read, said, and `stty` not run.
+        let note = super::passphrase_echo(false, || panic!("stty on a pipe"));
+        assert!(note.unwrap().unwrap().contains("not a terminal"));
+    }
+
     #[test]
     fn the_test_person_is_seeded_once_and_matches_its_passphrase() {
         // #310: the record trust reads, with the test passphrase.

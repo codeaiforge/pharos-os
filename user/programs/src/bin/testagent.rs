@@ -155,6 +155,14 @@
 //! - `s1` (agent `s1`, the `s1` kernel, #190): scenario S1 driven by the
 //!   S1 model (`pharos_proto::s1`): its turn-1 call goes to `TOOL`
 //!   unchanged, turn 2 gets the file; completes with both turns' text.
+//! - `hold` (agent `worker`, the `policy` kernel, M6.6 review F12): logs
+//!   `holding`, then asks `INFO` until the runtime has one agent, not two
+//!   (version 3 applied, which `spare` is refused under); then 1001 tokens
+//!   ([`over_tokens`]) must not be over its budget, the compiled one it
+//!   started with; completes with `kept`.
+//! - `tokens` (agent `worker`, under version 3, `budget.tokens = 1000`):
+//!   1001 tokens are over its budget, 1000 are not; completes with
+//!   `tokens 1000`.
 
 #![no_std]
 #![no_main]
@@ -1823,6 +1831,52 @@ impl Agent {
         }
     }
 
+    /// Whether a session of `n` tokens ("hello hello", 11, and `n - 11`
+    /// new) is over this attempt's token budget; one that starts is
+    /// cancelled. Any other answer (the test model's context is 64) is
+    /// not over it.
+    fn over_tokens(&self, n: u16) -> bool {
+        let (code, started) = self.generate(n - 11);
+        if started {
+            self.call(&Request::CancelInfer, &mut [0; 256]);
+        }
+        code == status::OVER_LIMIT
+    }
+
+    /// The `policy` kernel's `hold` (M6.6 review F12): an attempt that
+    /// started before a load keeps its limits after it.
+    fn hold(&self) -> u64 {
+        let mut out = [0u8; 256];
+        self.call(&Request::Log { text: b"holding" }, &mut out);
+        let until = uptime() + 18_000_000;
+        loop {
+            let (_, n) = self.call(&Request::Info, &mut out);
+            if pharos_proto::Info::parse(&out[..n]).is_some_and(|i| i.details.first() == Some(&1)) {
+                break;
+            }
+            if uptime() > until {
+                return self.fail(b"no load seen");
+            }
+            sleep(100_000);
+        }
+        if self.over_tokens(1001) {
+            return self.fail(b"a load narrowed a running attempt's tokens");
+        }
+        self.complete(b"kept")
+    }
+
+    /// The `policy` kernel's `tokens` (M6.6 review F12): version 3's
+    /// `budget.tokens`, 1000, is this attempt's budget.
+    fn tokens(&self) -> u64 {
+        if !self.over_tokens(1001) {
+            return self.fail(b"1001 tokens of the policy's 1000 were not refused");
+        }
+        if self.over_tokens(1000) {
+            return self.fail(b"1000 tokens of the policy's 1000 were refused");
+        }
+        self.complete(b"tokens 1000")
+    }
+
     /// The `budgets` kernel's `grouper` (#116): its own budget has no
     /// limit, its group's minute has 30 tokens and 48 bytes.
     fn group_spend(&self) -> u64 {
@@ -2886,6 +2940,8 @@ fn main(_: u64) -> u64 {
         b"rate" => a.rate(),
         b"queue" => a.queue(),
         b"group-spend" => a.group_spend(),
+        b"hold" => a.hold(),
+        b"tokens" => a.tokens(),
         // The `identity` kernel's (#313): runs until the user stops it
         // from the trusted console, at most 50 s.
         b"wait-stop" => {
