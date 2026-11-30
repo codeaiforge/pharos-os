@@ -16,6 +16,17 @@ pub const MAX_INCOMING: usize = 4;
 /// kept, so agents cannot hide a file the host stages.
 pub const MAX_PROPOSED: usize = MAX_INCOMING - 1;
 
+/// The policy bundle's file in `system/incoming` (policy.md), which is
+/// not an image: `update` does not offer it and `propose` does not count
+/// it (M6.6 review F10, #343).
+pub const POLICY: &[u8] = b"policy";
+
+/// Whether the file `name` in `system/incoming` is an image to offer or
+/// count, not the policy bundle.
+pub fn is_image(name: &[u8]) -> bool {
+    name != POLICY
+}
+
 /// An incoming image shown to the user: its file in `system/incoming`,
 /// the SHA-256 it had then (an answer applies only that image), and when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +248,12 @@ mod tests {
             b.add(path, data).unwrap();
         }
         b.build().unwrap()
+    }
+
+    #[test]
+    fn the_policy_bundle_is_not_an_image() {
+        assert!(!is_image(b"policy"));
+        assert!(is_image(b"worker-1") && is_image(b"policy-1") && is_image(b"next"));
     }
 
     #[test]

@@ -62,7 +62,7 @@ The runtime does the checks because it holds the compiled tables, the ceilings; 
 ### Staging
 
 - `cargo xtask store put <IMAGE> <STORE-PATH> <FILE>` puts one file into an existing store image (`store_image::put`, which the tests already use). D-039 called this `store import`; `put` says what it does.
-- The bundle goes at `system/incoming/policy`, which the runtime reads through namespace 9. A compromised runtime could write there too; it gains nothing, as the signature is checked.
+- The bundle goes at `system/incoming/policy`, which the runtime reads through namespace 9. It is not an image: `init`'s `update` does not offer it, and an agent's `propose` does not count it (#343). A compromised runtime could write there too; it gains nothing, as the signature is checked.
 
 ### The dry run and the diff
 

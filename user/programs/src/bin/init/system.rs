@@ -11,7 +11,7 @@ use core::cell::Cell;
 
 use pharos_image::HEADER_LEN;
 use pharos_image::slots::{RECORD_LEN, Record, Slot};
-use pharos_programs::system::{MAX_INCOMING, Refusal, image_config};
+use pharos_programs::system::{MAX_INCOMING, Refusal, image_config, is_image};
 use pharos_proto::store::{self, Request, Status};
 use pharos_services::Service;
 use pharos_services::config::{self, Config};
@@ -213,8 +213,9 @@ impl Slots {
         Ok((fs, version, config))
     }
 
-    /// The first [`MAX_INCOMING`] files in `system/incoming`, names only
-    /// (without the directory); `None` if the store did not answer.
+    /// The first [`MAX_INCOMING`] images in `system/incoming`, names only
+    /// (without the directory), the policy bundle left out (#343); `None`
+    /// if the store did not answer.
     pub fn incoming(&self) -> Option<Vec<Vec<u8>>> {
         let (status, out) = self.call(&Request::List {
             prefix: INCOMING,
@@ -228,7 +229,10 @@ impl Slots {
         for _ in 0..out[1] {
             let len = usize::from(*out.get(at)?);
             let name = out.get(at + 1..at + 1 + len)?;
-            names.push(name.strip_prefix(INCOMING)?.to_vec());
+            let name = name.strip_prefix(INCOMING)?;
+            if is_image(name) {
+                names.push(name.to_vec());
+            }
             at += 1 + len;
         }
         names.truncate(MAX_INCOMING);

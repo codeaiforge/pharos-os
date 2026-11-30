@@ -3354,7 +3354,11 @@ impl Runtime {
         let incoming = self.incoming.as_mut().ok_or(status::INTERNAL)?;
         incoming.health.ready()?;
         let waiting = incoming.list(b"").map_err(|_| status::INTERNAL)?;
-        if waiting.len() >= pharos_programs::system::MAX_PROPOSED {
+        // The policy bundle is not a proposed image (#343).
+        let images = waiting
+            .iter()
+            .filter(|n| pharos_programs::system::is_image(n));
+        if images.count() >= pharos_programs::system::MAX_PROPOSED {
             return Err(status::OVER_LIMIT);
         }
         let agent = limits.entry.name;
