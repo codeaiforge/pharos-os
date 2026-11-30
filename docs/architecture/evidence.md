@@ -3,14 +3,14 @@
 ## 1. Status
 
 - **Design:** **Accepted**: approved by the maintainer on 2026-11-30 (#347), with each open question decided as recommended (section 7). It follows [D-040](../project/decision-log.md#d-040-evidence-export-observability-and-anchoring) (accepted 2026-11-30) and builds on the signed audit head ([release-integrity.md](release-integrity.md), D-047), the offline export (D-048), and the gateway and vault ([gateway.md](gateway.md), D-035).
-- **Implementation:** **planned**. Nothing in this document is built yet.
+- **Implementation:** the batch format (`pharos_proto::evidence`), the collector (`cargo xtask collector serve`), `cargo xtask evidence public`, and the verifier (`cargo xtask evidence verify`) are **implemented** (#349), host-tested. The stream (#348), the HMAC (#350), OTLP and the report (#351), and the `evidence` kernel (#352) are **planned**.
 
 ## 2. Context
 
 What exists at M6.6 (checked at `296455b`):
 
 - **The trail.** `audit` is the only writer of the `audit` namespace: one stream `log/<boot>` per boot, each record chained with SHA-256 by the store (D-017). After each record it appends a 160-byte signed head to `head/<boot>`: magic `PHAROSAH`, boot, record count, chain head, boot measurement, uptime, and an Ed25519 signature with the `AuditAnchor` key (`pharos_image::head`). Its protocol is `APPEND`, `HEAD`, and `ROTATE`; nothing on Pharos reads records back.
-- **The store.** A client's capability is badged with a namespace number and, in bit 16, read-only. `read` copies a byte range of a file or stream into the client's attached buffer, checking each stream record's CRC and chain value.
+- **The store.** A client's capability is badged with a namespace number and, in bit 16, read-only. `read` copies a byte range of a **file** into the client's attached buffer; a stream's records are read only on the host (`Store::records`, which checks each record's CRC and chain value). *Corrected during #349: this line first said `read` serves streams too.*
 - **The export.** Only offline: `cargo xtask store export` checks each stream against its signed head, with the VM stopped. `cargo xtask store audit --key` checks a trail.
 - **The gateway.** It sends HTTPS requests on compiled routes, each naming the clients that may use it (`clients`), with the route's secret injected from the vault. It serves 2 clients; the runtime is client 1. **Each request writes six or seven records** (gateway.md, "Audit"): the gateway's intent and outcome, two vault releases, and the TLS service's connection intent and outcome.
 - **Inference.** The runtime records an `infer` intent before it passes a prompt to the inference service, and the outcome when generation starts; both details are empty. No record holds a prompt or an output.
@@ -38,7 +38,7 @@ The `evidence` service reads records and signed heads from the store, read-only,
 
 - **Started by `init`** after the gateway, unprivileged, with: the console; its endpoint; `init`'s report endpoint; the store, badged for namespace `audit`, **read-only**; the gateway as client 2; and `audit` as client 7 (its own records). Memory: 2 MiB, including a 64 KiB buffer attached to the store and one attached to the gateway.
 - **It holds no other capability:** no `trust`, no runtime, no writable store, no key. A compromised `evidence` can read the trail and send it to the collector, nothing more.
-- **Reading.** It reads `log/<n>` and `head/<n>` with the store's `read`, so `audit` does not change. D-040 item 1 first said "a read-only operation on `audit`"; a read-only store capability does the same with no new code in `audit`, and D-040 was corrected to say so (open question 2).
+- **Reading.** It reads `log/<n>` and `head/<n>` through a new store operation, `records` (#348): a stream's records from number `n` into the attached buffer, each as its length and payload, checked as `Store::records` checks them, on any badge that may read the namespace. `audit` does not change. D-040 item 1 first said "a read-only operation on `audit`"; a read-only store capability does the same with no new code in `audit`, and D-040 was corrected to say so (open question 2).
 - **What it sends.** For each boot, from the oldest `log/<n>` in the store, it sends the records the collector lacks, up to the count of the latest signed head, then that head. Records after the last signed head wait for the next one.
 - **When.** A batch at most once a second, while there are records to send. The latest head, alone, at least every 60 s, so the collector can tell a silent Pharos from an idle one. Records never wait for the collector: the trail is the record, the collector a copy.
 - **Restarts.** It keeps no state. At start it asks the collector what it holds for each boot (the reply to a head-only batch) and resumes from there.
@@ -60,12 +60,12 @@ Six or seven records per request would feed themselves: every batch writes recor
 | --- | --- |
 | 0..160 | The signed head for boot `b` (`pharos_image::head`) |
 | 160..168 | `from`: the number of the first record that follows |
-| 168.. | Records `from` to the head's count, each as the store keeps it (storage.md part 8): length (u32), CRC-32 (u32), chain value (32 bytes), payload |
+| 168.. | Records `from` to the head's count, each as its length (u32) and payload; the collector recomputes each chain value, `SHA-256(prev ‖ payload)`, as the store does |
 
 - The collector refuses with `400` a batch that does not parse, and with `409` a head whose signature does not verify under the device's public key, whose chain value differs from the one the records reach, whose count is below the one it holds for `b`, or whose chain at a count it already holds differs. It keeps nothing from a refused batch.
-- On `200`, it appends the records to `log/<b>` and the head to `head/<b>` in its directory, `<public key>/`, fsyncs, and answers `<b> <count>`, the count it now holds. A head-only batch (`from` = its count) is how `evidence` asks.
-- It checks the bearer token, and keeps a line per batch in `collector.log` (time, boot, from, count, the client's address) for the gap report.
-- It is a host program, `cargo xtask collector serve --dir <DIR> --public <HEX> --token-file <FILE> --cert <PEM> --key <PEM> --listen <ADDR>` (open question 3), on std and the `rustls` already in the tree. The device's public key is the one `cargo xtask` prints from the device key file at enrollment (D-047).
+- On `200`, it appends the records to `log-<b>` and the head to `head-<b>` in its directory, syncs them, and answers `<b> <count>`, the count it now holds. A `409` answers the same, what it holds, so `evidence` asks with a head alone and resends from there. A directory keeps one device: its `PUBLIC` file holds the key, and the collector refuses to open it with another. *As built (#349): one device per directory, not a subdirectory per key.*
+- It checks the bearer token, and keeps a line per request in `collector.log` (the time, then `ok <b> <count>` or `refused <why>`) for the gap report. It serves one connection at a time, TLS 1.3 only, each read and write bounded by 10 s.
+- It is a host program, `cargo xtask collector serve --dir <DIR> --public <HEX> --listen <ADDR> --cert <PEM> --key <PEM> --token-file <FILE>` (open question 3), on std and the `rustls` already in the tree (with its `ring` provider, as `pharos-tls`'s host tests use it). `--public` is what `cargo xtask evidence public --key <device.key>` prints, on the VM's host, at enrollment (D-047); the device key never goes to the collector's machine.
 
 ### Content addressing
 

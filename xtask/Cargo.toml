@@ -19,6 +19,9 @@ pharos-infer = { path = "../crates/pharos-infer" }
 pharos-proto = { path = "../crates/pharos-proto" }
 pharos-services = { path = "../crates/pharos-services" }
 pharos-store = { path = "../crates/pharos-store" }
+# The evidence collector's TLS 1.3 server (evidence.md, #349), host only:
+# already in the tree for pharos-tls's host tests, with the same features.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 # The tiny model's reference output with the same math as user programs
 # (D-016; MIT, no dependencies).
 libm = "0.2.16"

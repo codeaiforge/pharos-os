@@ -18,6 +18,7 @@ extern crate std;
 pub mod agents;
 pub mod audit;
 pub mod bridge;
+pub mod evidence;
 pub mod gateway;
 pub mod http;
 pub mod identity;
