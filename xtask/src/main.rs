@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 mod bench;
 mod bridge;
+mod collector;
 mod console;
 mod echo;
 mod fs_image;
@@ -210,6 +211,20 @@ COMMANDS:
                             Write FILE as STORE-PATH in the existing store IMAGE
                             (policy.md): a signed policy bundle goes at
                             system/incoming/policy.
+    collector serve --dir <DIR> --public <HEX> --listen <ADDR> --cert <PEM> --key <PEM> --token-file <FILE>
+                            Keep one device's audit trail as the evidence
+                            collector (evidence.md, D-040): serves POST
+                            /v1/batch over TLS 1.3 and keeps a batch only if
+                            its head verifies under HEX and its records reach
+                            it. Run it on a machine other than the VM's host.
+    evidence public --key <FILE>
+                            Print a device key's audit public key, for the
+                            collector's --public.
+    evidence verify <EXPORT> <DIR>
+                            Compare an export (store export) with the
+                            collector's copy in DIR: fails on a record
+                            dropped, rewritten, or rolled back; lists records
+                            not yet anchored.
     policy sign <TEXT> <OUT> --version <N> [--key <FILE>]
                             Check the runtime policy TEXT (policy.md, D-039) and
                             write OUT: it with a signed header (magic PHAROSPL).
@@ -369,6 +384,24 @@ enum Task {
     StoreKnowledge {
         image: PathBuf,
     },
+    /// The evidence collector (evidence.md, #349).
+    CollectorServe {
+        dir: PathBuf,
+        public: [u8; 32],
+        listen: String,
+        cert: PathBuf,
+        key: PathBuf,
+        token: PathBuf,
+    },
+    /// A device key's audit public key, for the collector.
+    EvidencePublic {
+        key: PathBuf,
+    },
+    /// An export against the collector's copy.
+    EvidenceVerify {
+        export: PathBuf,
+        dir: PathBuf,
+    },
     BenchIpc {
         runs: u32,
     },
@@ -426,6 +459,60 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
                 key,
             });
         }
+        Some("collector") => {
+            let usage = "collector needs 'serve --dir <DIR> --public <HEX> --listen <ADDR> \
+                         --cert <PEM> --key <PEM> --token-file <FILE>'";
+            if args.next().as_deref() != Some("serve") {
+                return Err(usage.into());
+            }
+            let mut options: [(&str, Option<String>); 6] = [
+                ("--dir", None),
+                ("--public", None),
+                ("--listen", None),
+                ("--cert", None),
+                ("--key", None),
+                ("--token-file", None),
+            ];
+            while let Some(name) = args.next() {
+                let slot = options
+                    .iter_mut()
+                    .find(|(n, v)| *n == name && v.is_none())
+                    .ok_or(format!("unexpected argument '{name}'; {usage}"))?;
+                slot.1 = Some(args.next().ok_or(format!("{name} needs a value"))?);
+            }
+            let [dir, public, listen, cert, key, token] = options.map(|(_, v)| v);
+            let public = public.ok_or(usage)?;
+            Task::CollectorServe {
+                dir: PathBuf::from(dir.ok_or(usage)?),
+                public: sign::parse_seed(&public)
+                    .ok_or(format!("--public must be 64 hex digits, got '{public}'"))?,
+                listen: listen.ok_or(usage)?,
+                cert: PathBuf::from(cert.ok_or(usage)?),
+                key: PathBuf::from(key.ok_or(usage)?),
+                token: PathBuf::from(token.ok_or(usage)?),
+            }
+        }
+        Some("evidence") => match (
+            args.next().as_deref(),
+            args.next(),
+            args.next(),
+            args.next(),
+        ) {
+            (Some("public"), Some(flag), Some(key), None) if flag == "--key" => {
+                Task::EvidencePublic {
+                    key: PathBuf::from(key),
+                }
+            }
+            (Some("verify"), Some(export), Some(dir), None) => Task::EvidenceVerify {
+                export: PathBuf::from(export),
+                dir: PathBuf::from(dir),
+            },
+            _ => {
+                return Err(
+                    "evidence needs 'public --key <FILE>' or 'verify <EXPORT> <DIR>'".to_owned(),
+                );
+            }
+        },
         Some("policy") => {
             if args.next().as_deref() != Some("sign") {
                 return Err("policy needs 'sign <TEXT> <OUT> --version <N> [--key <FILE>]'".into());
@@ -6338,6 +6425,46 @@ fn main() -> ExitCode {
                 Task::StoreBuild { dir, image, blocks } => store_image::build(&dir, &image, blocks),
                 Task::StoreLs { image } => store_image::ls(&image),
                 Task::StorePut { image, path, file } => store_put(&image, &path, &file),
+                Task::CollectorServe {
+                    dir,
+                    public,
+                    listen,
+                    cert,
+                    key,
+                    token,
+                } => {
+                    let token = fs::read_to_string(&token)
+                        .map_err(|e| format!("cannot read the token {}: {e}", token.display()))?;
+                    let token = token.trim();
+                    if token.is_empty() {
+                        return Err("the token file is empty".into());
+                    }
+                    collector::Collector::open(&dir, public)
+                        .and_then(|c| collector::serve(c, &listen, &cert, &key, token))
+                }
+                Task::EvidencePublic { key } => {
+                    let public = sign::anchor_public(&sign::read_device_key(&key)?);
+                    println!("{}", sign::hex(&public));
+                    Ok(())
+                }
+                Task::EvidenceVerify { export, dir } => {
+                    let f = collector::verify(&export, &dir)?;
+                    for n in &f.notes {
+                        println!("note: {n}");
+                    }
+                    for p in &f.problems {
+                        println!("problem: {p}");
+                    }
+                    if f.problems.is_empty() {
+                        println!("The export matches every record the collector anchored.");
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "{} problems: the trail differs from its anchored copy",
+                            f.problems.len()
+                        ))
+                    }
+                }
                 Task::PolicySign {
                     text,
                     out,
