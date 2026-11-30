@@ -61,6 +61,35 @@ pub fn plan<'a>(held: u64, records: &[u8], heads: &'a [u8]) -> Option<(&'a [u8],
     Some((head, bytes, count))
 }
 
+/// Where a window of heads lies against the counts `(lo, hi]` wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    /// It holds a head in range.
+    Found,
+    /// Its heads are all past `hi`, or it is empty (past the stream's
+    /// end): look at earlier heads.
+    Earlier,
+    /// Its heads are all at or before `lo`: look at later heads.
+    Later,
+    /// It has heads on both sides of the range and none in it: no head
+    /// names a count in range.
+    Gap,
+}
+
+/// Heads' counts only grow, but a head is missing for a record the store
+/// had no room to sign, so a head's index can be below its count less one
+/// (M6.7 review G1, G2): the window is searched, not computed.
+pub fn window(heads: &[u8], lo: u64, hi: u64) -> Window {
+    let counts: Vec<u64> = framed(heads).filter_map(|(_, h)| head_count(h)).collect();
+    match (counts.first(), counts.last()) {
+        _ if counts.iter().any(|&c| c > lo && c <= hi) => Window::Found,
+        (Some(&first), _) if first > hi => Window::Earlier,
+        (_, Some(&last)) if last <= lo => Window::Later,
+        (Some(_), _) => Window::Gap,
+        _ => Window::Earlier,
+    }
+}
+
 /// The head among `heads` that names exactly `count` records: what to send
 /// alone, to ask the collector what it holds or to say Pharos is alive.
 pub fn head_at(heads: &[u8], count: u64) -> Option<&[u8]> {
@@ -129,6 +158,17 @@ mod tests {
             None,
             "not a head"
         );
+    }
+
+    #[test]
+    fn a_window_is_searched_past_missing_heads() {
+        // Heads for 2, 3, then none for 4 to 6 (a full store), then 7, 8.
+        let all = [head(2), head(3), head(7), head(8)];
+        assert_eq!(window(&frame(&all[..2]), 6, 8), Window::Later);
+        assert_eq!(window(&frame(&all[2..]), 2, 3), Window::Earlier);
+        assert_eq!(window(&frame(&all[1..3]), 3, 7), Window::Found);
+        assert_eq!(window(&[], 3, 7), Window::Earlier, "past the end");
+        assert_eq!(window(&frame(&all), 4, 6), Window::Gap, "none in range");
     }
 
     #[test]

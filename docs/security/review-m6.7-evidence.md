@@ -29,9 +29,9 @@
   - the report or OTLP misstates the trail;
   - the spawn limit breaks a kernel bound.
 - **Dates:** 2026-11-30, milestone M6.7. Code under review: `main` at `4b6bb73` (#346–#352).
-- **Status:** **awaiting the independent review and the maintainer's sign-off** (the M6.7 gate, #353).
+- **Status:** **awaiting the maintainer's sign-off** (the M6.7 gate, #353).
   - CI: `evidence` passed on `main` at `4b6bb73` (run 46420221330, 36.6 s). The throwaway branch `m6.7-gate-negative` (`2428af9`), where `evidence` leaves a record out of each batch, failed CI (run 46432372444): `evidence` failed with "the collector holds 0 records of boot 1; 30 came before it stopped", and every other job passed.
-  - Fixed: F1, F2, F3, F4 (in part), F5, F6, F8, I1, and I2.
+  - Fixed: F1, F2, F3, F4 (in part), F5, F6, F8, I1, I2, and Gemini's G1–G3.
   - Documented: F7 and I4.
   - Filed: #354 (F4's rate limit), #355 (F9), and #356 (I3).
 
@@ -40,6 +40,7 @@
 | Reviewer | Family | Independence |
 | --- | --- | --- |
 | Claude (a separate agent, Claude Code). It could read the code and run host tests. It could not edit the repository or boot QEMU, and it was not given the CHANGELOG, the roadmap, or earlier reviews | Same family as the authoring model | **Not independent**: it saw only the code, the design, and the method. It reviewed `4b6bb73` |
+| gemini-3.8-flash (GitHub Copilot CLI, read-only: shell, write, and URL tools denied; approved by the maintainer for M6.7) | Different family (Google) | **Independent of the authoring model**, as M5.4's minimum asks. It had the same scope, threat model, and method, was not given the CHANGELOG, the roadmap, or earlier reviews, and reviewed `50dee14`, after the Claude reviewer's fixes |
 
 The reviewer worked from one written method:
 
@@ -51,7 +52,7 @@ The reviewer worked from one written method:
 6. limits, timeouts, and whether every failure fails closed;
 7. the privacy of the HMAC and of the exports.
 
-Each finding had to quote code with `file:line` and give a trigger. The main session (Claude Code, which wrote the code) checked each finding against the code before fixing or filing it. The reviewer rated F1 and F2 High, F3–F5 Medium, F6–F9 Low, and I1–I4 Info.
+Each finding had to quote code with `file:line` and give a trigger. The main session (Claude Code, which wrote the code) checked each finding against the code before fixing or filing it. The Claude reviewer rated F1 and F2 High, F3–F5 Medium, F6–F9 Low, and I1–I4 Info. Gemini found three more, G1 (High), G2 (Medium), and G3 (Low), all in the `evidence` service's code the Claude fixes had touched or kept, and found the rest of what it checked sound, the same properties as below.
 
 ## Findings fixed
 
@@ -66,6 +67,9 @@ Each finding had to quote code with `file:line` and give a trigger. The main ses
 | F8 | Low | **The report's gap check could overflow on a clock step back; unauthenticated requests filled `collector.log` and the report** | `saturating_sub`; requests that do not authenticate are not logged. Host test |
 | I1 | Info | **Boot names parsed loosely** (`07`, `+7`) | Digits only, no leading zero, in the collector, `verify`, the runner, and `evidence`. Host test |
 | I2 | Info | **`PUBLIC` was rewritten on any read error** | Written only when absent; any other error refuses |
+| G1 | High (proposed Medium here: it stalls until enough records accumulate, not for good) | **After a head the store had no room for, `evidence` read heads from the wrong index.** It read from index `held`, assuming head `i` names `i + 1` records; with heads missing, the head it needed sat below that, so a boot stalled while fewer new records than missing heads were waiting | `heads_in` searches for a window holding a head in range: from the highest index the head can have, a window at a time, at most 8, stopping at a gap (`pharos_programs::evidence::window`, host-tested). The `evidence` kernel passes |
+| G2 | Medium | **`alive` made the same assumption,** so heartbeats stopped once heads were missing | `alive` uses `heads_in` too |
+| G3 | Low | **A recovery before `ok` could be recorded cleared `failing` and never recorded `ok`,** leaving a `failing` with no end in the trail | The recovery is held and recorded as `ok` once one may be |
 
 ## Documented, not changed
 
@@ -95,6 +99,6 @@ Each finding had to quote code with `file:line` and give a trigger. The main ses
 
 - On the fixes, locally, 2026-11-30:
   - `scripts/check.sh` passed. Its Rust 1.91 minimum-version check was skipped because that toolchain is not installed.
-  - QEMU kernels: `evidence` (32.6 s) and `audit` passed.
+  - QEMU kernels: `evidence` (32.6 s) and `audit` passed; on G1–G3, `evidence` (32.9 s).
   - New host tests: a collector copy changed after it was taken, a connection past its deadline, strict boot numbers, and logging only authenticated requests.
 - The reviewer ran these host tests on `4b6bb73`, and all passed: `xtask` collector (6) and evidence (3), `pharos-proto` evidence (5), `pharos-programs` evidence (7), and `pharos-services` (20).
