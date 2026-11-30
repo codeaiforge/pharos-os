@@ -6,7 +6,26 @@
 //! exactly at its head's count, so [`plan`] picks the last head that
 //! falls within the records read, and the records up to it.
 
+use alloc::vec::Vec;
 use pharos_proto::evidence::HEAD;
+
+/// The HMAC bytes an `infer` record carries (evidence.md, #350).
+pub const HASHED: usize = 16;
+
+/// `<tag><32 hex>`: the first [`HASHED`] bytes of HMAC-SHA256 of `bytes`
+/// under the `EvidenceHash` key, for an `infer` record's detail. Someone
+/// with the content and the key checks it (`cargo xtask evidence hash`);
+/// someone with only the trail cannot confirm a guess.
+pub fn hashed(tag: u8, key: &[u8; 32], bytes: &[u8]) -> Vec<u8> {
+    let mac = pharos_crypto::hmac(key, &[bytes]);
+    let mut out = Vec::with_capacity(1 + 2 * HASHED);
+    out.push(tag);
+    for b in &mac[..HASHED] {
+        out.push(b"0123456789abcdef"[usize::from(b >> 4)]);
+        out.push(b"0123456789abcdef"[usize::from(b & 15)]);
+    }
+    out
+}
 
 /// Each framed item in `bytes`: its offset after the length, and its
 /// payload. Stops at the first malformed one.
@@ -117,6 +136,17 @@ mod tests {
         let heads = frame(&[head(4), head(5)]);
         assert_eq!(head_at(&heads, 5).and_then(head_count), Some(5));
         assert_eq!(head_at(&heads, 6), None);
+    }
+
+    #[test]
+    fn a_hash_is_the_hmacs_first_16_bytes() {
+        // RFC 4231 test case 2: key "Jefe", "what do ya want for nothing?".
+        let mut key = [0u8; 32];
+        key[..4].copy_from_slice(b"Jefe");
+        let d = hashed(b'p', &key, b"what do ya want for nothing?");
+        assert_eq!(&d[..], b"p5bdcc146bf60754e6a042426089575c7");
+        assert_eq!(d.len(), 1 + 2 * HASHED);
+        assert_ne!(hashed(b'p', &key, b"what do ya want for nothing!"), d);
     }
 
     #[test]

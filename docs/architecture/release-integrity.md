@@ -49,6 +49,7 @@ The secret itself never leaves the kernel. The kernel derives one 32-byte key pe
 | --- | --- | --- | --- |
 | `AuditAnchor` | `pharos audit anchor v1` | `audit` | the Ed25519 seed that signs the head |
 | `SlotRecord` | `pharos slot record v1` | `init` | the HMAC key of the slot record |
+| `EvidenceHash` | `pharos evidence v1` | the agent runtime | the HMACs of prompts and outputs in `infer` records (#350, [evidence.md](evidence.md)); `init` gets it last, after the secrets file, and passes it as the runtime's handle 13 (`Object::EvidenceHash`, only to the runtime's entry) |
 
 **How a derived key reaches only `audit` and `init`:** the kernel does not know which process is `audit` (processes have no name). So the key is a capability, `Object::Key(Purpose)`, passed the same way every other authority is:
 - the kernel gives `init` one `Key` capability per purpose at boot, with `init`'s other boot capabilities;

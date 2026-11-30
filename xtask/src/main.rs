@@ -220,6 +220,12 @@ COMMANDS:
     evidence public --key <FILE>
                             Print a device key's audit public key, for the
                             collector's --public.
+    evidence hash --key <FILE> <CONTENT>
+                            Print the 32 hex digits an infer record carries for
+                            CONTENT, a prompt or output someone disclosed: the
+                            first 16 bytes of its HMAC-SHA256 under the device
+                            key's EvidenceHash key (p<hex> for a prompt, o<hex>
+                            for an output).
     evidence verify <EXPORT> <DIR>
                             Compare an export (store export) with the
                             collector's copy in DIR: fails on a record
@@ -397,6 +403,11 @@ enum Task {
     EvidencePublic {
         key: PathBuf,
     },
+    /// A file's HMAC as an `infer` record carries it (#350).
+    EvidenceHash {
+        key: PathBuf,
+        file: PathBuf,
+    },
     /// An export against the collector's copy.
     EvidenceVerify {
         export: PathBuf,
@@ -503,13 +514,21 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
                     key: PathBuf::from(key),
                 }
             }
+            (Some("hash"), Some(flag), Some(key), Some(file)) if flag == "--key" => {
+                Task::EvidenceHash {
+                    key: PathBuf::from(key),
+                    file: PathBuf::from(file),
+                }
+            }
             (Some("verify"), Some(export), Some(dir), None) => Task::EvidenceVerify {
                 export: PathBuf::from(export),
                 dir: PathBuf::from(dir),
             },
             _ => {
                 return Err(
-                    "evidence needs 'public --key <FILE>' or 'verify <EXPORT> <DIR>'".to_owned(),
+                    "evidence needs 'public --key <FILE>', 'hash --key <FILE> <CONTENT>', \
+                     or 'verify <EXPORT> <DIR>'"
+                        .to_owned(),
                 );
             }
         },
@@ -6446,6 +6465,15 @@ fn main() -> ExitCode {
                 Task::EvidencePublic { key } => {
                     let public = sign::anchor_public(&sign::read_device_key(&key)?);
                     println!("{}", sign::hex(&public));
+                    Ok(())
+                }
+                Task::EvidenceHash { key, file } => {
+                    let bytes = fs::read(&file)
+                        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+                    println!(
+                        "{}",
+                        collector::hashed(&sign::read_device_key(&key)?, &bytes)
+                    );
                     Ok(())
                 }
                 Task::EvidenceVerify { export, dir } => {

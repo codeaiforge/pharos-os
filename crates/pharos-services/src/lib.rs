@@ -40,7 +40,7 @@ pub mod rights {
 use rights::*;
 
 /// Most capabilities one `spawn` passes (the kernel's `MAX_SPAWN_CAPS`).
-pub const MAX_CAPS: usize = 12;
+pub const MAX_CAPS: usize = 16;
 /// Most entries in a table (one notification bit each).
 pub const MAX_SERVICES: usize = 32;
 
@@ -145,6 +145,9 @@ pub enum Object {
     /// The host's secrets file (D-035, gateway.md): `READ` only, and only
     /// for the `vault` entry.
     Secrets,
+    /// The `EvidenceHash` key (evidence.md, #350): `READ` only, and only
+    /// for the agent runtime, which keys the HMACs of prompts and outputs.
+    EvidenceHash,
 }
 
 /// A route (D-035, gateway.md): the one request shape the gateway sends to
@@ -358,8 +361,9 @@ pub enum Broken {
     /// Rights that do not fit the object: device rights only on devices,
     /// `READ` only on the root, `WRITE` only on the console.
     Rights,
-    /// The `AuditAnchor` key given to an entry other than `audit`, or the
-    /// secrets file to one other than `vault`.
+    /// The `AuditAnchor` key given to an entry other than `audit`, the
+    /// secrets file to one other than `vault`, or the `EvidenceHash` key to
+    /// one other than the agent runtime.
     Key,
     /// A device given twice.
     SameDevice,
@@ -602,12 +606,15 @@ pub fn check(table: &[Service]) -> Result<(), (usize, Broken)> {
                 Object::Root => g.rights == READ,
                 Object::Device(..) | Object::Arrived(_) => g.rights == DEVICE,
                 Object::Endpoint(_) => g.rights & !(SEND | RECEIVE | GRANT) == 0 && g.rights != 0,
-                Object::AuditAnchor | Object::Secrets => g.rights == READ,
+                Object::AuditAnchor | Object::Secrets | Object::EvidenceHash => g.rights == READ,
             };
             if g.object == Object::AuditAnchor && s.name != "audit" {
                 return fail(Broken::Key);
             }
             if g.object == Object::Secrets && s.name != "vault" {
+                return fail(Broken::Key);
+            }
+            if g.object == Object::EvidenceHash && !s.is_runtime() {
                 return fail(Broken::Key);
             }
             if !fits {
@@ -1117,7 +1124,7 @@ mod tests {
                 Broken::Key,
             ),
             // Thirteen capabilities.
-            (3, &[CONSOLE; 13], Broken::TooMany),
+            (3, &[CONSOLE; 17], Broken::TooMany),
         ];
         for (i, caps, broken) in CASES {
             let t = with(BOOT, i, caps);

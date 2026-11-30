@@ -91,6 +91,13 @@ fn run(t: &mut TestRun) {
         "neither is the secret",
         audit != Some(TEST_KEY) && slot != Some(TEST_KEY),
     );
+    let evidence = key::derived(Purpose::EvidenceHash);
+    t.check(
+        "EvidenceHash is derived from it with its own label (#350)",
+        evidence == Some(pharos_crypto::derive(&TEST_KEY, b"pharos evidence v1"))
+            && evidence != audit
+            && evidence != slot,
+    );
 
     let Ok(programs) = fs::mount("programs") else {
         t.check("programs image mounts", false);
@@ -106,15 +113,20 @@ fn run(t: &mut TestRun) {
         .collect();
     t.check(
         "init gets the AuditAnchor key (READ | GRANT), the SlotRecord key (READ), \
-         then the secrets file (READ | GRANT, D-035), last",
+         the secrets file (READ | GRANT, D-035), then the EvidenceHash key (READ | GRANT, #350), last",
         keys == [
             (Purpose::AuditAnchor, READ | GRANT),
             (Purpose::SlotRecord, READ),
+            (Purpose::EvidenceHash, READ | GRANT),
         ] && matches!(
-            caps[caps.len() - 3].object(),
+            caps[caps.len() - 4].object(),
             Object::Key(Purpose::AuditAnchor)
-        ) && matches!(caps[caps.len() - 1].object(), Object::Secrets)
-            && caps[caps.len() - 1].rights() == READ | GRANT,
+        ) && matches!(caps[caps.len() - 2].object(), Object::Secrets)
+            && caps[caps.len() - 2].rights() == READ | GRANT
+            && matches!(
+                caps[caps.len() - 1].object(),
+                Object::Key(Purpose::EvidenceHash)
+            ),
     );
 
     let caps = vec![

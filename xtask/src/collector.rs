@@ -351,6 +351,14 @@ fn read_request(stream: &mut impl Read) -> Option<Vec<u8>> {
     }
 }
 
+/// The 32 hex digits an `infer` record carries for `content` (#350): the
+/// first 16 bytes of HMAC-SHA256 under the `EvidenceHash` key derived
+/// from `device_key` with the kernel's label.
+pub fn hashed(device_key: &[u8; 32], content: &[u8]) -> String {
+    let key = pharos_crypto::derive(device_key, b"pharos evidence v1");
+    crate::sign::hex(&pharos_crypto::hmac(&key, &[content])[..16])
+}
+
 /// What `verify` found: problems fail the check, notes do not.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Findings {
@@ -586,6 +594,19 @@ mod tests {
         more.extend_from_slice(b"trailing");
         assert_eq!(read_request(&mut &r[..]), Some(r.clone()));
         assert!(read_request(&mut &more[..]).is_some());
+    }
+
+    #[test]
+    fn a_hash_is_keyed_by_the_device() {
+        let a = hashed(&[3; 32], b"prompt");
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, hashed(&[4; 32], b"prompt"), "another device");
+        assert_ne!(a, hashed(&[3; 32], b"prompt!"));
+        let key = pharos_crypto::derive(&[3; 32], b"pharos evidence v1");
+        assert_eq!(
+            a,
+            crate::sign::hex(&pharos_crypto::hmac(&key, &[b"prompt"])[..16])
+        );
     }
 
     #[test]

@@ -754,8 +754,9 @@ pub const INIT_DEVICES: [(u16, u16); 4] = [
 /// `devices` is true, then the hotplug object (`HOTPLUG`, M4.4) when
 /// `devices` is true, and last, once the device secret was read (D-047),
 /// the `AuditAnchor` key (`READ | GRANT`, for `audit`), the
-/// `SlotRecord` key (`READ`, `init`'s own), and the secrets file
-/// (`READ | GRANT`, for the vault, D-035; empty without one).
+/// `SlotRecord` key (`READ`, `init`'s own), the secrets file
+/// (`READ | GRANT`, for the vault, D-035; empty without one), and the
+/// `EvidenceHash` key (`READ | GRANT`, for the runtime, #350).
 #[cfg(target_os = "none")]
 pub fn init_capabilities(
     fs: Arc<crate::fs::Fs>,
@@ -790,6 +791,10 @@ pub fn init_capabilities(
         ));
         caps.push(Capability::new(Object::Key(Purpose::SlotRecord), READ));
         caps.push(Capability::new(Object::Secrets, READ | GRANT));
+        caps.push(Capability::new(
+            Object::Key(Purpose::EvidenceHash),
+            READ | GRANT,
+        ));
     }
     caps
 }
