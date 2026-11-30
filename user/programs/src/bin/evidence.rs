@@ -1,0 +1,434 @@
+//! The `evidence` service (evidence.md, D-040, #348): sends the audit
+//! trail, record by record, with its signed heads, to the collector the
+//! operator runs off the host, while Pharos runs. The trail is the record
+//! and the collector a copy: nothing here ever holds up an append.
+//!
+//! Handles: 1 the console, 2 `init`'s report endpoint, 3 the store badged
+//! for namespace `audit`, read-only, 4 the gateway as client 2, 5 `SEND` on
+//! the audit service as client 7. Nothing else: it cannot write the trail
+//! or reach a destination but the collector's route, `evidence`, which is
+//! quiet (gateway.md): a batch that succeeds is not recorded, or each
+//! would be a record to send.
+//!
+//! Each second, for each boot in the store (`log/<b>`, oldest first), it
+//! asks the collector what it holds (a head alone), then sends the
+//! records it lacks up to a head ([`pharos_programs::evidence::plan`]),
+//! one batch a second at most. With nothing new, the latest head alone at
+//! least every 60 s. It keeps no state: a restart asks again. It records
+//! `started`, `failing <what>` at the first failure, and `ok <boot>
+//! <count>` at the first batch taken after; while the collector takes
+//! none it reports the seconds to `init` once a minute, for `trust`.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+use pharos_programs::evidence::{head_at, head_count, plan};
+use pharos_proto::audit::{self, Entry, Kind, action, outcome};
+use pharos_proto::evidence::{self as batch, HEAD, MAX_BODY, RECORDS, parse_answer, silent_report};
+use pharos_proto::gateway::{self, Answered, Request as GatewayRequest};
+use pharos_proto::status;
+use pharos_proto::store::{self, Request as StoreRequest, Status as StoreStatus};
+use pharos_user::rights::{READ, WRITE};
+use pharos_user::{
+    Handle, Mapped, Received, call_timeout, debug_write, delete, endpoint_create, mem_map,
+    mem_share, send, sleep, try_send, uptime,
+};
+
+pharos_user::entry!(main);
+
+const CONSOLE: Handle = 1;
+const REPORT: Handle = 2;
+const STORE: Handle = 3;
+const GATEWAY: Handle = 4;
+const AUDIT: Handle = 5;
+
+const ROUTE: &[u8] = b"evidence";
+const PATH: &[u8] = b"/v1/batch";
+const STORE_US: u64 = 10_000_000;
+const AUDIT_US: u64 = 2_000_000;
+const TICK_US: u64 = 1_000_000;
+/// The latest head alone at least this often, so the collector can tell
+/// a silent Pharos from an idle one.
+const ALIVE_US: u64 = 60_000_000;
+/// How often `trust` hears that the collector takes nothing.
+const SILENT_US: u64 = 60_000_000;
+/// The store buffer: records first, then heads.
+const BUFFER: usize = 64 * 1024;
+const RECORD_ROOM: usize = MAX_BODY - RECORDS;
+const HEAD_ROOM: usize = BUFFER - RECORD_ROOM;
+/// Heads that fit in [`HEAD_ROOM`], each framed.
+const HEADS: u64 = (HEAD_ROOM / (4 + HEAD)) as u64;
+
+fn say(msg: &[u8]) {
+    let _ = debug_write(CONSOLE, msg);
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap_or_default())
+}
+
+fn number(out: &mut Vec<u8>, n: u64) {
+    let mut d = [0u8; 20];
+    let mut i = d.len();
+    let mut n = n;
+    loop {
+        i -= 1;
+        d[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&d[i..]);
+}
+
+/// Why a batch was not taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// The gateway's status (and detail).
+    Gateway(u8, u8),
+    /// The collector's HTTP status.
+    Http(u16),
+    /// An answer that is not `<boot> <count>` for this boot.
+    Answer,
+}
+
+struct Evidence {
+    reply: Handle,
+    store: Mapped,
+    gateway: Mapped,
+    /// What the collector holds, by boot, as it last said.
+    held: BTreeMap<u32, u64>,
+    /// The last batch taken; 0 until one is.
+    last_ok: u64,
+    /// When the last batch went, taken or not.
+    last_sent: u64,
+    failing: Option<Failure>,
+    last_silent: u64,
+}
+
+impl Evidence {
+    fn store_call(&self, req: &StoreRequest<'_>, out: &mut [u8; 256]) -> Option<StoreStatus> {
+        let mut msg = [0u8; 128];
+        let n = store::encode(req, &mut msg)?;
+        match call_timeout(STORE, &msg[..n], self.reply, out, STORE_US) {
+            Ok(Received::Message { len, cap, .. }) if len >= 1 => {
+                if cap != 0 {
+                    let _ = delete(cap);
+                }
+                Some(StoreStatus::from_code(out[0]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Records `from` on of `path` into the store buffer at `at`, within
+    /// `len` bytes: the bytes, framed.
+    fn records(&self, path: &[u8], from: u64, at: usize, len: usize) -> Option<Vec<u8>> {
+        let mut out = [0u8; 256];
+        let req = StoreRequest::Records {
+            path,
+            from,
+            len: len as u64,
+            at: at as u64,
+        };
+        if self.store_call(&req, &mut out)? != StoreStatus::Ok {
+            return None;
+        }
+        let mut bytes = alloc::vec![0u8; u64_at(&out, 9) as usize];
+        self.store.read_bytes(at, &mut bytes);
+        Some(bytes)
+    }
+
+    /// The boots with a stream, oldest first.
+    fn boots(&self) -> Vec<u32> {
+        let mut boots = Vec::new();
+        let mut start = 0u32;
+        loop {
+            let mut out = [0u8; 256];
+            let req = StoreRequest::List {
+                prefix: b"log/",
+                start,
+            };
+            if self.store_call(&req, &mut out) != Some(StoreStatus::Ok) {
+                break;
+            }
+            let (count, more) = (out[1], out[2]);
+            let mut at = 3;
+            for _ in 0..count {
+                let n = usize::from(out[at]);
+                let name = &out[at + 1..at + 1 + n];
+                at += 1 + n;
+                let boot = name
+                    .strip_prefix(b"log/")
+                    .and_then(|b| core::str::from_utf8(b).ok())
+                    .and_then(|b| b.parse::<u32>().ok());
+                boots.extend(boot);
+            }
+            start += u32::from(count);
+            if more == 0 || count == 0 {
+                break;
+            }
+        }
+        boots.sort_unstable();
+        boots
+    }
+
+    /// Posts a batch: `head`, `from`, and framed `records`. What the
+    /// collector holds for the head's boot, or why not.
+    fn post(&self, head: &[u8], from: u64, records: &[u8]) -> Result<(u32, u64), Failure> {
+        let mut body = alloc::vec![0u8; RECORDS + records.len()];
+        let Some(head) = <&[u8; HEAD]>::try_from(head).ok() else {
+            return Err(Failure::Answer);
+        };
+        batch::start(&mut body, head, from).ok_or(Failure::Answer)?;
+        body[RECORDS..].copy_from_slice(records);
+        self.gateway.write_bytes(0, PATH);
+        self.gateway.write_bytes(PATH.len(), &body);
+        let req = GatewayRequest::Request {
+            route: ROUTE,
+            path_len: PATH.len() as u16,
+            body_len: body.len() as u32,
+        };
+        let mut msg = [0u8; 64];
+        let n = gateway::encode(&req, &mut msg).ok_or(Failure::Answer)?;
+        let mut out = [0u8; 64];
+        let a = match call_timeout(GATEWAY, &msg[..n], self.reply, &mut out, gateway::WAIT_US) {
+            Ok(Received::Message { len, cap, .. }) => {
+                if cap != 0 {
+                    let _ = delete(cap);
+                }
+                Answered::parse(&out[..len.min(out.len())])
+            }
+            _ => None,
+        };
+        let a = a.ok_or(Failure::Gateway(status::INTERNAL, 0))?;
+        if a.status != gateway::OK {
+            return Err(Failure::Gateway(a.status, a.detail));
+        }
+        if a.http != 200 && a.http != 409 {
+            return Err(Failure::Http(a.http));
+        }
+        let len = (a.answer_len as usize).min(batch::MAX_ANSWER);
+        let mut answer = alloc::vec![0u8; len];
+        self.gateway
+            .read_bytes(usize::from(a.type_len), &mut answer);
+        let boot = u32::from_le_bytes(head[12..16].try_into().unwrap_or_default());
+        match parse_answer(&answer) {
+            Some((b, count)) if b == boot => Ok((b, count)),
+            _ => Err(Failure::Answer),
+        }
+    }
+
+    /// Sends what the collector lacks of `boot`, one batch at most; true
+    /// if a batch went.
+    fn sync(&mut self, boot: u32) -> Result<bool, Failure> {
+        let mut log = Vec::from(&b"log/"[..]);
+        number(&mut log, boot.into());
+        let mut heads = Vec::from(&b"head/"[..]);
+        number(&mut heads, boot.into());
+        let mut out = [0u8; 256];
+        if self.store_call(&StoreRequest::Stat { path: &heads }, &mut out) != Some(StoreStatus::Ok)
+        {
+            return Ok(false);
+        }
+        let n_heads = u64_at(&out, 10);
+        let Some(latest) = n_heads
+            .checked_sub(1)
+            .and_then(|last| self.records(&heads, last, RECORD_ROOM, HEAD_ROOM))
+        else {
+            return Ok(false);
+        };
+        let Some((_, latest)) = pharos_programs::evidence::framed(&latest).last() else {
+            return Ok(false);
+        };
+        let latest = latest.to_vec();
+        let Some(newest) = head_count(&latest) else {
+            return Ok(false);
+        };
+        let held = match self.held.get(&boot) {
+            Some(&h) => h,
+            None => {
+                let (_, h) = self.post(&latest, newest, &[])?;
+                self.held.insert(boot, h);
+                return Ok(true);
+            }
+        };
+        if held >= newest {
+            return Ok(false);
+        }
+        let records = self
+            .records(&log, held, 0, RECORD_ROOM)
+            .ok_or(Failure::Answer)?;
+        let read = pharos_programs::evidence::framed(&records).count() as u64;
+        let first = (held + read).saturating_sub(HEADS).max(held);
+        let heads = self
+            .records(&heads, first, RECORD_ROOM, HEAD_ROOM)
+            .ok_or(Failure::Answer)?;
+        let Some((head, bytes, _)) = plan(held, &records, &heads) else {
+            return Ok(false);
+        };
+        let (_, h) = self.post(head, held, &records[..bytes])?;
+        self.held.insert(boot, h);
+        Ok(true)
+    }
+
+    /// The latest boot's head for what the collector holds, alone: says
+    /// Pharos is alive.
+    fn alive(&mut self, boot: u32) -> Result<(), Failure> {
+        let held = self.held.get(&boot).copied().unwrap_or(0);
+        let Some(index) = held.checked_sub(1) else {
+            return Ok(());
+        };
+        let mut heads = Vec::from(&b"head/"[..]);
+        number(&mut heads, boot.into());
+        let first = index.saturating_sub(HEADS - 1);
+        let bytes = self
+            .records(&heads, first, RECORD_ROOM, HEAD_ROOM)
+            .ok_or(Failure::Answer)?;
+        let Some(head) = head_at(&bytes, held) else {
+            return Ok(());
+        };
+        let head = head.to_vec();
+        let (_, h) = self.post(&head, held, &[])?;
+        self.held.insert(boot, h);
+        Ok(())
+    }
+
+    fn tick(&mut self) {
+        let now = uptime();
+        let boots = self.boots();
+        let mut result = Ok(false);
+        for &b in &boots {
+            result = self.sync(b);
+            if !matches!(result, Ok(false)) {
+                break;
+            }
+        }
+        if result == Ok(false)
+            && now.saturating_sub(self.last_sent) >= ALIVE_US
+            && let Some(&latest) = boots.last()
+        {
+            result = self.alive(latest).map(|()| true);
+        }
+        match result {
+            Ok(false) => {}
+            Ok(true) => {
+                self.last_sent = now;
+                self.last_ok = now;
+                if self.failing.take().is_some() {
+                    let mut d = Vec::from(&b"ok "[..]);
+                    if let Some((b, n)) = self.held.iter().next_back() {
+                        number(&mut d, (*b).into());
+                        d.push(b' ');
+                        number(&mut d, *n);
+                    }
+                    self.record(outcome::OK, &d);
+                }
+            }
+            Err(f) => {
+                self.last_sent = now;
+                // What the collector holds is asked again after a failure.
+                self.held.clear();
+                if self.failing.is_none() {
+                    let mut d = Vec::from(&b"failing "[..]);
+                    match f {
+                        Failure::Gateway(s, detail) => {
+                            d.extend_from_slice(b"gateway ");
+                            number(&mut d, s.into());
+                            d.push(b' ');
+                            number(&mut d, detail.into());
+                        }
+                        Failure::Http(code) => {
+                            d.extend_from_slice(b"http ");
+                            number(&mut d, code.into());
+                        }
+                        Failure::Answer => d.extend_from_slice(b"answer"),
+                    }
+                    self.record(outcome::FAILED, &d);
+                    self.failing = Some(f);
+                }
+                if now.saturating_sub(self.last_silent) >= SILENT_US {
+                    self.last_silent = now;
+                    let secs = now.saturating_sub(self.last_ok) / 1_000_000;
+                    let _ = try_send(REPORT, &silent_report(secs.min(u32::MAX.into()) as u32));
+                }
+            }
+        }
+    }
+
+    fn record(&self, ok: u8, detail: &[u8]) {
+        let e = Entry {
+            kind: Kind::Event,
+            refers: 0,
+            actor: b"",
+            task: 0,
+            attempt: 0,
+            action: action::EVIDENCE,
+            permission: None,
+            service: b"evidence",
+            outcome: ok,
+            detail: &detail[..detail.len().min(audit::MAX_DETAIL)],
+        };
+        let mut msg = [0u8; 256];
+        if let Some(n) = audit::encode(&audit::Request::Append(e), &mut msg) {
+            let mut out = [0u8; 256];
+            if let Ok(Received::Message { cap, .. }) =
+                call_timeout(AUDIT, &msg[..n], self.reply, &mut out, AUDIT_US)
+                && cap != 0
+            {
+                let _ = delete(cap);
+            }
+        }
+    }
+}
+
+/// Maps a buffer and attaches it to `service` with `attach`'s message.
+fn attach(service: Handle, msg: &[u8]) -> Option<Mapped> {
+    let buf = mem_map(BUFFER as u64).ok()?;
+    let memory = mem_share(&buf).ok()?;
+    let sent = send(service, msg, memory, READ | WRITE, 0).is_ok();
+    let _ = delete(memory);
+    sent.then_some(buf)
+}
+
+fn main(_arg: u64) -> u64 {
+    let Ok(reply) = endpoint_create() else {
+        say(b"evidence: cannot create an endpoint");
+        return 1;
+    };
+    let mut msg = [0u8; 16];
+    let store_attach = store::encode(&StoreRequest::Attach { len: BUFFER as u64 }, &mut msg)
+        .and_then(|n| attach(STORE, &msg[..n]));
+    let mut msg = [0u8; 16];
+    let gateway_attach = gateway::encode(&GatewayRequest::Attach { len: BUFFER as u64 }, &mut msg)
+        .and_then(|n| attach(GATEWAY, &msg[..n]));
+    let (Some(store), Some(gateway)) = (store_attach, gateway_attach) else {
+        say(b"evidence: cannot attach its buffers");
+        return 1;
+    };
+    let mut e = Evidence {
+        reply,
+        store,
+        gateway,
+        held: BTreeMap::new(),
+        last_ok: uptime(),
+        last_sent: 0,
+        failing: None,
+        last_silent: uptime(),
+    };
+    if send(REPORT, b"ready", 0, 0, 0).is_err() {
+        return 1;
+    }
+    e.record(outcome::OK, b"started");
+    loop {
+        let start = uptime();
+        e.tick();
+        sleep(TICK_US.saturating_sub(uptime() - start).max(1));
+    }
+}

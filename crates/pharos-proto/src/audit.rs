@@ -77,6 +77,8 @@ pub mod client {
     pub const VAULT: u8 = 5;
     /// The egress gateway (#282, gateway.md).
     pub const GATEWAY: u8 = 6;
+    /// The `evidence` service (#348, evidence.md).
+    pub const EVIDENCE: u8 = 7;
 }
 
 /// What kind of record.
@@ -166,7 +168,11 @@ pub mod action {
     /// `offered <v> <8 hex>`, `refused <v> <reason>`, `applied <v> <8
     /// hex>`, and, at its start, `compiled <reason>`.
     pub const POLICY: u8 = 32;
-    pub const LAST: u8 = POLICY;
+    /// The evidence stream (#348, evidence.md), from the `evidence`
+    /// service: `started`, `failing <what>` at the first failure, and `ok
+    /// <boot> <count>` at the first batch taken after one.
+    pub const EVIDENCE: u8 = 33;
+    pub const LAST: u8 = EVIDENCE;
 
     pub fn name(code: u8) -> &'static str {
         [
@@ -203,6 +209,7 @@ pub mod action {
             "logout",
             "identity",
             "policy",
+            "evidence",
         ]
         .get(usize::from(code))
         .copied()

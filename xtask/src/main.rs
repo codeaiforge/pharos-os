@@ -1255,7 +1255,7 @@ fn disk_image() -> Vec<u8> {
 type Module = (&'static str, Vec<u8>);
 
 /// User programs in `user/programs/src/bin/` (drivers.md).
-const USER_PROGRAMS: [&str; 38] = [
+const USER_PROGRAMS: [&str; 39] = [
     "hello",
     "devprobe",
     "irqprobe",
@@ -1294,6 +1294,7 @@ const USER_PROGRAMS: [&str; 38] = [
     "gateway",
     "bridge",
     "proxy",
+    "evidence",
 ];
 
 /// A file for a filesystem image: its path and contents.

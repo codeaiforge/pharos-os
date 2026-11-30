@@ -1423,6 +1423,14 @@ impl Init {
                 {
                     // The trail crossed a warning level (D-048, #217).
                     self.tell_trust(Event::AuditFull, b"", [level.into(), 0, 0], &[]);
+                } else if let Some(seconds) = self
+                    .table
+                    .get(i)
+                    .filter(|s| s.path == b"bin/evidence")
+                    .and_then(|_| pharos_proto::evidence::parse_silent(&buf[..len.min(buf.len())]))
+                {
+                    // The evidence collector takes no batch (#348).
+                    self.tell_trust(Event::EvidenceSilent, b"", [seconds, 0, 0], &[]);
                 } else if let (Some(service), Some(State::Running(p))) =
                     (self.table.get(i), self.state.get(i).copied())
                     && service.kind == Kind::Daemon
