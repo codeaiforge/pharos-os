@@ -15,16 +15,21 @@ pub struct Fields {
     pub actor: String,
     /// 0: not an attempt's (a control client's request).
     pub task: u32,
+    /// The task's attempt; 0: none started yet.
+    pub attempt: u8,
     pub outcome: u8,
     pub detail: String,
 }
 
-/// What the trail has shown so far: people (a login they passed, or a
-/// `person add`) and each agent's owner (its last attempt's `start`).
+/// What the trail has shown so far, read in boot order: this boot's
+/// people (a login they passed, or a `person add`), every person any boot
+/// showed, and each attempt's owner (its `start`), by agent, task, and
+/// attempt (M6.5 review F8).
 #[derive(Default)]
 pub struct Resolver {
     people: HashSet<String>,
-    owners: HashMap<String, String>,
+    shown: HashSet<String>,
+    owners: HashMap<(String, u32, u8), String>,
     services: HashSet<&'static str>,
 }
 
@@ -42,6 +47,13 @@ impl Resolver {
         }
     }
 
+    /// A new boot's stream starts (M6.5 review F8): its people log in
+    /// again, since no session outlives a boot and a rotation records no
+    /// people. Owners stay: an attempt's task and number outlive a boot.
+    pub fn new_boot(&mut self) {
+        self.people.clear();
+    }
+
     /// Resolves `r`, the next record of the trail, after learning what it
     /// shows; `Err` says why it does not resolve.
     pub fn resolve(&mut self, r: &Fields) -> Result<String, String> {
@@ -55,6 +67,7 @@ impl Resolver {
                         .map(|rest| rest.split(' ').next().unwrap_or("").to_owned()),
                     _ => None,
                 };
+                self.shown.extend(joined.clone());
                 self.people.extend(joined);
                 match r.actor.as_str() {
                     "console" => Ok("the console, no one logged in".into()),
@@ -63,33 +76,62 @@ impl Resolver {
                     a => Err(format!("{a} is no person the trail shows")),
                 }
             }
-            // A control client's request (`submit`), before any attempt:
-            // the runtime's own, naming the agent it is for.
             // A policy load's records (#337, #338): the runtime's own.
             client::RUNTIME if r.action == action::POLICY => {
                 Ok("the runtime, loading policy".into())
             }
-            client::RUNTIME if r.task == 0 => Ok(format!(
-                "the runtime, for a control client (agent {})",
-                r.actor
+            // A control client's request (`submit`), before any attempt:
+            // the runtime's own, naming the agent it is for. No other
+            // runtime record has task 0 (M6.5 review F8).
+            client::RUNTIME if r.task == 0 => match r.action {
+                action::SUBMIT => Ok(format!(
+                    "the runtime, for a control client (agent {})",
+                    r.actor
+                )),
+                a => Err(format!(
+                    "agent {}: a {} record with task 0 is no control request",
+                    r.actor,
+                    action::name(a)
+                )),
+            },
+            // A task not started yet (a queued task's revoke): no attempt,
+            // so no owner.
+            client::RUNTIME if r.attempt == 0 => Ok(format!(
+                "agent {} (task {} not started, no owner)",
+                r.actor, r.task
             )),
             client::RUNTIME => {
+                let key = (r.actor.clone(), r.task, r.attempt);
                 if r.action == action::START {
                     // `owner <name> policy <v>` since #338.
                     let owner = after("owner ")
                         .map(|rest| rest.split(' ').next().unwrap_or_default().to_owned());
                     match owner {
                         Some(owner) if ok => {
-                            self.owners.insert(r.actor.clone(), owner);
+                            self.owners.insert(key.clone(), owner);
                         }
                         // A start refused for its owner names no owner;
                         // that is what it records.
                         _ => return Ok(format!("agent {} (refused: {})", r.actor, r.detail)),
                     }
                 }
-                match self.owners.get(&r.actor) {
+                match self.owners.get(&key) {
+                    // A long owner is cut to fit (#342): not a name.
+                    Some(owner) if owner.ends_with('~') => {
+                        Ok(format!("agent {} (owner unknown, cut to {owner})", r.actor))
+                    }
+                    // The runtime checked the owner with `trust`; the trail
+                    // may not show them (a person the host seeded who has
+                    // not logged in): flagged, not refused.
+                    Some(owner) if !self.shown.contains(owner) => Ok(format!(
+                        "agent {} (owner {owner}, unchecked: no person the trail shows)",
+                        r.actor
+                    )),
                     Some(owner) => Ok(format!("agent {} (owner {owner})", r.actor)),
-                    None => Err(format!("agent {} has no start record", r.actor)),
+                    None => Err(format!(
+                        "agent {} has no start record for task {} attempt {}",
+                        r.actor, r.task, r.attempt
+                    )),
                 }
             }
             client::INIT => match r.actor.as_str() {
@@ -136,6 +178,7 @@ mod tests {
             action: act,
             actor: "fetcher".into(),
             task,
+            attempt: 1,
             outcome: outcome::OK,
             detail: detail.into(),
         };
@@ -163,6 +206,7 @@ mod tests {
             action: act,
             actor: actor.into(),
             task: 1,
+            attempt: 1,
             outcome: result,
             detail: detail.into(),
         }
@@ -293,5 +337,131 @@ mod tests {
                 Err(()) => assert!(got.is_err(), "record {i}: {got:?}"),
             }
         }
+    }
+
+    fn login(name: &str) -> Fields {
+        rec(
+            client::TRUST,
+            action::LOGIN,
+            name,
+            outcome::OK,
+            &format!("login {name}"),
+        )
+    }
+
+    fn start(agent: &str, task: u32, attempt: u8, owner: &str) -> Fields {
+        Fields {
+            task,
+            attempt,
+            ..rec(
+                client::RUNTIME,
+                action::START,
+                agent,
+                outcome::OK,
+                &format!("owner {owner} policy 3"),
+            )
+        }
+    }
+
+    fn grant(agent: &str, task: u32, attempt: u8) -> Fields {
+        Fields {
+            task,
+            attempt,
+            ..rec(client::RUNTIME, action::GRANT, agent, outcome::OK, "")
+        }
+    }
+
+    /// M6.5 review F8: a login is the boot's own; a person's records in a
+    /// later boot follow a login in that boot.
+    #[test]
+    fn a_login_in_one_boot_does_not_resolve_the_next() {
+        let mut r = Resolver::new();
+        let stop = rec(client::TRUST, action::STOP, "admin", outcome::OK, "x");
+        r.new_boot();
+        assert!(r.resolve(&login("admin")).is_ok());
+        assert_eq!(r.resolve(&stop).as_deref(), Ok("person admin"));
+        r.new_boot();
+        assert!(r.resolve(&stop).is_err(), "boot 2, before its login");
+        assert!(r.resolve(&login("admin")).is_ok());
+        assert_eq!(r.resolve(&stop).as_deref(), Ok("person admin"));
+    }
+
+    /// M6.5 review F8: each attempt resolves through its own start, not
+    /// the agent's last.
+    #[test]
+    fn owners_are_kept_per_attempt() {
+        let mut r = Resolver::new();
+        for p in ["alice", "bob"] {
+            r.resolve(&login(p)).unwrap();
+        }
+        r.resolve(&start("fetcher", 1, 1, "alice")).unwrap();
+        r.resolve(&start("fetcher", 2, 1, "bob")).unwrap();
+        assert_eq!(
+            r.resolve(&grant("fetcher", 1, 1)).as_deref(),
+            Ok("agent fetcher (owner alice)")
+        );
+        assert_eq!(
+            r.resolve(&grant("fetcher", 2, 1)).as_deref(),
+            Ok("agent fetcher (owner bob)")
+        );
+        // An attempt with no start record of its own does not resolve.
+        assert!(r.resolve(&grant("fetcher", 1, 2)).is_err());
+        assert!(r.resolve(&grant("helper", 1, 1)).is_err());
+        // A task not started yet (attempt 0, a queued task's revoke)
+        // names no owner.
+        assert_eq!(
+            r.resolve(&grant("fetcher", 3, 0)).as_deref(),
+            Ok("agent fetcher (task 3 not started, no owner)")
+        );
+        // Owners outlive a boot: the attempt is the same.
+        r.new_boot();
+        assert_eq!(
+            r.resolve(&grant("fetcher", 1, 1)).as_deref(),
+            Ok("agent fetcher (owner alice)")
+        );
+    }
+
+    /// M6.5 review F8: an owner the trail shows no person for is flagged,
+    /// and one cut to fit (`~`) is not read as another person.
+    #[test]
+    fn an_owner_the_trail_shows_no_person_for_is_flagged() {
+        let mut r = Resolver::new();
+        r.resolve(&login("alice")).unwrap();
+        r.new_boot();
+        // A person shown in an earlier boot is still a person.
+        assert_eq!(
+            r.resolve(&start("fetcher", 1, 1, "alice")).as_deref(),
+            Ok("agent fetcher (owner alice)")
+        );
+        assert_eq!(
+            r.resolve(&start("helper", 2, 1, "ghost")).as_deref(),
+            Ok("agent helper (owner ghost, unchecked: no person the trail shows)")
+        );
+        r.resolve(&login("ali")).unwrap();
+        assert_eq!(
+            r.resolve(&start("aide", 3, 1, "ali~")).as_deref(),
+            Ok("agent aide (owner unknown, cut to ali~)")
+        );
+        assert_eq!(
+            r.resolve(&grant("aide", 3, 1)).as_deref(),
+            Ok("agent aide (owner unknown, cut to ali~)")
+        );
+    }
+
+    /// M6.5 review F8: a runtime record with task 0 is a control client's
+    /// only if it is a `submit`.
+    #[test]
+    fn task_zero_is_a_control_request_only_for_a_submit() {
+        let mut r = Resolver::new();
+        assert!(r.resolve(&grant("keeper", 0, 0)).is_err());
+        let submit = Fields {
+            task: 0,
+            attempt: 0,
+            ..rec(client::RUNTIME, action::SUBMIT, "keeper", outcome::OK, "")
+        };
+        assert_eq!(
+            r.resolve(&submit).as_deref(),
+            Ok("the runtime, for a control client (agent keeper)")
+        );
     }
 }

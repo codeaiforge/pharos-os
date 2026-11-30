@@ -4676,6 +4676,7 @@ fn resolve_check(image: &Path) -> Result<()> {
     let mut actors = resolve::Resolver::new();
     let mut count = 0;
     for (name, records) in &streams {
+        actors.new_boot();
         for (line, fields) in records {
             actors
                 .resolve(fields)
@@ -6836,6 +6837,9 @@ fn main() -> ExitCode {
                     let mut unresolved = 0;
                     for (name, records) in streams {
                         println!("{name}: {} records", records.len());
+                        if let Some(r) = actors.as_mut() {
+                            r.new_boot();
+                        }
                         for (line, fields) in records {
                             match actors.as_mut().map(|r| r.resolve(&fields)) {
                                 None => println!("  {line}"),

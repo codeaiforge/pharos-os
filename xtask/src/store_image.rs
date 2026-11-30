@@ -181,12 +181,17 @@ pub fn audit(image: &Path) -> Result<Vec<(String, Vec<String>)>> {
 /// reads it.
 pub type Streams = Vec<(String, Vec<(String, crate::resolve::Fields)>)>;
 
-/// [`audit`], with what actor resolution reads of each record (#312).
+/// [`audit`], with what actor resolution reads of each record (#312), in
+/// boot order (`log/2` before `log/10`; M6.5 review F8).
 pub fn audit_fields(image: &Path) -> Result<Streams> {
     use pharos_proto::audit::{Kind as RecordKind, Record, action, client};
     let mut store =
         Store::mount(FileDevice::open(image)?).map_err(|e| format!("{}: {e}", image.display()))?;
-    let paths: Vec<Vec<u8>> = store.list(b"audit/log/").map(<[u8]>::to_vec).collect();
+    let mut paths: Vec<Vec<u8>> = store.list(b"audit/log/").map(<[u8]>::to_vec).collect();
+    paths.sort_by_key(|p| {
+        let boot = std::str::from_utf8(&p[b"audit/log/".len()..]).ok();
+        (boot.and_then(|n| n.parse::<u32>().ok()), p.clone())
+    });
     let mut out = Vec::new();
     for path in paths {
         let name = String::from_utf8_lossy(&path).into_owned();
@@ -214,6 +219,7 @@ pub fn audit_fields(image: &Path) -> Result<Streams> {
                     action: e.action,
                     actor: String::from_utf8_lossy(e.actor).into_owned(),
                     task: e.task,
+                    attempt: e.attempt,
                     outcome: e.outcome,
                     detail: String::from_utf8_lossy(e.detail).into_owned(),
                 };
@@ -1378,6 +1384,33 @@ mod tests {
         assert!(check_archive(&image, &out, None).is_err(), "another code");
         rotated(&format!("export {} boots 1-1", hex8(&code)));
         assert!(check_archive(&image, &out, None).is_err(), "other boots");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// M6.5 review F8: streams are read in boot order, not byte order
+    /// (`log/1`, `log/10`, `log/2`).
+    #[test]
+    fn audit_streams_are_read_in_boot_order() {
+        use pharos_proto::audit::{action, client};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/xtask")
+            .join(format!("boot-order-test-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let image = root.join("store.img");
+        let boot = record(0, client::AUDIT, action::BOOT, b"");
+        let mut store = Store::format(FileDevice::create(&image, 32).unwrap()).unwrap();
+        for b in [10, 2, 1] {
+            store
+                .append(format!("audit/log/{b}").as_bytes(), &boot)
+                .unwrap();
+        }
+        drop(store);
+        let names: Vec<String> = audit_fields(&image)
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(names, ["audit/log/1", "audit/log/2", "audit/log/10"]);
         fs::remove_dir_all(&root).unwrap();
     }
 
