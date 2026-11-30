@@ -80,7 +80,7 @@ ask #4: load policy version 3 (sha256 1f0c9a2e), now version 2; 2 widen, 1 narro
 ```
 
 - The diff is the bytes the pager shows; it is text, one change a line: `! <agent> <key> <old> -> <new>` for a widening, `- ` for a narrowing, `+ <agent> <key> <value>` for every key of an agent the policy adds (one widening; #336 lists the keys so a yes never covers a grant not shown), `- <agent>` for one it drops. Lines sorted by agent and key, so two runs give the same bytes.
-- A change widens if the new value is not `within` the old one. The header line counts widenings and narrowings.
+- A change widens if the new value is not `within` the old one. A mark on a route the old side did not list shows as a narrowing of `approve` beside the route's widening of `https` (the M6.6 review's F7 and G1). The header line counts widenings and narrowings.
 - No change at all is refused (`policy: version <v> changes nothing`), so a yes always changes something.
 - A diff over the ask buffer (`trust::MAX_PAYLOAD`, 4 KiB) is refused (`policy: version <v>: the diff is too long to show; change less at once`), as a payload too long to show is (D-037).
 - The approved bytes are `header ‖ 0 ‖ diff` (trust `Kind::Policy`, 3), the header `version <v> (sha256 <8 hex>), now version <w>` (or `now compiled`) `; <a> widen, <b> narrow`; the digest covers both, so a yes names the version and the bundle too (#337; the design had the digest over the diff alone). `trust` shows the header as the ask's line. The runtime keeps the bundle it diffed and applies only that bundle on a yes with that diff's digest.
