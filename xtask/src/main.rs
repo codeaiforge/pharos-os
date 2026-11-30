@@ -3908,8 +3908,11 @@ const POLICY_SCRIPT: &[console::Step] = &[
         ">policy: version 3 applied; from each agent's next attempt",
         "",
     ),
-    (">serial: policy: staged 4", "policy\n"),
-    (">policy: refused version 2: not newer than 3", ""),
+    // `usage` right after `policy`, in one write (#345): `trust` sends it
+    // to the runtime while the runtime sends `policy`'s answer back.
+    (">serial: policy: staged 4", "policy\nusage\n"),
+    // On `trust`'s console, not only the runtime's serial line.
+    (">\npolicy: refused version 2: not newer than 3", ""),
     (">serial: policy: staged 5", "policy\n"),
     (
         ">ask #2: load policy version 4 (sha256 c8aadb12), now version 3; 1 widen, 0 narrow, 1 approver",

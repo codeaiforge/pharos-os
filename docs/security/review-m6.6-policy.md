@@ -86,6 +86,7 @@ The main session (Claude Code, which wrote the code) checked each finding agains
   - `trust` and the runtime each busy-send to the other, so any two crossing messages can fail together;
   - M6.4's F3 is one case of it;
   - the fix is for each side to take messages while it waits to send.
+  - *Fixed in #345:* between tries, `trust` and the runtime each receive on their own endpoint and keep what comes (up to 16 messages and any notification) for the main loop, which handles it before receiving again. The `policy` kernel types `policy` and `usage` in one write, so `trust` sends `usage` while the runtime answers `policy`; without the fix the answer never reached the console.
 
 ## Documented, not changed
 

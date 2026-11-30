@@ -1500,18 +1500,22 @@ fn write_ask(bytes: &[u8], reply: Handle) -> bool {
 
 /// Sends `req` to `trust` without blocking, trying for at most 1 s:
 /// `trust` waits in `receive` almost always, and is never waited on long.
-fn tell_trust(req: &trust::Request<'_>) -> bool {
-    let mut msg = [0u8; 96];
-    let Some(n) = trust::encode(req, &mut msg) else {
-        return false;
-    };
-    for _ in 0..100 {
-        if try_send(TRUST, &msg[..n]).is_ok() {
-            return true;
-        }
-        pharos_user::sleep(10_000);
-    }
-    false
+/// What the runtime received while it waited to send to `trust` (#345),
+/// handled by the main loop before it receives again.
+#[derive(Default)]
+struct Deferred {
+    messages: alloc::collections::VecDeque<(Vec<u8>, Handle, u32)>,
+    bits: u32,
+}
+
+/// Most messages kept while waiting to send; past it the runtime only
+/// waits, as before #345.
+const MAX_DEFERRED: usize = 16;
+
+/// One thing the main loop handles: a notification or a message.
+enum Event {
+    Bits(u32),
+    Message(usize, Handle, u32),
 }
 
 fn u64_at(b: &[u8], at: usize) -> u64 {
@@ -1692,6 +1696,8 @@ struct Runtime {
     /// The version a load must be newer than with no policy in force: a
     /// stored bundle that failed at start keeps its own (M6.6 review F1).
     floor: u64,
+    /// Received while waiting to send to `trust` (#345).
+    deferred: core::cell::RefCell<Deferred>,
 }
 
 /// The policy applied (#338): its version, its signed file, and the
@@ -2549,7 +2555,7 @@ impl Runtime {
         };
         // `trust` lists and stops a guest's attempt only while it runs (#304).
         if s.guest {
-            tell_trust(&trust::Request::Ended {
+            self.tell_trust(&trust::Request::Ended {
                 slot: i as u8,
                 task: s.task,
                 attempt: self.attempt(s.task),
@@ -4176,7 +4182,7 @@ impl Runtime {
                 }
             }
         }
-        tell_trust(&trust::Request::Revoked {
+        self.tell_trust(&trust::Request::Revoked {
             outcome,
             name,
             permission,
@@ -4310,7 +4316,7 @@ impl Runtime {
         }
         self.next_request = self.next_request.wrapping_add(1).max(1);
         let number = self.next_request;
-        let asked = tell_trust(&trust::Request::Approve {
+        let asked = self.tell_trust(&trust::Request::Approve {
             number,
             name: entry.name,
             task,
@@ -4384,7 +4390,7 @@ impl Runtime {
         } else {
             self.close(q.task, q.permission, true);
         }
-        tell_trust(&trust::Request::Resolved {
+        self.tell_trust(&trust::Request::Resolved {
             number,
             resolution: how,
         });
@@ -4427,7 +4433,7 @@ impl Runtime {
             trust::Resolution::Granted if !yes => trust::Resolution::Refused,
             how => how,
         };
-        tell_trust(&trust::Request::Resolved {
+        self.tell_trust(&trust::Request::Resolved {
             number: q.number,
             resolution,
         });
@@ -4499,7 +4505,7 @@ impl Runtime {
         let wait = approval::timeout_us(approvers, self.short_approvals);
         let asked = bytes.len() <= trust::MAX_PAYLOAD
             && write_ask(&bytes, self.reply)
-            && tell_trust(&trust::Request::Ask {
+            && self.tell_trust(&trust::Request::Ask {
                 number,
                 name: limits.entry.name,
                 task: id,
@@ -4548,12 +4554,64 @@ impl Runtime {
         .is_some()
     }
 
+    /// Sends `req` to `trust`, trying for a second. `trust` takes it only
+    /// while it waits to receive, and it may be sending to the runtime at
+    /// the same time: between tries the runtime receives, keeping what
+    /// comes for the main loop, so crossing sends cannot both fail (#345).
+    fn tell_trust(&self, req: &trust::Request<'_>) -> bool {
+        let mut msg = [0u8; 96];
+        let Some(n) = trust::encode(req, &mut msg) else {
+            return false;
+        };
+        let mut buf = [0u8; 256];
+        for _ in 0..100 {
+            if try_send(TRUST, &msg[..n]).is_ok() {
+                return true;
+            }
+            let mut d = self.deferred.borrow_mut();
+            if d.messages.len() >= MAX_DEFERRED {
+                drop(d);
+                pharos_user::sleep(10_000);
+                continue;
+            }
+            match receive_timeout(SERVICE, &mut buf, 10_000) {
+                Ok(Received::Notification(bits)) => d.bits |= bits,
+                Ok(Received::Message { len, cap, badge }) => {
+                    let len = len.min(buf.len());
+                    d.messages.push_back((buf[..len].to_vec(), cap, badge));
+                }
+                Err(_) => {}
+            }
+        }
+        false
+    }
+
+    /// The next thing the main loop handles: one kept while sending to
+    /// `trust` first (#345), else one received within `wait`. A message's
+    /// bytes go into `msg`.
+    fn next_event(&self, msg: &mut [u8; 256], wait: u64) -> Option<Event> {
+        let mut d = self.deferred.borrow_mut();
+        if d.bits != 0 {
+            return Some(Event::Bits(core::mem::take(&mut d.bits)));
+        }
+        if let Some((bytes, cap, badge)) = d.messages.pop_front() {
+            msg[..bytes.len()].copy_from_slice(&bytes);
+            return Some(Event::Message(bytes.len(), cap, badge));
+        }
+        drop(d);
+        match receive_timeout(SERVICE, msg, wait) {
+            Ok(Received::Notification(bits)) => Some(Event::Bits(bits)),
+            Ok(Received::Message { len, cap, badge }) => Some(Event::Message(len, cap, badge)),
+            Err(_) => None,
+        }
+    }
+
     /// Tells `trust` what came of `policy` (#337), cut to one line.
     fn policy_line(&self, parts: &[&[u8]]) {
         let line = parts.concat();
         say(&[b"agents: policy: ", &line]);
         let line = &line[..line.len().min(trust::MAX_POLICY_LINE)];
-        tell_trust(&trust::Request::Policy { line });
+        self.tell_trust(&trust::Request::Policy { line });
     }
 
     /// The user's `policy` (#337, policy.md): checks the bundle staged at
@@ -4607,7 +4665,7 @@ impl Runtime {
         let number = self.next_request;
         let wait = approval::timeout_us(1, self.short_approvals);
         let asked = write_ask(&offer.bytes, self.reply)
-            && tell_trust(&trust::Request::Ask {
+            && self.tell_trust(&trust::Request::Ask {
                 number,
                 name: b"policy",
                 task: 0,
@@ -4688,7 +4746,7 @@ impl Runtime {
             self.policy_event(false, &[&b"refused "[..], &v, why].concat());
             line = [&b"version "[..], &v, b" not applied;", why].concat();
         }
-        tell_trust(&trust::Request::Resolved {
+        self.tell_trust(&trust::Request::Resolved {
             number: s.number,
             resolution,
         });
@@ -4877,7 +4935,7 @@ impl Runtime {
                 requests: s.requests,
             };
             let name = self.agent_of(s.task);
-            tell_trust(&trust::Request::Used {
+            self.tell_trust(&trust::Request::Used {
                 name: &name,
                 task: s.task,
                 used,
@@ -4892,7 +4950,7 @@ impl Runtime {
                     pages += u64::from(l.pages);
                 }
             }
-            tell_trust(&trust::Request::GroupUsed {
+            self.tell_trust(&trust::Request::GroupUsed {
                 name: g.name,
                 running,
                 pages: clip(pages),
@@ -5333,6 +5391,7 @@ fn main(arg: u64) -> u64 {
         in_force,
         staged: None,
         floor,
+        deferred: Default::default(),
     };
     match (&compiled_why, &r.in_force) {
         (Some(why), _) => {
@@ -5379,15 +5438,15 @@ fn main(arg: u64) -> u64 {
             .min(r.expire_pending())
             .min(r.serve_held());
         let wait = if stranded { wait.min(1_000_000) } else { wait };
-        match receive_timeout(SERVICE, &mut msg, wait) {
-            Ok(Received::Notification(bits)) => {
+        match r.next_event(&mut msg, wait) {
+            Some(Event::Bits(bits)) => {
                 for i in 0..SLOTS {
                     if bits & 1 << i != 0 {
                         r.ended(i);
                     }
                 }
             }
-            Ok(Received::Message { len, cap, badge }) => {
+            Some(Event::Message(len, cap, badge)) => {
                 let msg = &msg[..len.min(256)];
                 if let Ok(Request::Attach { len }) = parse(msg) {
                     if cap != 0 {

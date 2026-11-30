@@ -199,7 +199,22 @@ struct Trust {
     session: Session,
     /// What the next line is, if it is a passphrase.
     prompt: Prompt,
+    /// Received while waiting to send to the runtime (#345).
+    deferred: core::cell::RefCell<Deferred>,
 }
+
+/// What `trust` received while it waited to send to the runtime (#345),
+/// handled by the main loop before it receives again.
+#[derive(Default)]
+struct Deferred {
+    messages: alloc::collections::VecDeque<(alloc::vec::Vec<u8>, Handle, u32)>,
+    /// A console notification came.
+    console: bool,
+}
+
+/// Most messages kept while waiting to send; past it `trust` only waits,
+/// as before #345.
+const MAX_DEFERRED: usize = 16;
 
 /// An ask shown on the console (#324, approval.md): its bytes, copied
 /// from the buffer once, and their digest.
@@ -560,13 +575,48 @@ impl Trust {
         let (Some(c), Some(n)) = (self.channel, agents::encode(req, &mut msg)) else {
             return false;
         };
+        // The runtime takes it only while it waits to receive, and it may
+        // be sending to `trust` at the same time: between tries `trust`
+        // receives, keeping what comes for the main loop, so crossing
+        // sends cannot both fail (#345).
+        let mut buf = [0u8; 256];
         for _ in 0..RUNTIME_SEND_US / 10_000 {
             if try_send(c, &msg[..n]).is_ok() {
                 return true;
             }
-            sleep(10_000);
+            let mut d = self.deferred.borrow_mut();
+            if d.messages.len() >= MAX_DEFERRED {
+                drop(d);
+                sleep(10_000);
+                continue;
+            }
+            match receive_timeout(SERVICE, &mut buf, 10_000) {
+                Ok(Received::Notification(_)) => d.console = true,
+                Ok(Received::Message { len, cap, badge }) => {
+                    let len = len.min(buf.len());
+                    d.messages.push_back((buf[..len].to_vec(), cap, badge));
+                }
+                Err(_) => {}
+            }
         }
         false
+    }
+
+    /// The next thing the main loop handles: one kept while sending to
+    /// the runtime first (#345), else one received within `wait`. A
+    /// message's bytes go into `msg`.
+    fn next_event(&self, msg: &mut [u8; 256], wait: u64) -> Result<Received, pharos_user::Error> {
+        let mut d = self.deferred.borrow_mut();
+        if core::mem::take(&mut d.console) {
+            return Ok(Received::Notification(0));
+        }
+        if let Some((bytes, cap, badge)) = d.messages.pop_front() {
+            msg[..bytes.len()].copy_from_slice(&bytes);
+            let len = bytes.len();
+            return Ok(Received::Message { len, cap, badge });
+        }
+        drop(d);
+        receive_timeout(SERVICE, msg, wait)
     }
 
     /// Sends the gateway `APPROVED` (#325) and waits up to
@@ -2468,6 +2518,7 @@ fn main(arg: u64) -> u64 {
         // Argument: the idle limit in seconds, 0 for 15 minutes (#313).
         session: Session::with_idle(arg),
         prompt: Prompt::None,
+        deferred: Default::default(),
     };
     if send(REPORT, b"ready", 0, 0, 0).is_err() {
         return 4;
@@ -2505,7 +2556,7 @@ fn main(arg: u64) -> u64 {
             .idle_at()
             .map_or(pharos_user::FOREVER, |at| at.saturating_sub(now).max(1));
         let wait = wait.min(t.expire_asks());
-        let got = receive_timeout(SERVICE, &mut msg, wait);
+        let got = t.next_event(&mut msg, wait);
         if t.session.idle(uptime()) {
             t.prompt = Prompt::None;
             t.logout(true);
