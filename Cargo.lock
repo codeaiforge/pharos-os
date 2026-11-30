@@ -646,6 +646,7 @@ version = "0.5.0"
 dependencies = [
  "pharos-crypto",
  "pharos-image",
+ "pharos-proto",
 ]
 
 [[package]]
