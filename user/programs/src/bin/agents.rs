@@ -16,8 +16,10 @@
 //! namespace `system/incoming`, read-write (#165; optional: without it
 //! every `PROPOSE` is `INTERNAL`), or instead, in a table that runs the
 //! egress gateway, 12 `SEND` on the gateway (client 1; #282, #284; told
-//! apart by its `INFO`: `spawn` passes at most 12 capabilities, so there
-//! is no handle 13; without it every `REQUEST` is `INTERNAL`). The
+//! apart by its `INFO`: `spawn` passed at most 12 capabilities, so there
+//! was no handle 13; without it every `REQUEST` is `INTERNAL`), and 13
+//! the `EvidenceHash` key (#350, optional: without it `infer` records
+//! carry no HMAC; `spawn` passes 16 since). The
 //! argument selects the policy table (0: boot, empty; 1: the `agents` and
 //! `agents_crash` test kernels; 2: `budgets`; 3: the `vault` kernel's
 //! `fetcher`, #284; 4: the `bridge` kernel's `guest`, #298, #300; 5: the
@@ -193,6 +195,9 @@ const NET: Handle = 9;
 const FILES: Handle = 10;
 const KNOWLEDGE: Handle = 11;
 const INCOMING: Handle = 12;
+/// The `EvidenceHash` key (#350, evidence.md), where a table gives it:
+/// the HMACs of prompts and outputs in `infer` records.
+const EVIDENCE_KEY: Handle = 13;
 /// The gateway, when handle 12 answers `INFO` as one (#284).
 const GATEWAY: Handle = INCOMING;
 /// How long the gateway may take: its own 30 s, and a margin (#289).
@@ -1605,6 +1610,8 @@ struct Slot {
     session_new: u16,
     /// When it was opened or last answered a `NEXT` (#211).
     session_seen: u64,
+    /// The text generated so far, for its HMAC at the end (#350).
+    session_out: Vec<u8>,
     ending: Option<Ending>,
     grants: Grants,
     /// Destinations it sent to, and datagrams from them kept for it.
@@ -1648,6 +1655,8 @@ struct Runtime {
     slots: [Option<Slot>; SLOTS],
     controls: [Option<(u32, Mapped)>; MAX_CONTROLS],
     infer_buffer: Mapped,
+    /// The `EvidenceHash` key: without it, `infer` records carry no hash.
+    evidence_key: Option<[u8; 32]>,
     reply: Handle,
     /// Approved, revoked, and refused by task, kept for its restarts, and
     /// dropped once it ends (#233).
@@ -2032,13 +2041,41 @@ impl Runtime {
     fn session_ended(&mut self, i: usize, session: u32) {
         let asked = self.slots[i].as_ref().map_or(0, |s| s.session_new);
         let mut out = [0u8; 256];
-        let generated = self
+        let record = self
             .infer(&InferRequest::Result { session }, INFER_US, &mut out)
-            .and_then(|n| InferRecord::parse(&out[..n]))
-            .map(|r| r.generated);
-        if let Some(generated) = generated {
-            self.refund(i, u64::from(asked).saturating_sub(u64::from(generated)));
+            .and_then(|n| InferRecord::parse(&out[..n]));
+        if let Some(r) = &record {
+            self.refund(i, u64::from(asked).saturating_sub(u64::from(r.generated)));
         }
+        // The output's HMAC and the counts, never the text (#350).
+        let (Some(key), Some(s)) = (self.evidence_key.as_ref(), self.slots[i].as_mut()) else {
+            return;
+        };
+        let text = core::mem::take(&mut s.session_out);
+        let (name, task) = (s.limits.entry.name, s.task);
+        let mut detail = pharos_programs::evidence::hashed(b'o', key, &text);
+        if let Some(r) = &record {
+            for n in [r.prompt_tokens, r.generated] {
+                detail.push(b' ');
+                detail.extend_from_slice(alloc::format!("{n}").as_bytes());
+            }
+        }
+        self.audit(&Record {
+            kind: Kind::Event,
+            refers: 0,
+            actor: name,
+            task,
+            attempt: self.attempt(task),
+            action: action::INFER,
+            permission: None,
+            service: b"infer",
+            outcome: if record.is_some() {
+                outcome::OK
+            } else {
+                outcome::FAILED
+            },
+            detail: &detail,
+        });
     }
 
     /// Ends `slot`'s process for `why`; its notification frees the slot.
@@ -2325,6 +2362,7 @@ impl Runtime {
             session_model: 0,
             session_new: 0,
             session_seen: 0,
+            session_out: Vec::new(),
             ending: None,
             grants: Grants::default(),
             peers: Vec::new(),
@@ -2876,8 +2914,13 @@ impl Runtime {
                 self.charge(i, &budget, infer_permission, |u, g| {
                     u.tokens(&budget, g, now, tokens)
                 })?;
+                // The prompt's HMAC, never its text (#350, evidence.md).
+                let hashed = (self.evidence_key.as_ref())
+                    .map(|k| pharos_programs::evidence::hashed(b'p', k, &prompt))
+                    .unwrap_or_default();
                 let seq =
-                    match self.intent(name, id, action::INFER, infer_permission, b"infer", b"") {
+                    match self.intent(name, id, action::INFER, infer_permission, b"infer", &hashed)
+                    {
                         Ok(seq) => seq,
                         Err(code) => {
                             self.refund(i, tokens);
@@ -2902,6 +2945,7 @@ impl Runtime {
                     s.session_model = model;
                     s.session_new = max_new;
                     s.session_seen = uptime();
+                    s.session_out.clear();
                 }
                 Ok(n)
             }
@@ -2912,7 +2956,11 @@ impl Runtime {
                     .infer(&InferRequest::Next { session }, INFER_US, out)
                     .ok_or(status::INTERNAL)?;
                 // Ended, or refused: the session is over either way.
-                let more = Tokens::parse(&out[..n]).is_some_and(|t| t.stop.is_none());
+                let tokens = Tokens::parse(&out[..n]);
+                let more = tokens.is_some_and(|t| t.stop.is_none());
+                if let (Some(t), Some(s)) = (tokens, &mut self.slots[i]) {
+                    s.session_out.extend_from_slice(t.text);
+                }
                 if !more {
                     if let Some(s) = &mut self.slots[i] {
                         s.session = None;
@@ -5233,6 +5281,7 @@ fn main(arg: u64) -> u64 {
         slots: Default::default(),
         controls: Default::default(),
         infer_buffer,
+        evidence_key: pharos_user::key_read(EVIDENCE_KEY).ok(),
         reply,
         kept: Kept {
             revoked,

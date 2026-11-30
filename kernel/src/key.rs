@@ -27,6 +27,9 @@ pub enum Purpose {
     AuditAnchor,
     /// `init`'s HMAC key for the slot record.
     SlotRecord,
+    /// The runtime's HMAC key for prompts and outputs in `infer` records
+    /// (evidence.md, D-040, #350).
+    EvidenceHash,
 }
 
 impl Purpose {
@@ -35,6 +38,7 @@ impl Purpose {
         match self {
             Self::AuditAnchor => b"pharos audit anchor v1",
             Self::SlotRecord => b"pharos slot record v1",
+            Self::EvidenceHash => b"pharos evidence v1",
         }
     }
 }

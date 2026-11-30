@@ -71,7 +71,7 @@ pub const MAX_PATH: usize = pharos_fs::MAX_PATH;
 /// Largest buffer `read` accepts.
 pub const MAX_READ: usize = 4096;
 /// Most capabilities one `spawn` passes (services.md).
-pub const MAX_SPAWN_CAPS: usize = 12;
+pub const MAX_SPAWN_CAPS: usize = 16;
 /// Bytes per `spawn` capability entry: handle u64, rights u32, badge u32.
 pub const SPAWN_ENTRY: usize = 16;
 /// Most live processes (services.md).
@@ -1869,13 +1869,13 @@ mod tests {
         );
         assert!(spawn(0, 0, 0).is_ok(), "no capabilities: no buffer");
         assert!(matches!(
-            spawn(0x40_0000, 12, 0),
-            Ok(Call::Spawn { count: 12, .. })
+            spawn(0x40_0000, 16, 0),
+            Ok(Call::Spawn { count: 16, .. })
         ));
         assert_eq!(
-            spawn(0x40_0000, 13, 0),
+            spawn(0x40_0000, 17, 0),
             Err(Error::TooLarge),
-            "13 capabilities"
+            "17 capabilities"
         );
         assert_eq!(spawn(0x40_0000, 1, 32), Err(Error::TooLarge), "bit 32");
         assert!(

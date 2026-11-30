@@ -272,6 +272,9 @@ struct Init {
     /// The host's secrets file, for the vault (D-035, #281): found by
     /// asking its size only; `init` never reads it.
     secrets: Option<Handle>,
+    /// The `EvidenceHash` key, for the runtime (#350), if the kernel gave
+    /// one.
+    evidence: Option<Handle>,
     /// The configuration of the image that runs (M4.5); compiled values
     /// in safe mode and recovery. `config_from`: that image, as `SYSTEM`
     /// numbers it, or `COMPILED`.
@@ -318,6 +321,7 @@ impl Init {
             Object::Arrived(_) => return None,
             Object::AuditAnchor => self.anchor?,
             Object::Secrets => self.secrets?,
+            Object::EvidenceHash => self.evidence?,
             Object::Device(id, nth) => {
                 (self.devices[..self.device_count].iter())
                     .filter(|d| d.1 == id)
@@ -2329,6 +2333,7 @@ fn main(arg: u64) -> u64 {
         anchor: None,
         slot_key: None,
         secrets: None,
+        evidence: None,
         config: Config::COMPILED,
         config_from: listing::COMPILED,
         started: [0; MAX_SERVICES],
@@ -2353,6 +2358,10 @@ fn main(arg: u64) -> u64 {
     init.secrets = slot
         .map(|(h, _)| h + 1)
         .filter(|&h| pharos_user::secrets_read(h, &mut []).is_ok());
+    // The `EvidenceHash` key follows the secrets file (#350).
+    init.evidence = slot
+        .map(|(h, _)| h + 2)
+        .filter(|&h| pharos_user::key_read(h).is_ok());
     // Only the boot table boots from an image; the test tables run from
     // the root filesystem.
     if table_number == 0 {

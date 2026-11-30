@@ -18,7 +18,7 @@ It left to this design how the service holds the slot, the frames, the guest ima
 Facts this design relies on (checked 2026-11-24):
 
 - **An agent holds one capability:** `SEND` on the runtime's endpoint, badged with its slot. The runtime spawns its program, registers its `STOP` with `trust`, and serves its requests only after that (agents.md). The runtime checks each request against the agent's grants and budgets and records it first (`NO_AUDIT` otherwise).
-- **`spawn` passes at most 12 capabilities**, and the runtime already uses all 12 (handle 12 is the gateway or the proposals' store namespace, gateway.md). So the runtime cannot be given the guest's device to pass on.
+- **`spawn` passed at most 12 capabilities**, and the runtime already used all 12 (handle 12 is the gateway or the proposals' store namespace, gateway.md). So the runtime cannot be given the guest's device to pass on. (*Since #350* `spawn` passes 16, and handle 13 is the `EvidenceHash` key; the reasons below still hold.)
 - **Kernel revocation** marks every capability derived from the revoked one, and each fails its next use (capabilities.md).
 - **The virtio-console driver** (`pharos_programs::virtio_console`) negotiates `VERSION_1` only, with no multiport, so it uses port 0. Its buffer sizes are constants (16 × 64 bytes in, 16 × 256 out). `init` hands devices out by ID and position (`device(VIRTIO_CONSOLE, 0)` is `trust`'s).
 - **`cargo xtask` writes each QEMU command line itself.** The trusted console is a `virtio-serial-pci` with a `virtconsole` on a pipe.

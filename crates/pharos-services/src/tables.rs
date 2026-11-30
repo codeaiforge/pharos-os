@@ -299,6 +299,13 @@ const BOOT_ENTRIES: [Service; 9] = [
             send(Ep::Trust, TRUST_RUNTIME_BADGE),
             send(Ep::Store, AGENTS_TASKS),
             send(Ep::Audit, AUDIT_RUNTIME),
+            // Handles 9 to 12 stay empty; 13 the `EvidenceHash` key, for
+            // the HMACs of prompts and outputs in `infer` records (#350).
+            CONSOLE,
+            CONSOLE,
+            CONSOLE,
+            CONSOLE,
+            give(Object::EvidenceHash, READ, Badge::None),
         ],
         net: &[],
         tcp: &[],

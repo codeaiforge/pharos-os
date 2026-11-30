@@ -239,6 +239,9 @@ impl<'a> Audit<'a> {
                     }
                     Object::Endpoint(e) => self.ep(e).map(Is::Endpoint),
                     Object::Key(pharos_kernel::key::Purpose::AuditAnchor) => Some(Is::AuditAnchor),
+                    Object::Key(pharos_kernel::key::Purpose::EvidenceHash) => {
+                        Some(Is::EvidenceHash)
+                    }
                     _ => None,
                 };
                 let give = is.and_then(|is| {
