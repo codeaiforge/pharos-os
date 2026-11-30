@@ -298,7 +298,9 @@ fn reader(f: &mut u64) {
         len: 4,
         at: 0,
     });
-    let kept = buf.is_some_and(|b| (0..4).all(|i| b.read8(i) == b"kept"[i]));
+    let kept = buf
+        .as_ref()
+        .is_some_and(|b| (0..4).all(|i| b.read8(i) == b"kept"[i]));
     report(
         f,
         "read-only: reads what the writer left",
@@ -317,6 +319,45 @@ fn reader(f: &mut u64) {
                 record: b"x",
             }) == Status::ReadOnly
             && c.status(Request::Delete { path: b"keep.txt" }) == Status::ReadOnly,
+    );
+    // RECORDS (#348): the writer left `log` with "one" and "two"; the
+    // records go at 16 in the 4 KiB buffer, so 4,080 bytes fit.
+    let records = |from, len| {
+        let (s, r) = c.call(Request::Records {
+            path: b"log",
+            from,
+            len,
+            at: 16,
+        });
+        (s, u64_at(&r, 1), u64_at(&r, 9))
+    };
+    let mut want = [0u8; 14];
+    want[..4].copy_from_slice(&3u32.to_le_bytes());
+    want[4..7].copy_from_slice(b"one");
+    want[7..11].copy_from_slice(&3u32.to_le_bytes());
+    want[11..].copy_from_slice(b"two");
+    let all = records(0, 4080) == (Status::Ok, 2, 14)
+        && buf
+            .as_ref()
+            .is_some_and(|b| (0..14).all(|i| b.read8(16 + i) == want[i]));
+    let second = records(1, 4080) == (Status::Ok, 1, 7)
+        && buf
+            .as_ref()
+            .is_some_and(|b| (0..7).all(|i| b.read8(16 + i) == want[7 + i]));
+    report(
+        f,
+        "read-only: RECORDS reads a stream's records from a number",
+        all && second
+            && records(0, 13) == (Status::Ok, 1, 7)
+            && records(0, 6) == (Status::Ok, 0, 0)
+            && records(2, 4080) == (Status::Ok, 0, 0)
+            && records(0, 4081).0 == Status::NoBuffer
+            && c.status(Request::Records {
+                path: b"keep.txt",
+                from: 0,
+                len: 16,
+                at: 0,
+            }) == Status::BadRequest,
     );
 }
 

@@ -310,6 +310,45 @@ impl Service {
                 return Ok(2);
             }
             Request::Space => return Err(Status::NoAccess),
+            // A stream's records from `from`, for `evidence` (#348), each
+            // as its length and payload. `Store::records` checks each
+            // record before passing it on and the stream's count and head
+            // at the end; an error then answers its status, and the
+            // client must not use what was copied, as for `read`.
+            // ponytail: reads the stream from its start each time; an
+            // index of record offsets if the trail grows past what that
+            // allows once a second.
+            Request::Records {
+                path: p,
+                from,
+                len,
+                at,
+            } => {
+                let n = full(p, &mut path)?;
+                let buffer = buffer
+                    .filter(|b| range_ok(b, at, len))
+                    .ok_or(Status::NoBuffer)?;
+                let (mut i, mut count, mut used, mut full) = (0u64, 0u64, 0u64, false);
+                self.store
+                    .records(&path[..n], |r| {
+                        let size = 4 + r.len() as u64;
+                        if i >= from && !full {
+                            full = used + size > len;
+                        }
+                        if i >= from && !full {
+                            let to = (at + used) as usize;
+                            buffer.write_bytes(to, &(r.len() as u32).to_le_bytes());
+                            buffer.write_bytes(to + 4, r);
+                            used += size;
+                            count += 1;
+                        }
+                        i += 1;
+                    })
+                    .map_err(status)?;
+                out[1..9].copy_from_slice(&count.to_le_bytes());
+                out[9..17].copy_from_slice(&used.to_le_bytes());
+                return Ok(17);
+            }
             Request::Buffer => {
                 let size = buffer.map_or(0, |b| b.len() as u64);
                 out[1..9].copy_from_slice(&size.to_le_bytes());

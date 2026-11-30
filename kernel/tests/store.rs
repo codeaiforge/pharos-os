@@ -167,6 +167,7 @@ fn run(t: &mut TestRun) {
         &[
             "read-only: reads what the writer left",
             "read-only: write, append, and delete refused",
+            "read-only: RECORDS reads a stream's records from a number",
         ],
     );
     let other = client(&programs, &root, 3, 64, &[2]);

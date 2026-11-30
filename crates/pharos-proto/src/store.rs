@@ -28,6 +28,10 @@ pub mod op {
     /// From the `audit` namespace only: `[OK, percent]`, how full the
     /// trail is of the space it may use (D-048, #217).
     pub const SPACE: u8 = 10;
+    /// A stream's records from a number into the buffer (#348,
+    /// evidence.md): each as its length (u32) and payload, checked as
+    /// they are read. `[OK, count (8), bytes (8)]`.
+    pub const RECORDS: u8 = 11;
 }
 
 /// Reply status codes: the common ones this interface uses, then its own.
@@ -161,6 +165,14 @@ pub enum Request<'a> {
     },
     Info,
     Space,
+    /// Records `from` on of the stream at `path`, as many whole ones as
+    /// fit in the buffer's `at..at + len`.
+    Records {
+        path: &'a [u8],
+        from: u64,
+        len: u64,
+        at: u64,
+    },
 }
 
 fn path<'a>(r: &mut Reader<'a>) -> Option<&'a [u8]> {
@@ -212,6 +224,12 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
             op::BUFFER => Request::Buffer,
             op::RELEASE => Request::Release { client: r.u32()? },
             op::SPACE => Request::Space,
+            op::RECORDS => Request::Records {
+                path: path(&mut r)?,
+                from: r.u64()?,
+                len: r.u64()?,
+                at: r.u64()?,
+            },
             common::ATTACH => Request::Attach { len: r.u64()? },
             common::INFO => Request::Info,
             _ => return None,
@@ -282,6 +300,19 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
         }
         Request::Buffer => head(&mut w, op::BUFFER)?,
         Request::Space => head(&mut w, op::SPACE)?,
+        Request::Records {
+            path: p,
+            from,
+            len,
+            at,
+        } => {
+            head(&mut w, op::RECORDS)?;
+            w.bytes(&[path_len(p)?])?;
+            w.bytes(p)?;
+            w.u64(from)?;
+            w.u64(len)?;
+            w.u64(at)?;
+        }
         Request::Release { client } => {
             head(&mut w, op::RELEASE)?;
             w.u32(client)?;
@@ -366,6 +397,12 @@ mod tests {
             Request::Attach { len: 65536 },
             Request::Buffer,
             Request::Space,
+            Request::Records {
+                path: b"log",
+                from: 2,
+                len: 4096,
+                at: 8,
+            },
             Request::Release {
                 client: 3 | READ_ONLY,
             },
