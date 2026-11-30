@@ -3,7 +3,7 @@
 ## 1. Status
 
 - **Design:** **Accepted**: approved by the maintainer on 2026-11-30 (#347), with each open question decided as recommended (section 7). It follows [D-040](../project/decision-log.md#d-040-evidence-export-observability-and-anchoring) (accepted 2026-11-30) and builds on the signed audit head ([release-integrity.md](release-integrity.md), D-047), the offline export (D-048), and the gateway and vault ([gateway.md](gateway.md), D-035).
-- **Implementation:** the batch format (`pharos_proto::evidence`), the collector (`cargo xtask collector serve`), `cargo xtask evidence public`, and the verifier (`cargo xtask evidence verify`) are **implemented** (#349), host-tested. The store's `records` operation is **implemented** (#348), tested in the `store` kernel. The quiet route is **implemented** (#348) at the gateway, the vault, and the TLS service (`Route::quiet`, its rules host-tested; no table has one yet, so it first runs in QEMU in #352). The `evidence` service is **implemented** (#348): `bin/evidence`, its choice of batch host-tested (`pharos_programs::evidence`); no table starts it yet, so it first runs in QEMU in #352. The HMAC of prompts and outputs is **implemented** (#350): host-tested against RFC 4231; the boot table's runtime has the key, so it first hashes an inference in QEMU in #352. OTLP and the report (#351), and the `evidence` kernel (#352) are **planned**.
+- **Implementation:** the batch format (`pharos_proto::evidence`), the collector (`cargo xtask collector serve`), `cargo xtask evidence public`, and the verifier (`cargo xtask evidence verify`) are **implemented** (#349), host-tested. The store's `records` operation is **implemented** (#348), tested in the `store` kernel. The quiet route is **implemented** (#348) at the gateway, the vault, and the TLS service (`Route::quiet`, its rules host-tested; no table has one yet, so it first runs in QEMU in #352). The `evidence` service is **implemented** (#348): `bin/evidence`, its choice of batch host-tested (`pharos_programs::evidence`); no table starts it yet, so it first runs in QEMU in #352. The HMAC of prompts and outputs is **implemented** (#350): host-tested against RFC 4231; the boot table's runtime has the key, so it first hashes an inference in QEMU in #352. OTLP and the report are **implemented** (#351), host-tested on a fixed trail. The `evidence` kernel (#352) is **planned**.
 
 ## 2. Context
 
@@ -82,6 +82,7 @@ Six or seven records per request would feed themselves: every batch writes recor
 - **`cargo xtask evidence otlp <DIR>`** writes OTLP/JSON (`ExportLogsServiceRequest`) from records the collector verified: one log record per audit record, its sequence, time, client, action, kind, outcome, and detail as attributes.
 - `infer` records also carry the GenAI attributes, pinned at **semantic-conventions-genai v0.1.0** (`schema_url` set to it): the operation, the model, the agent's name, and the token counts. Each name is checked against v0.1.0's registry when it is built (#351).
 - It runs on the host only. A change in the conventions changes `xtask`, not Pharos. Sending the JSON to an OpenTelemetry Collector is the operator's.
+- *As built (#351):* `cargo xtask evidence otlp <DIR> --public <HEX>`. One resource per boot (`service.name` `pharos`, `pharos.boot`, `pharos.audit_key`, `pharos.boot_measurement`), scope `pharos.audit` version 1 with `schemaUrl` `https://opentelemetry.io/schemas/semconv-genai-dev/0.1.0-dev`, the URL v0.1.0's `model/manifest.yaml` gives. Each record's fields are `pharos.*` attributes; `infer` records add `gen_ai.operation.name` `text_completion`, `gen_ai.agent.name`, `gen_ai.request.model` (the model's number), and, on the end event, `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`. Records carry Pharos's uptime, not wall time (`pharos.uptime_us`): Pharos's records have no wall clock, so `timeUnixNano` is left out. Severity `WARN` for a refusal or failure, else `INFO`. Each head is verified again first.
 
 ### The report
 
@@ -91,6 +92,8 @@ Six or seven records per request would feed themselves: every batch writes recor
 - agents and their owners; grants and revocations; approvals with their digests and approvers; refusals; policy versions applied or refused; stops;
 - inference: calls, models, and token counts, with the HMACs;
 - **what did not verify, listed, never summarised:** gaps in time over 120 s in `collector.log`, unsigned records, and any mismatch with an export.
+
+*As built (#351):* `cargo xtask evidence report <DIR> --public <HEX> [--sums <FILE>] [--export <DIR>]`. The collector holds no unsigned records (it keeps only batches that reach a signed head), so that line has nothing to list; refused batches are listed instead, from `collector.log`, with gaps between batches taken. Approvers are listed as each record names them.
 
 ### The verifier
 

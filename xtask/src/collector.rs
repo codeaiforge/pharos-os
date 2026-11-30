@@ -231,7 +231,7 @@ fn parse_request<'a>(request: &'a [u8], token: &str) -> std::result::Result<&'a 
 }
 
 /// Each `log-<b>` in `dir`: the boot and its records' payloads.
-fn read_logs(dir: &Path) -> Result<BTreeMap<u32, Vec<Vec<u8>>>> {
+pub fn read_logs(dir: &Path) -> Result<BTreeMap<u32, Vec<Vec<u8>>>> {
     let mut out = BTreeMap::new();
     let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
