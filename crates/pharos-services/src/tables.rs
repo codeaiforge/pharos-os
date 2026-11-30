@@ -71,6 +71,7 @@ pub fn table(arg: u64) -> &'static [Service] {
         11 => VAULT,
         12 => BRIDGE,
         13 => APPROVAL,
+        14 => EVIDENCE,
         _ => &[],
     }
 }
@@ -81,6 +82,7 @@ pub fn routes(arg: u64) -> &'static [Route] {
     match arg {
         10 => &SECRETS_ROUTES,
         11..=13 => &VAULT_ROUTES,
+        14 => &EVIDENCE_ROUTES,
         _ => &[],
     }
 }
@@ -1207,6 +1209,147 @@ const fn vault_table(boot: [Service; 9]) -> [Service; 12] {
             kind: Kind::OneShot,
             restart: Restart::Never,
             caps: &FETCHCLIENT_CAPS,
+            net: &[],
+            tcp: &[],
+            tls: &[],
+            after: &[10],
+            limit: 64,
+            gains: &[],
+        },
+    ]
+}
+
+/// The `evidence` kernel's collector (#352, evidence.md), run by `cargo
+/// xtask` in its own process with the `tls` kernel's good certificate.
+pub const COLLECTOR: Dest = ([10, 0, 2, 2], 47_460);
+/// The collector's bearer token in the `evidence` kernel's secrets file: a
+/// test value, not a credential.
+pub const COLLECTOR_TOKEN_NAME: &str = "collector-token";
+pub const COLLECTOR_TOKEN_VALUE: &str = "pharos-test-collector-3Tx9";
+/// The `evidence` service's audit client (`pharos_proto::audit::client::EVIDENCE`).
+pub const AUDIT_EVIDENCE: u32 = 7;
+
+/// The `evidence` service's route (evidence.md): quiet, client 2 alone,
+/// the collector's token injected by the gateway.
+pub const EVIDENCE_ROUTES: [Route; 1] = [Route {
+    name: "evidence",
+    dest: 0,
+    method: "POST",
+    path: "/v1/batch",
+    query: false,
+    secret: Some(COLLECTOR_TOKEN_NAME),
+    header: ("Authorization", "Bearer "),
+    headers: &[],
+    max_body: 60 * 1024,
+    max_answer: 256,
+    clients: &[2],
+    approve: Approve::None,
+    quiet: true,
+}];
+
+/// The `evidence` kernel (#352, evidence.md): the boot services up to
+/// `trust`, the TLS service, the vault, and the gateway with the collector
+/// as their one destination and route (14 as their argument), the runtime
+/// on policy table 1 with the `EvidenceHash` key, the `evidence` service
+/// (argument 1: its test intervals), and `agentclient` 22, which runs one
+/// `worker` inference.
+pub const EVIDENCE: &[Service] = &evidence_table(BOOT_ENTRIES);
+
+const EVIDENCE_RUNTIME_CAPS: [Give; 13] = [
+    CONSOLE,
+    give(
+        Object::Endpoint(Ep::Agents),
+        RECEIVE | SEND | GRANT,
+        Badge::None,
+    ),
+    REPORT,
+    ROOT,
+    send(Ep::Infer, 1),
+    send(Ep::Trust, TRUST_RUNTIME_BADGE),
+    send(Ep::Store, AGENTS_TASKS),
+    send(Ep::Audit, AUDIT_RUNTIME),
+    CONSOLE,
+    CONSOLE,
+    CONSOLE,
+    CONSOLE,
+    give(Object::EvidenceHash, READ, Badge::None),
+];
+const EVIDENCE_DESTS: [crate::TlsDest; 1] = [(COLLECTOR.0, COLLECTOR.1, TLS_TEST_NAME)];
+/// The `evidence` service: the audit namespace read-only, the gateway as
+/// client 2, the audit service as client 7.
+const EVIDENCE_CAPS: [Give; 5] = [
+    CONSOLE,
+    REPORT,
+    send(Ep::Store, AUDIT_TRAIL | 1 << 16),
+    send(Ep::Gateway, 2),
+    send(Ep::Audit, AUDIT_EVIDENCE),
+];
+const EVIDENCECLIENT_CAPS: [Give; 2] = [CONSOLE, send(Ep::Agents, AGENTS_CONTROL)];
+
+const fn evidence_table(boot: [Service; 9]) -> [Service; 13] {
+    let mut runtime = boot[AGENTS];
+    runtime.arg = 1;
+    runtime.caps = &EVIDENCE_RUNTIME_CAPS;
+    [
+        boot[0],
+        boot[1],
+        boot[2],
+        boot[3],
+        boot[4],
+        boot[5],
+        boot[6],
+        Service {
+            name: "tls",
+            path: b"bin/tls",
+            arg: 0,
+            kind: Kind::Daemon,
+            restart: Restart::Up(3),
+            caps: &TLS_AUDITED_CAPS,
+            net: &[],
+            tcp: &[COLLECTOR],
+            tls: &[],
+            after: &[1, 4],
+            limit: TLS_LIMIT,
+            gains: &[],
+        },
+        vault(14, &[4]),
+        Service {
+            name: "gateway",
+            path: b"bin/gateway",
+            arg: 14,
+            kind: Kind::Daemon,
+            restart: Restart::Up(3),
+            caps: &GATEWAY_CAPS,
+            net: &[],
+            tcp: &[],
+            tls: &EVIDENCE_DESTS,
+            after: &[7, 8],
+            limit: 128,
+            gains: &[],
+        },
+        runtime,
+        Service {
+            name: "evidence",
+            path: b"bin/evidence",
+            arg: 1,
+            kind: Kind::Daemon,
+            restart: Restart::Up(3),
+            caps: &EVIDENCE_CAPS,
+            net: &[],
+            tcp: &[],
+            tls: &[],
+            after: &[2, 4, 9],
+            // Two 64 KiB buffers and a batch in building: 1 MiB.
+            limit: 256,
+            gains: &[],
+        },
+        Service {
+            name: "evidenceclient",
+            path: b"bin/agentclient",
+            arg: 22,
+            kind: Kind::OneShot,
+            restart: Restart::Never,
+            caps: &EVIDENCECLIENT_CAPS,
             net: &[],
             tcp: &[],
             tls: &[],

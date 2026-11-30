@@ -39,7 +39,10 @@
 //! `init`, with the gateway as test client 2 (handle 3). Argument 21: the
 //! `policy` kernel (#339), after its version 3 is applied: a `worker`
 //! task runs to its end, and `spare`, narrowed below its manifest, is
-//! not found.
+//! not found. Argument 22: the `evidence` kernel (#352), started by
+//! `init`: one `worker` `infer` task (testagent's case: a session left
+//! idle, then the prompt `hello hello` generated to its end) runs to its
+//! end; it prints `ok evidence: an inference ran to its end`.
 
 #![no_std]
 #![no_main]
@@ -205,6 +208,9 @@ fn main(arg: u64) -> u64 {
     }
     if arg == 21 {
         return policy(c);
+    }
+    if arg == 22 {
+        return evidence(&c);
     }
     if arg == 18 {
         return guest(c);
@@ -754,6 +760,18 @@ fn guest(c: Client) -> u64 {
 /// The `vault` kernel (#284), started by `init` (no report endpoint): one
 /// `fetcher` task, whose agent checks every request; its result or reason
 /// printed, `ok vault: <step>` for each step passed.
+fn evidence(c: &Client) -> u64 {
+    let done = (c.submit(b"worker", b"infer").ok()).and_then(|task| c.wait(task, 120));
+    let ok = done.is_some_and(|(s, _)| s.state == State::Done);
+    let line: &[u8] = if ok {
+        b"ok evidence: an inference ran to its end"
+    } else {
+        b"FAILED evidence: the worker's inference did not end"
+    };
+    let _ = debug_write(CONSOLE, line);
+    u64::from(!ok)
+}
+
 fn vault(c: Client) -> u64 {
     let say = |line: &[u8]| {
         let _ = debug_write(CONSOLE, line);

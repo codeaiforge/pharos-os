@@ -351,6 +351,10 @@ name = "approval"
 harness = false
 
 [[test]]
+name = "evidence"
+harness = false
+
+[[test]]
 name = "vector_state"
 harness = false
 
