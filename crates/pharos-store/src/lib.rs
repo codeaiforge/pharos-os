@@ -21,6 +21,7 @@ extern crate alloc;
 #[cfg(test)]
 mod tests;
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -47,6 +48,10 @@ pub const MAX_RECORD: usize = BLOCK - 64;
 /// The share of a store's blocks and of its object table kept for the
 /// audit trail (D-046, #212): one part in this many.
 pub const RESERVE_PART: u64 = 8;
+/// Blocks of a stream between two checkpoints of its record index
+/// ([`Store::records_from`], #355): a read from any record reads at most
+/// this many blocks before it.
+pub const CHECKPOINT_BLOCKS: usize = 16;
 /// Smallest store: two superblocks, an index block, a data block.
 pub const MIN_BLOCKS: u64 = 4;
 /// First block after the superblock slots.
@@ -479,6 +484,35 @@ pub struct Info {
     pub head: [u8; 32],
 }
 
+/// Where a stream's block `i * CHECKPOINT_BLOCKS` starts: the number of its
+/// first record and the chain value before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Checkpoint {
+    first: u64,
+    prev: [u8; 32],
+}
+
+/// A stream's record index (#355), in memory only: a checkpoint every
+/// [`CHECKPOINT_BLOCKS`] blocks, for the stream as it was at `records`
+/// and `head`. Derived, never read from the device: built by a scan that
+/// checks every record, or extended by the store's own appends.
+#[derive(Clone, Debug, Default)]
+struct RecordIndex {
+    records: u64,
+    head: [u8; 32],
+    points: Vec<Checkpoint>,
+}
+
+impl RecordIndex {
+    /// True if it describes `o` as it is now.
+    fn fits(&self, o: &Object) -> bool {
+        let blocks: u64 = o.extents.iter().map(|e| u64::from(e.count)).sum();
+        self.records == o.records
+            && self.head == o.head
+            && self.points.len() as u64 == blocks.div_ceil(CHECKPOINT_BLOCKS as u64)
+    }
+}
+
 /// A mounted store.
 pub struct Store<D> {
     dev: D,
@@ -489,6 +523,9 @@ pub struct Store<D> {
     live: Vec<bool>,
     /// Blocks of the current and the previous generation.
     used: Vec<bool>,
+    /// Record indexes of the streams read or appended to since mount
+    /// (#355), by path: 40 bytes per [`CHECKPOINT_BLOCKS`] blocks.
+    indexes: BTreeMap<Vec<u8>, RecordIndex>,
 }
 
 impl<D: Device> Store<D> {
@@ -524,6 +561,7 @@ impl<D: Device> Store<D> {
             slot: 0,
             used: live.clone(),
             live,
+            indexes: BTreeMap::new(),
         })
     }
 
@@ -553,6 +591,7 @@ impl<D: Device> Store<D> {
             slot,
             live,
             used,
+            indexes: BTreeMap::new(),
         })
     }
 
@@ -702,15 +741,59 @@ impl<D: Device> Store<D> {
     /// checking every record's CRC-32 and chain value, the tail block's
     /// CRC-32, the record count, and the head ([`Error::Corrupt`]).
     pub fn records(&mut self, path: &[u8], mut f: impl FnMut(&[u8])) -> Result<(), Error> {
+        self.records_from(path, 0, |r| {
+            f(r);
+            true
+        })
+    }
+
+    /// Calls `f` with each record of the stream at `path` from number
+    /// `from` on, in order, until `f` returns false or the stream ends
+    /// (#355). Reading starts at the checkpoint of the stream's record
+    /// index at or before `from`, so it reads at most
+    /// [`CHECKPOINT_BLOCKS`] blocks before record `from`, however long the
+    /// stream. Every record read is checked (CRC-32, and chain value from
+    /// the checkpoint's); reaching the end also checks the tail block's
+    /// CRC-32, the record count, and the head ([`Error::Corrupt`], after
+    /// `f` has seen records: callers must not trust them then).
+    ///
+    /// The index is built by the first read of the stream after mount,
+    /// which reads it whole and checks it as [`Store::records`] does
+    /// (also after `f` stops), and is kept up to date by
+    /// [`Store::append`]. It is never stored, so a crash cannot leave a
+    /// wrong one.
+    pub fn records_from(
+        &mut self,
+        path: &[u8],
+        from: u64,
+        mut f: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(), Error> {
         let o = self.object(path)?.clone();
         if o.kind != Kind::Stream {
             return Err(Error::WrongKind);
         }
         let blocks: Vec<u64> = o.blocks().collect();
-        let mut prev = [0u8; 32];
-        let mut count = 0u64;
+        let index = self.indexes.get(path).filter(|ix| ix.fits(&o));
+        // From the last checkpoint at or before `from`; with no index,
+        // from the start, building one.
+        let (start, mut prev, mut count, mut building) = match index {
+            Some(ix) => {
+                let j = ix.points.partition_point(|c| c.first <= from).max(1) - 1;
+                match ix.points.get(j) {
+                    Some(c) => (j * CHECKPOINT_BLOCKS, c.prev, c.first, None),
+                    None => (0, [0; 32], 0, None),
+                }
+            }
+            None => (0, [0u8; 32], 0u64, Some(Vec::new())),
+        };
+        let mut wanted = true;
         let mut block = [0u8; BLOCK];
-        for (i, &b) in blocks.iter().enumerate() {
+        for (i, &b) in blocks.iter().enumerate().skip(start) {
+            if let Some(points) = building.as_mut()
+                && i.is_multiple_of(CHECKPOINT_BLOCKS)
+            {
+                points.push(Checkpoint { first: count, prev });
+            }
             self.dev.read(b, &mut block)?;
             let last = i + 1 == blocks.len();
             let end = match o.len % BLOCK as u64 {
@@ -736,7 +819,9 @@ impl<D: Device> Store<D> {
                 if crc32(payload) != u32_at(&block, at + 4) || block[at + 8..at + 40] != chain {
                     return Err(Error::Corrupt);
                 }
-                f(payload);
+                if wanted && count >= from {
+                    wanted = f(payload);
+                }
                 prev = chain;
                 count += 1;
                 at = payload_end;
@@ -744,9 +829,21 @@ impl<D: Device> Store<D> {
             if last && at != end {
                 return Err(Error::Corrupt);
             }
+            // Done once `f` stops, unless the stream is being indexed.
+            if !wanted && building.is_none() {
+                return Ok(());
+            }
         }
         if count != o.records || prev != o.head {
             return Err(Error::Corrupt);
+        }
+        if let Some(points) = building {
+            let index = RecordIndex {
+                records: o.records,
+                head: o.head,
+                points,
+            };
+            self.indexes.insert(o.path, index);
         }
         Ok(())
     }
@@ -958,13 +1055,46 @@ impl<D: Device> Store<D> {
         }
         o.len = (blocks.len() as u64 - 1) * BLOCK as u64 + (at + size) as u64;
         o.crc = crc32(&tail);
+        let before = (o.records, o.head);
         o.records += 1;
         o.head = head;
         o.extents = extents;
         let number = o.records - 1;
         let objects = self.with(o)?;
         self.commit(alloc, objects, &writes)?;
+        self.index_append(path, before, at == 0, blocks.len() - 1, head);
         Ok((number, head))
+    }
+
+    /// After an append committed to `path`: extends its record index if
+    /// it described the stream before (`records` and `head`), or starts
+    /// one for a new stream; otherwise drops it, to be rebuilt by the next
+    /// read. `fresh` if the record starts block `block` (from 0).
+    fn index_append(
+        &mut self,
+        path: &[u8],
+        (records, prev): (u64, [u8; 32]),
+        fresh: bool,
+        block: usize,
+        head: [u8; 32],
+    ) {
+        let index = match self.indexes.remove(path) {
+            Some(ix) if ix.records == records && ix.head == prev => Some(ix),
+            None if records == 0 => Some(RecordIndex::default()),
+            _ => None,
+        };
+        let Some(mut ix) = index else {
+            return;
+        };
+        if fresh && block.is_multiple_of(CHECKPOINT_BLOCKS) {
+            ix.points.push(Checkpoint {
+                first: records,
+                prev,
+            });
+        }
+        ix.records = records + 1;
+        ix.head = head;
+        self.indexes.insert(path.to_vec(), ix);
     }
 
     /// Removes the object at `path`.
@@ -973,7 +1103,9 @@ impl<D: Device> Store<D> {
         let i = self.find(path).map_err(|_| Error::NotFound)?;
         let mut objects = self.current.objects.clone();
         objects.remove(i);
-        self.commit(self.alloc(), objects, &[])
+        self.commit(self.alloc(), objects, &[])?;
+        self.indexes.remove(path);
+        Ok(())
     }
 }
 

@@ -14,7 +14,11 @@
 //! asks the collector what it holds (a head alone), then sends the
 //! records it lacks up to a head ([`pharos_programs::evidence::plan`]),
 //! one batch a second at most. With nothing new, the latest head alone at
-//! least every 60 s. It keeps no state: a restart asks again. It records
+//! least every 60 s. Between ticks it keeps, per boot, what the collector
+//! holds and the latest head ([`pharos_programs::evidence::Boot`], #355):
+//! a boot's head is read again only when its head stream grows, and a
+//! boot that ended and is fully held is not read at all. Nothing is kept
+//! on disk: a restart asks again. It records
 //! `started`, `failing <what>` at the first failure, and `ok <boot>
 //! <count>` at the first batch taken after; while the collector takes
 //! none it reports the seconds to `init` once a minute, for `trust`, and
@@ -29,7 +33,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use pharos_programs::evidence::{Window, head_at, head_count, plan, window};
+use pharos_programs::evidence::{Boot, Window, ask_again, head_at, keep, plan, window};
 use pharos_proto::audit::{self, Entry, Kind, action, outcome};
 use pharos_proto::evidence::{self as batch, HEAD, MAX_BODY, RECORDS, parse_answer, silent_report};
 use pharos_proto::gateway::{self, Answered, Request as GatewayRequest};
@@ -119,8 +123,8 @@ struct Evidence {
     reply: Handle,
     store: Mapped,
     gateway: Mapped,
-    /// What the collector holds, by boot, as it last said.
-    held: BTreeMap<u32, u64>,
+    /// What it keeps of each boot between ticks (#355).
+    boots: BTreeMap<u32, Boot>,
     /// The last batch taken; 0 until one is.
     last_ok: u64,
     /// When the last batch went, taken or not.
@@ -174,7 +178,7 @@ impl Evidence {
     }
 
     /// The boots with a stream, oldest first.
-    fn boots(&self) -> Vec<u32> {
+    fn stored_boots(&self) -> Vec<u32> {
         let mut boots = Vec::new();
         let mut start = 0u32;
         loop {
@@ -257,8 +261,20 @@ impl Evidence {
         }
     }
 
-    /// Sends what the collector lacks of `boot`, one batch at most.
-    fn sync(&mut self, boot: u32) -> Result<Sent, Failure> {
+    /// Sends what the collector lacks of `boot`, one batch at most;
+    /// `ended` if a later boot exists.
+    fn sync(&mut self, boot: u32, ended: bool) -> Result<Sent, Failure> {
+        let mut state = self.boots.remove(&boot).unwrap_or_default();
+        let result = self.sync_boot(boot, ended, &mut state);
+        self.boots.insert(boot, state);
+        result
+    }
+
+    fn sync_boot(&mut self, boot: u32, ended: bool, state: &mut Boot) -> Result<Sent, Failure> {
+        // Fully held and never to grow: nothing to read (#355).
+        if state.done(ended) {
+            return Ok(Sent::Nothing);
+        }
         let mut log = Vec::from(&b"log/"[..]);
         number(&mut log, boot.into());
         let mut heads = Vec::from(&b"head/"[..]);
@@ -269,30 +285,35 @@ impl Evidence {
             return Ok(Sent::Nothing);
         }
         let n_heads = u64_at(&out, 10);
-        let Some(latest) = n_heads
-            .checked_sub(1)
-            .and_then(|last| self.records(&heads, last, RECORD_ROOM, HEAD_ROOM))
-        else {
+        // The latest head is read only when the head stream grew.
+        if state.stale(n_heads) {
+            let Some(latest) = n_heads
+                .checked_sub(1)
+                .and_then(|last| self.records(&heads, last, RECORD_ROOM, HEAD_ROOM))
+            else {
+                return Ok(Sent::Nothing);
+            };
+            let Some((_, latest)) = pharos_programs::evidence::framed(&latest).last() else {
+                return Ok(Sent::Nothing);
+            };
+            if state.set_latest(n_heads, latest).is_none() {
+                return Ok(Sent::Nothing);
+            }
+        }
+        let Some(newest) = state.newest() else {
             return Ok(Sent::Nothing);
         };
-        let Some((_, latest)) = pharos_programs::evidence::framed(&latest).last() else {
-            return Ok(Sent::Nothing);
-        };
-        let latest = latest.to_vec();
-        let Some(newest) = head_count(&latest) else {
-            return Ok(Sent::Nothing);
-        };
-        let held = match self.held.get(&boot) {
-            Some(&h) => h,
+        let held = match state.held {
+            Some(h) => h,
             None => {
                 // Asked with a head alone: 200 or 409 both say what it
                 // holds. More than this device has is a rolled-back trail
                 // or another device's boot (M6.7 review F3).
-                let (_, h) = self.post(&latest, newest, &[])?;
+                let (_, h) = self.post(&state.latest, newest, &[])?;
                 if h > newest {
                     return Err(Failure::Ahead);
                 }
-                self.held.insert(boot, h);
+                state.held = Some(h);
                 return Ok(Sent::Asked);
             }
         };
@@ -313,10 +334,10 @@ impl Evidence {
         // batch is a refusal (M6.7 review F3).
         let (http, h) = self.post(head, held, &records[..bytes])?;
         if http != 200 || h != count {
-            self.held.remove(&boot);
+            state.held = None;
             return Err(Failure::Http(http));
         }
-        self.held.insert(boot, h);
+        state.held = Some(h);
         Ok(Sent::Anchored)
     }
 
@@ -345,27 +366,36 @@ impl Evidence {
     /// The latest boot's head for what the collector holds, alone: says
     /// Pharos is alive.
     fn alive(&mut self, boot: u32) -> Result<Sent, Failure> {
-        let held = self.held.get(&boot).copied().unwrap_or(0);
+        let state = self.boots.get(&boot).cloned().unwrap_or_default();
+        let held = state.held.unwrap_or(0);
         let Some(below) = held.checked_sub(1) else {
             return Ok(Sent::Nothing);
         };
-        let mut heads = Vec::from(&b"head/"[..]);
-        number(&mut heads, boot.into());
-        let mut out = [0u8; 256];
-        if self.store_call(&StoreRequest::Stat { path: &heads }, &mut out) != Some(StoreStatus::Ok)
-        {
-            return Ok(Sent::Nothing);
-        }
-        let Some(bytes) = self.heads_in(&heads, u64_at(&out, 10), below, held)? else {
-            return Ok(Sent::Nothing);
+        // Usually the latest head, kept; else read (#355).
+        let head = if state.newest() == Some(held) {
+            state.latest
+        } else {
+            let mut heads = Vec::from(&b"head/"[..]);
+            number(&mut heads, boot.into());
+            let mut out = [0u8; 256];
+            if self.store_call(&StoreRequest::Stat { path: &heads }, &mut out)
+                != Some(StoreStatus::Ok)
+            {
+                return Ok(Sent::Nothing);
+            }
+            let Some(bytes) = self.heads_in(&heads, u64_at(&out, 10), below, held)? else {
+                return Ok(Sent::Nothing);
+            };
+            let Some(head) = head_at(&bytes, held) else {
+                return Ok(Sent::Nothing);
+            };
+            head.to_vec()
         };
-        let Some(head) = head_at(&bytes, held) else {
-            return Ok(Sent::Nothing);
-        };
-        let head = head.to_vec();
         let (http, h) = self.post(&head, held, &[])?;
         if http != 200 || h != held {
-            self.held.remove(&boot);
+            if let Some(state) = self.boots.get_mut(&boot) {
+                state.held = None;
+            }
             return Err(Failure::Http(http));
         }
         Ok(Sent::Asked)
@@ -383,10 +413,11 @@ impl Evidence {
         if now.saturating_sub(self.last_sent) < self.retry_us {
             return;
         }
-        let boots = self.boots();
+        let boots = self.stored_boots();
+        keep(&mut self.boots, &boots);
         let mut result = Ok(Sent::Nothing);
         for &b in &boots {
-            result = self.sync(b);
+            result = self.sync(b, Some(&b) != boots.last());
             if result != Ok(Sent::Nothing) {
                 break;
             }
@@ -404,10 +435,15 @@ impl Evidence {
             self.unrecorded_ok = false;
             self.last_state = now;
             let mut d = Vec::from(&b"ok "[..]);
-            if let Some((b, n)) = self.held.iter().next_back() {
-                number(&mut d, (*b).into());
+            if let Some((b, n)) = self
+                .boots
+                .iter()
+                .rev()
+                .find_map(|(b, s)| Some((*b, s.held?)))
+            {
+                number(&mut d, b.into());
                 d.push(b' ');
-                number(&mut d, *n);
+                number(&mut d, n);
             }
             self.record(outcome::OK, &d);
         }
@@ -430,8 +466,9 @@ impl Evidence {
             Err(f) => {
                 self.last_sent = now;
                 self.retry_us = (self.retry_us * 2).min(self.retry_max_us);
-                // What the collector holds is asked again after a failure.
-                self.held.clear();
+                // What the collector holds is asked again after a failure,
+                // for every boot.
+                ask_again(&mut self.boots);
                 if self.failing.replace(f).is_none() && may_record {
                     self.last_state = now;
                     let mut d = Vec::from(&b"failing "[..]);
@@ -510,7 +547,7 @@ fn main(arg: u64) -> u64 {
         reply,
         store,
         gateway,
-        held: BTreeMap::new(),
+        boots: BTreeMap::new(),
         last_ok: uptime(),
         last_sent: 0,
         failing: None,

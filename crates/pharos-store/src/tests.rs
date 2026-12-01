@@ -17,11 +17,14 @@ enum Op {
     Flush,
 }
 
-/// A RAM device that logs every write and flush.
+/// A RAM device that logs every write and flush (unless `logging` is
+/// off) and counts the blocks read.
 #[derive(Clone)]
 struct Mem {
     data: Vec<u8>,
     log: Vec<Op>,
+    logging: bool,
+    reads: u64,
 }
 
 impl Mem {
@@ -29,6 +32,8 @@ impl Mem {
         Self {
             data: vec![0; blocks as usize * BLOCK],
             log: Vec::new(),
+            logging: true,
+            reads: 0,
         }
     }
 }
@@ -40,6 +45,7 @@ impl Device for Mem {
     fn read(&mut self, block: u64, buf: &mut Block) -> Result<(), IoError> {
         let at = block as usize * BLOCK;
         buf.copy_from_slice(self.data.get(at..at + BLOCK).ok_or(IoError)?);
+        self.reads += 1;
         Ok(())
     }
     fn write(&mut self, block: u64, buf: &Block) -> Result<(), IoError> {
@@ -48,11 +54,15 @@ impl Device for Mem {
             .get_mut(at..at + BLOCK)
             .ok_or(IoError)?
             .copy_from_slice(buf);
-        self.log.push(Op::Write(block, Box::new(*buf)));
+        if self.logging {
+            self.log.push(Op::Write(block, Box::new(*buf)));
+        }
         Ok(())
     }
     fn flush(&mut self) -> Result<(), IoError> {
-        self.log.push(Op::Flush);
+        if self.logging {
+            self.log.push(Op::Flush);
+        }
         Ok(())
     }
 }
@@ -529,7 +539,7 @@ fn fuzzed_images_never_panic() {
         }
         if let Ok(mut s) = Store::mount(Mem {
             data,
-            log: Vec::new(),
+            ..Mem::new(0)
         }) {
             mounted += 1;
             let _ = state(&mut s);
@@ -581,4 +591,180 @@ fn the_trail_is_100_percent_full_when_an_append_no_longer_fits() {
         }
         assert_eq!(s.fill(b"audit/"), 100, "{blocks} blocks");
     }
+}
+
+/// Records `from` on, the first `take` of them, through `records_from`.
+fn read_from(
+    s: &mut Store<Mem>,
+    path: &[u8],
+    from: u64,
+    take: usize,
+) -> Result<Vec<Vec<u8>>, Error> {
+    let mut out = Vec::new();
+    s.records_from(path, from, |r| {
+        if out.len() == take {
+            return false;
+        }
+        out.push(r.to_vec());
+        true
+    })?;
+    Ok(out)
+}
+
+/// A stream of `n` records of 1 to 999 bytes, so blocks hold a varying
+/// number and some end with unused space.
+fn varied(s: &mut Store<Mem>, path: &[u8], n: u32) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = (0..n)
+        .map(|i| bytes(1 + (i as usize * 337) % 999, i as u8))
+        .collect();
+    for r in &all {
+        s.append(path, r).unwrap();
+    }
+    all
+}
+
+#[test]
+fn a_read_from_any_record_gives_what_a_whole_read_does() {
+    // #355: about 50 blocks, so three checkpoints and part of a fourth.
+    let mut mem = Mem::new(400);
+    mem.logging = false;
+    let mut s = Store::format(mem).unwrap();
+    let all = varied(&mut s, b"log", 400);
+    let blocks = s.object(b"log").unwrap().blocks().count();
+    assert!(blocks > 3 * CHECKPOINT_BLOCKS, "{blocks} blocks");
+    // The index the appends kept is the one a checked scan builds.
+    let kept = s.indexes[&b"log"[..]].clone();
+    let mut s = Store::mount(s.into_device()).unwrap();
+    assert!(s.indexes.is_empty(), "nothing is trusted from the device");
+    // The first read builds it, though it stops after one record.
+    assert_eq!(read_from(&mut s, b"log", 5, 1).unwrap(), [all[5].clone()]);
+    assert_eq!(s.indexes[&b"log"[..]].points, kept.points);
+    assert_eq!(kept.points.len(), blocks.div_ceil(CHECKPOINT_BLOCKS));
+    for from in 0..=all.len() as u64 + 1 {
+        for take in [0, 1, 7, usize::MAX] {
+            let want: Vec<Vec<u8>> = all.iter().skip(from as usize).take(take).cloned().collect();
+            assert_eq!(
+                read_from(&mut s, b"log", from, take).unwrap(),
+                want,
+                "from {from}, {take}"
+            );
+        }
+    }
+    // Appends after a remount extend the rebuilt index.
+    for i in 0..100u32 {
+        let r = bytes(1 + (i as usize * 211) % 999, i as u8);
+        let (n, _) = s.append(b"log", &r).unwrap();
+        assert_eq!(read_from(&mut s, b"log", n, 9).unwrap(), [r]);
+    }
+    let points = s.indexes[&b"log"[..]].points.clone();
+    let mut s = Store::mount(s.into_device()).unwrap();
+    s.records(b"log", |_| {}).unwrap();
+    assert_eq!(s.indexes[&b"log"[..]].points, points);
+    // A deleted stream's index goes with it; a new one starts its own.
+    s.delete(b"log").unwrap();
+    assert!(s.indexes.is_empty());
+    s.append(b"log", b"again").unwrap();
+    assert_eq!(
+        read_from(&mut s, b"log", 0, 9).unwrap(),
+        [b"again".to_vec()]
+    );
+    assert_eq!(
+        s.records_from(b"nothing", 0, |_| true),
+        Err(Error::NotFound)
+    );
+}
+
+#[test]
+fn a_read_from_a_record_checks_what_it_reads() {
+    let mut mem = Mem::new(400);
+    mem.logging = false;
+    let mut s = Store::format(mem).unwrap();
+    let all = varied(&mut s, b"log", 400);
+    let blocks: Vec<u64> = s.object(b"log").unwrap().blocks().collect();
+    // Record numbers at the start of logical blocks.
+    let first =
+        |s: &Store<Mem>, i: usize| s.indexes[&b"log"[..]].points[i / CHECKPOINT_BLOCKS].first;
+    let from_2 = first(&s, 2 * CHECKPOINT_BLOCKS);
+    // A payload byte in block 18, between the second checkpoint and the
+    // third: its record's CRC fails.
+    let at = blocks[CHECKPOINT_BLOCKS + 2] as usize * BLOCK + RECORD_HEADER + 1;
+    s.dev.data[at] ^= 1;
+    assert_eq!(
+        read_from(&mut s, b"log", from_2 - 1, 1),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        read_from(&mut s, b"log", 0, usize::MAX),
+        Err(Error::Corrupt)
+    );
+    // A read from the third checkpoint on does not read that block: it
+    // neither needs nor checks it.
+    let want: Vec<Vec<u8>> = all[from_2 as usize..].to_vec();
+    assert_eq!(read_from(&mut s, b"log", from_2, usize::MAX).unwrap(), want);
+    s.dev.data[at] ^= 1;
+    // A changed chain value in the tail block fails the end checks.
+    let tail = *blocks.last().unwrap() as usize * BLOCK;
+    s.dev.data[tail + 8] ^= 1;
+    assert_eq!(read_from(&mut s, b"log", 399, 1), Err(Error::Corrupt));
+}
+
+/// One `evidence` tick's reads, as `bin/evidence` makes them (#355): the
+/// latest head, the records after what the collector holds (at most 60
+/// KiB), and a window of heads around them. `whole` reads each stream from
+/// its start, as `records` did before. The blocks read.
+fn tick_reads(s: &mut Store<Mem>, held: u64, whole: bool) -> u64 {
+    let before = s.dev.reads;
+    let heads = s.stat(b"audit/head/1").unwrap().records;
+    let read = |s: &mut Store<Mem>, path: &[u8], from: u64, room: usize| {
+        let mut used = 0;
+        if whole {
+            let mut i = 0;
+            s.records(path, |r| {
+                if i >= from && used + 4 + r.len() <= room {
+                    used += 4 + r.len();
+                }
+                i += 1;
+            })
+            .unwrap();
+        } else {
+            s.records_from(path, from, |r| {
+                used += 4 + r.len();
+                used <= room
+            })
+            .unwrap();
+        }
+    };
+    read(s, b"audit/head/1", heads - 1, 4096);
+    read(s, b"audit/log/1", held, 60 * 1024);
+    read(s, b"audit/head/1", held.saturating_sub(20), 4096);
+    s.dev.reads - before
+}
+
+#[test]
+fn an_evidence_tick_reads_the_same_however_long_the_trail() {
+    // #355: a trail of `n` records, each with its 160-byte signed head,
+    // and the collector 20 behind. Before, each tick read both streams
+    // whole; now, what it sends and at most a checkpoint's blocks more.
+    let mut costs = Vec::new();
+    for n in [500u64, 2000, 8000] {
+        let mut mem = Mem::new(2048);
+        mem.logging = false;
+        let mut s = Store::format(mem).unwrap();
+        for i in 0..n {
+            s.append(b"audit/log/1", &bytes(100, i as u8)).unwrap();
+            s.append(b"audit/head/1", &bytes(160, i as u8)).unwrap();
+        }
+        let mut s = Store::mount(s.into_device()).unwrap();
+        let first = tick_reads(&mut s, n - 20, false);
+        let now = tick_reads(&mut s, n - 20, false);
+        let before = tick_reads(&mut s, n - 20, true);
+        std::println!(
+            "{n} records: {before} blocks a tick before, {now} now ({first} the first after mount)"
+        );
+        costs.push((before, now));
+    }
+    let bound = 3 * (CHECKPOINT_BLOCKS as u64 + 1);
+    assert!(costs.iter().all(|&(_, now)| now <= bound), "{costs:?}");
+    assert!(costs.windows(2).all(|w| w[1].0 > 3 * w[0].0), "{costs:?}");
+    assert!(costs[2].0 > 20 * costs[2].1, "{costs:?}");
 }

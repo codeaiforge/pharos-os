@@ -132,6 +132,62 @@ pub fn head_at(heads: &[u8], count: u64) -> Option<&[u8]> {
         .last()
 }
 
+/// What `evidence` keeps of a boot between ticks (#355), in memory only:
+/// a restart starts with none and asks the collector again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Boot {
+    /// What the collector holds of it, as it last said; `None`: ask.
+    pub held: Option<u64>,
+    /// The head stream's record count when `latest` was read.
+    pub heads: u64,
+    /// Its latest signed head; empty until read.
+    pub latest: Vec<u8>,
+}
+
+impl Boot {
+    /// The count the latest head names.
+    pub fn newest(&self) -> Option<u64> {
+        head_count(&self.latest)
+    }
+
+    /// True if the latest head must be read again: the head stream now
+    /// holds `heads` records, and `latest` was read at another count.
+    pub fn stale(&self, heads: u64) -> bool {
+        self.latest.is_empty() || heads != self.heads
+    }
+
+    /// Keeps `head`, read as the last of `heads`; its count, or `None`
+    /// (and nothing kept) if it is not a head.
+    pub fn set_latest(&mut self, heads: u64, head: &[u8]) -> Option<u64> {
+        let count = head_count(head)?;
+        self.heads = heads;
+        self.latest = head.to_vec();
+        Some(count)
+    }
+
+    /// True if nothing of the boot is left to read or send: it `ended`
+    /// (a later boot exists, and `audit` writes only to the latest) and
+    /// the collector holds its latest head. Until a failure makes
+    /// `evidence` ask again ([`ask_again`]).
+    pub fn done(&self, ended: bool) -> bool {
+        ended && matches!((self.held, self.newest()), (Some(h), Some(n)) if h >= n)
+    }
+}
+
+/// Keeps the state of the `boots` in the store, dropping those rotated
+/// away.
+pub fn keep(state: &mut alloc::collections::BTreeMap<u32, Boot>, boots: &[u32]) {
+    state.retain(|b, _| boots.binary_search(b).is_ok());
+}
+
+/// After a failure: what the collector holds is asked again for every
+/// boot, done ones included; the heads read stay.
+pub fn ask_again(state: &mut alloc::collections::BTreeMap<u32, Boot>) {
+    for boot in state.values_mut() {
+        boot.held = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,5 +386,34 @@ mod tests {
         let mut f = frame(&records(2));
         f.pop();
         assert_eq!(framed(&f).count(), 1);
+    }
+
+    #[test]
+    fn a_boot_is_read_again_only_when_its_heads_grow() {
+        // #355: the latest head is kept between ticks.
+        let mut b = Boot::default();
+        assert!(b.stale(0), "nothing read yet");
+        assert_eq!(b.newest(), None);
+        assert!(!b.done(true), "nothing known");
+        assert_eq!(b.set_latest(3, &[0u8; 10]), None, "not a head");
+        assert!(b.stale(3));
+        assert_eq!(b.set_latest(3, &head(5)), Some(5));
+        assert!(!b.stale(3), "the same heads: kept");
+        assert!(b.stale(4), "a head more: read again");
+        // Done once ended and the collector holds its latest head.
+        b.held = Some(4);
+        assert!(!b.done(true), "one record still to send");
+        b.held = Some(5);
+        assert!(!b.done(false), "the latest boot still grows");
+        assert!(b.done(true));
+        // A failure asks again, done boots included; rotated boots go.
+        let mut state = alloc::collections::BTreeMap::new();
+        state.insert(1, b.clone());
+        state.insert(2, b);
+        ask_again(&mut state);
+        assert!(state.values().all(|b| b.held.is_none() && !b.done(true)));
+        assert!(state.values().all(|b| !b.stale(3)), "heads read stay");
+        keep(&mut state, &[2, 3]);
+        assert_eq!(state.keys().copied().collect::<Vec<_>>(), [2]);
     }
 }

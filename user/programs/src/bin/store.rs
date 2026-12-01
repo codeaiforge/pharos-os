@@ -311,13 +311,13 @@ impl Service {
             }
             Request::Space => return Err(Status::NoAccess),
             // A stream's records from `from`, for `evidence` (#348), each
-            // as its length and payload. `Store::records` checks each
-            // record before passing it on and the stream's count and head
-            // at the end; an error then answers its status, and the
-            // client must not use what was copied, as for `read`.
-            // ponytail: reads the stream from its start each time; an
-            // index of record offsets if the trail grows past what that
-            // allows once a second.
+            // as its length and payload, as many whole ones as fit.
+            // `Store::records_from` starts at the checkpoint of its record
+            // index before `from` (#355), so a read costs what it returns
+            // and at most 16 blocks more, not the whole stream; it checks
+            // each record before passing it on, and the stream's count and
+            // head when it reaches the end. An error answers its status,
+            // and the client must not use what was copied, as for `read`.
             Request::Records {
                 path: p,
                 from,
@@ -328,21 +328,19 @@ impl Service {
                 let buffer = buffer
                     .filter(|b| range_ok(b, at, len))
                     .ok_or(Status::NoBuffer)?;
-                let (mut i, mut count, mut used, mut full) = (0u64, 0u64, 0u64, false);
+                let (mut count, mut used) = (0u64, 0u64);
                 self.store
-                    .records(&path[..n], |r| {
+                    .records_from(&path[..n], from, |r| {
                         let size = 4 + r.len() as u64;
-                        if i >= from && !full {
-                            full = used + size > len;
+                        if used + size > len {
+                            return false;
                         }
-                        if i >= from && !full {
-                            let to = (at + used) as usize;
-                            buffer.write_bytes(to, &(r.len() as u32).to_le_bytes());
-                            buffer.write_bytes(to + 4, r);
-                            used += size;
-                            count += 1;
-                        }
-                        i += 1;
+                        let to = (at + used) as usize;
+                        buffer.write_bytes(to, &(r.len() as u32).to_le_bytes());
+                        buffer.write_bytes(to + 4, r);
+                        used += size;
+                        count += 1;
+                        true
                     })
                     .map_err(status)?;
                 out[1..9].copy_from_slice(&count.to_le_bytes());
