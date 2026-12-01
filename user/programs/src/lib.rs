@@ -21,6 +21,7 @@ pub mod models;
 pub mod net;
 pub mod output;
 pub mod policy;
+pub mod provider;
 pub mod sequence;
 pub mod supervise;
 pub mod system;
