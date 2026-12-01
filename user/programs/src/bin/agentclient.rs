@@ -49,7 +49,10 @@
 //! end; it prints `ok evidence: an inference ran to its end`. Argument
 //! 24: the `broker` kernel (#366), started by `init`: the same task, its
 //! inference through the model broker; it prints `ok broker: an inference
-//! ran to its end`.
+//! ran to its end`. Then (#370) one `remoter` `remote` task, the remote
+//! models through the broker and the mock provider: it prints `broker:
+//! remoter ended: <result>` and `ok broker: the remote models' cases
+//! passed`.
 
 #![no_std]
 #![no_main]
@@ -223,7 +226,7 @@ fn main(arg: u64) -> u64 {
         return evidence(&c, b"evidence");
     }
     if arg == 24 {
-        return evidence(&c, b"broker");
+        return evidence(&c, b"broker") + remote(&c);
     }
     if arg == 18 {
         return guest(c);
@@ -806,6 +809,28 @@ fn evidence(c: &Client, kernel: &[u8]) -> u64 {
     };
     let word: &[u8] = if ok { b"ok " } else { b"FAILED " };
     let _ = debug_write(CONSOLE, &[word, kernel, line].concat());
+    u64::from(!ok)
+}
+
+/// The `broker` kernel's `remoter` task (#370): its result printed whole
+/// (the kernel checks it, and the runner that it holds no provider key).
+fn remote(c: &Client) -> u64 {
+    let done = (c.submit(b"remoter", b"remote").ok()).and_then(|task| c.wait(task, 170));
+    let Some((s, result)) = done else {
+        let _ = debug_write(CONSOLE, b"FAILED broker: the remoter task did not end");
+        return 1;
+    };
+    let _ = debug_write(
+        CONSOLE,
+        &[&b"broker: remoter ended: "[..], &result].concat(),
+    );
+    let ok = s.state == State::Done && result.starts_with(b"remote ok");
+    let line: &[u8] = if ok {
+        b"ok broker: the remote models' cases passed"
+    } else {
+        b"FAILED broker: the remoter task failed"
+    };
+    let _ = debug_write(CONSOLE, line);
     u64::from(!ok)
 }
 

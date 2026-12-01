@@ -49,6 +49,8 @@
 //! - `keeper-d` (#108): started after the audit service died, so its grants
 //!   could not be recorded and it has none: reading its file is refused;
 //!   completes with `d ok`.
+//! - `remote` (agent `remoter`, the `broker` kernel, #370): see
+//!   [`Agent::remote`].
 //! - `https` (agent `fetcher`, the `vault` kernel, #284): see
 //!   [`Agent::https`].
 //! - `net-quiet` (agent `listener`, the `agents_net` kernel, #109): holds
@@ -176,7 +178,7 @@ use pharos_proto::agents::{
     MAX_DATAGRAM, NO_AUDIT, NO_SESSION, Request, encode,
 };
 use pharos_proto::gateway::{self, Answered};
-use pharos_proto::infer::{IDLE_US, Started, Tokens};
+use pharos_proto::infer::{IDLE_US, Started, Status, Tokens};
 use pharos_proto::knowledge::{self, Author, Kind, List, Put, Source, Summary, flag};
 use pharos_proto::permission::Permission;
 use pharos_proto::{Reader, status};
@@ -408,6 +410,88 @@ impl Agent {
             return self.fail(b"no text");
         }
         self.complete(&text)
+    }
+
+    /// One generation through the runtime: `model`'s whole text, or the
+    /// status `INFER` or a `NEXT` answered.
+    fn generated(&self, model: u8, max_new: u16, prompt: &[u8]) -> Result<Vec<u8>, u8> {
+        let mut out = [0u8; 256];
+        self.buffer.write_bytes(0, prompt);
+        let req = Request::Infer {
+            model,
+            max_new,
+            prompt_len: prompt.len() as u32,
+        };
+        let (code, n) = self.call(&req, &mut out);
+        if Started::parse(&out[..n]).is_none() {
+            return Err(code);
+        }
+        let mut text = Vec::new();
+        loop {
+            let (code, n) = self.call(&Request::Next, &mut out);
+            let Some(t) = Tokens::parse(&out[..n]) else {
+                return Err(code);
+            };
+            text.extend_from_slice(t.text);
+            if t.stop.is_some() {
+                return Ok(text);
+            }
+        }
+    }
+
+    /// The `broker` kernel's agent (#370, broker.md): remote model 35, in
+    /// the broker's table but not granted, is the runtime's `NO_ACCESS`;
+    /// 40, granted but in neither table, the broker's `NO_MODEL`. Model 32
+    /// (the mock provider's Messages route), with a prompt holding every
+    /// planted secret (`pharos_services::BROKER_PLANTED`; the runner checks
+    /// none reached the provider), answers the mock's fixed text; 33 (its
+    /// Chat route) too; 34, whose route answers 503, falls back to the test
+    /// model and gives exactly model 2's text for the same prompt. No text
+    /// holds the provider's key. Completes with `remote ok: <32's text> /
+    /// <33's text>`.
+    fn remote(&self) -> u64 {
+        let key = pharos_services::TEST_SECRET_VALUE.as_bytes();
+        let has = |hay: &[u8], what: &[u8]| hay.windows(what.len()).any(|w| w == what);
+        if self.generated(35, 8, b"hello").err() != Some(status::NO_ACCESS) {
+            return self.fail(b"remote model 35, not granted, was not refused NO_ACCESS");
+        }
+        if self.generated(40, 8, b"hello").err() != Some(Status::NoModel as u8) {
+            return self.fail(b"model 40, in neither table, was not the broker's NO_MODEL");
+        }
+        let mut prompt = Vec::from(&b"Summarize this note:"[..]);
+        for secret in pharos_services::BROKER_PLANTED {
+            prompt.extend_from_slice(b" ");
+            prompt.extend_from_slice(secret.as_bytes());
+        }
+        prompt.extend_from_slice(b" end of note.");
+        let messages = match self.generated(32, 32, &prompt) {
+            Ok(t) => t,
+            Err(_) => return self.fail(b"remote model 32 (messages) failed"),
+        };
+        if messages != pharos_services::MOCK_MESSAGES.0.as_bytes() {
+            return self.fail(b"remote model 32 did not give the mock's text");
+        }
+        let chat = match self.generated(33, 32, b"Say hello.") {
+            Ok(t) => t,
+            Err(_) => return self.fail(b"remote model 33 (chat) failed"),
+        };
+        if chat != pharos_services::MOCK_CHAT.0.as_bytes() {
+            return self.fail(b"remote model 33 did not give the mock's text");
+        }
+        // The test model's context is 64: a short prompt and 20 tokens.
+        let Ok(local) = self.generated(2, 20, b"hello hello") else {
+            return self.fail(b"the test model failed");
+        };
+        let Ok(fallback) = self.generated(34, 20, b"hello hello") else {
+            return self.fail(b"remote model 34 did not fall back");
+        };
+        if local.is_empty() || fallback != local {
+            return self.fail(b"remote model 34's fallback did not give model 2's text");
+        }
+        if [&messages, &chat, &fallback].iter().any(|t| has(t, key)) {
+            return self.fail(b"the provider's key reached the agent");
+        }
+        self.complete(&[&b"remote ok: "[..], &messages, b" / ", &chat].concat())
     }
 
     /// `DATA_GET name`: the status, and the file if found.
@@ -2871,6 +2955,7 @@ fn main(_: u64) -> u64 {
         },
         b"fail" => a.fail(b"asked to fail"),
         b"infer" => a.infer(),
+        b"remote" => a.remote(),
         b"probe" => a.probe(),
         b"keys" => a.keys(),
         b"resume" if task.attempt == 1 => {

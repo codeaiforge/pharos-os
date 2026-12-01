@@ -85,19 +85,18 @@ pub fn routes(arg: u64) -> &'static [Route] {
         10 => &SECRETS_ROUTES,
         11..=13 => &VAULT_ROUTES,
         14 => &EVIDENCE_ROUTES,
-        // The mock provider's routes come with #370.
-        15 => &[],
+        15 => &BROKER_ROUTES,
         _ => &[],
     }
 }
 
 /// The remote models of the table `init` runs for its argument (broker.md,
 /// #369), beside its routes ([`routes`]): the broker reads them by its own
-/// argument, which `check` keeps equal to the gateway's. None yet: the
-/// mock provider's come with #370.
+/// argument, which `check` keeps equal to the gateway's. Only the `broker`
+/// kernel's, on the mock provider (#370).
 pub fn remote_models(arg: u64) -> &'static [RemoteModel] {
     match arg {
-        15 => &[],
+        15 => &BROKER_MODELS,
         _ => &[],
     }
 }
@@ -1375,13 +1374,134 @@ const fn evidence_table(boot: [Service; 9]) -> [Service; 13] {
     ]
 }
 
+/// A route of the `broker` kernel's mock provider (#370, broker.md, "The
+/// mock provider"): `scripts/vault-test-server.py` on the `vault` kernel's
+/// destination, the test secret as the provider's key, the broker alone.
+const fn provider(
+    name: &'static str,
+    path: &'static str,
+    header: (&'static str, &'static str),
+    headers: &'static [(&'static str, &'static str)],
+) -> Route {
+    Route {
+        name,
+        dest: 0,
+        method: "POST",
+        path,
+        query: false,
+        secret: Some(TEST_SECRET_NAME),
+        header,
+        headers,
+        max_body: 4096,
+        max_answer: 4096,
+        clients: &[crate::GATEWAY_BROKER],
+        approve: Approve::None,
+        quiet: false,
+    }
+}
+
+/// The `broker` kernel's routes (#370): `messages` and `chat`, the mock
+/// provider's two formats, each with its provider's header for the key,
+/// and `down`, which the mock answers 503.
+const BROKER_ROUTES: [Route; 3] = [
+    provider(
+        "messages",
+        "/v1/messages",
+        ("x-api-key", ""),
+        &[
+            ("anthropic-version", "2023-06-01"),
+            ("Content-Type", "application/json"),
+        ],
+    ),
+    provider(
+        "chat",
+        "/v1/chat/completions",
+        ("Authorization", "Bearer "),
+        &[("Content-Type", "application/json")],
+    ),
+    provider(
+        "down",
+        "/v1/down",
+        ("Authorization", "Bearer "),
+        &[("Content-Type", "application/json")],
+    ),
+];
+
+/// The `broker` kernel's remote models (#370): 32 in the Messages format,
+/// 33 in the Chat format, 34 on `down`, falling back to the test model
+/// (2), and 35, which no agent is granted.
+const BROKER_MODELS: [RemoteModel; 4] = [
+    RemoteModel {
+        number: 32,
+        route: "messages",
+        model: "mock-messages",
+        format: crate::Format::Messages,
+        context: 2048,
+        max_new: 64,
+        fallback: None,
+    },
+    RemoteModel {
+        number: 33,
+        route: "chat",
+        model: "mock-chat",
+        format: crate::Format::Chat,
+        context: 2048,
+        max_new: 64,
+        fallback: None,
+    },
+    RemoteModel {
+        number: 34,
+        route: "down",
+        model: "mock-down",
+        format: crate::Format::Chat,
+        context: 2048,
+        max_new: 64,
+        fallback: Some(2),
+    },
+    RemoteModel {
+        number: 35,
+        route: "messages",
+        model: "mock-messages",
+        format: crate::Format::Messages,
+        context: 2048,
+        max_new: 64,
+        fallback: None,
+    },
+];
+
+/// What the mock provider answers (`scripts/vault-test-server.py`, which
+/// holds the same text): the Messages route's text and model (short, so
+/// the runtime's `remote` record keeps it whole beside the HMAC), and its
+/// input and output tokens.
+pub const MOCK_MESSAGES: (&str, &str, u32, u32) = ("mock messages answer", "mock-1", 42, 7);
+/// The Chat route's.
+pub const MOCK_CHAT: (&str, &str, u32, u32) = ("mock chat answer", "mock-2", 40, 6);
+
+/// The obviously fake secrets the `broker` kernel's agent plants in its
+/// Messages prompt (#370), one or more of each kind redaction knows, with
+/// the kind's count: the runner checks none reaches the mock provider.
+/// None is a credential.
+pub const BROKER_PLANTED: [&str; 7] = [
+    "-----BEGIN PRIVATE KEY-----\nNOT-A-REAL-KEY-FOR-TESTS\n-----END PRIVATE KEY-----",
+    "sk-ant-FAKE-test-0000-0000-NOTREAL",
+    "AKIAFAKETESTNOTREAL0",
+    "ghp_FAKEtestNOTrealFAKEtest0000",
+    "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.",
+    "4111 1111 1111 1111",
+    "planted.person@example.com",
+];
+/// Their counts by kind: key, token, card, email.
+pub const BROKER_PLANTED_KINDS: [u16; 4] = [1, 4, 1, 1];
+
 /// The `broker` kernel (#366, broker.md): the `vault` table's services up
-/// to the gateway (15 as the vault's and the gateway's argument, with no
-/// routes yet), the model broker between the runtime and the inference
-/// service, the runtime on policy table 1 with `SEND` on the broker at its
-/// handle 5, where it held the inference service, `agentclient` 24, which
-/// runs one `worker` inference, and then `inferclient` 6, a second client
-/// of the broker (badge 2), which checks the text and the refusals.
+/// to the gateway (15 as the vault's and the gateway's argument: the mock
+/// provider's routes, #370), the model broker between the runtime and the
+/// inference service, the runtime on policy table 7 (`worker` and
+/// `remoter`, #370) with `SEND` on the broker at its handle 5, where it
+/// held the inference service, `agentclient` 24, which runs one `worker`
+/// inference and then `remoter`'s remote cases, and then `inferclient` 6,
+/// a second client of the broker (badge 2), which checks the text and the
+/// refusals.
 pub const BROKER: &[Service] = &broker_table(BOOT_ENTRIES);
 
 /// The broker's handles (broker.md): the console, its endpoint, the report
@@ -1437,7 +1557,7 @@ const fn broker_table(boot: [Service; 9]) -> [Service; 14] {
     vault.arg = 15;
     gateway.arg = 15;
     let mut runtime = boot[AGENTS];
-    runtime.arg = 1;
+    runtime.arg = 7;
     runtime.caps = &BROKER_RUNTIME_CAPS;
     runtime.after = &[2, BROKER_ENTRY, 6];
     [

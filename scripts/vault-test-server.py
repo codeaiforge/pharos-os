@@ -8,6 +8,20 @@ server on Python's standard library only, started by `cargo xtask`.
                names the body by the first 16 hex digits of its SHA-256
                (#328): test bodies only, never a header
 
+The mock model provider of the `broker` kernel (#370, broker.md, "The mock
+provider"), each path checking its provider's header for the key and
+logging the body it was sent whole (the broker's redacted prompt, which
+must hold no planted secret), as `POST <path> auth=<ok|wrong> body <body>`:
+
+  POST /v1/messages          200, a fixed Messages answer if `x-api-key`
+                             is the secret, else 401
+  POST /v1/chat/completions  200, a fixed chat completion if
+                             `Authorization` is `Bearer <secret>`, else 401
+  POST /v1/down              503 with the same check, for the fallback
+
+The answers' texts, models, and token counts are
+`pharos_services::MOCK_MESSAGES` and `MOCK_CHAT`.
+
 The secret is read from the secrets file the machine gets (the value of
 `test-token`). The log names each request and whether its header was the
 expected one, never the header or the secret.
@@ -17,8 +31,48 @@ Usage: vault-test-server.py PORT CERT KEY SECRETS LOG
 
 import hashlib
 import http.server
+import json
 import ssl
 import sys
+
+# pharos_services::MOCK_MESSAGES and MOCK_CHAT: text, model, input and
+# output tokens.
+MESSAGES = ("mock messages answer", "mock-1", 42, 7)
+CHAT = ("mock chat answer", "mock-2", 40, 6)
+
+
+def messages_answer():
+    text, model, given, made = MESSAGES
+    return {
+        "id": "msg_mock",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": given, "output_tokens": made},
+    }
+
+
+def chat_answer():
+    text, model, given, made = CHAT
+    return {
+        "id": "chatcmpl-mock",
+        "object": "chat.completion",
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": given,
+            "completion_tokens": made,
+            "total_tokens": given + made,
+        },
+    }
 
 
 def main():
@@ -26,15 +80,21 @@ def main():
     with open(secrets, encoding="ascii") as f:
         values = dict(line.rstrip("\n").split(" ", 1) for line in f if line.strip())
     expected = "Bearer " + values["test-token"]
+    # The provider's header for its key, by path (broker.md).
+    providers = {
+        "/v1/messages": ("x-api-key", values["test-token"]),
+        "/v1/chat/completions": ("Authorization", expected),
+        "/v1/down": ("Authorization", expected),
+    }
     log = open(log_path, "a", buffering=1, encoding="ascii")
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def answer(self, code, body):
+        def answer(self, code, body, kind="text/plain"):
             data = body.encode("ascii")
             self.send_response(code)
-            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Connection", "close")
             self.end_headers()
@@ -59,8 +119,30 @@ def main():
                 log.write(f"{self.command} {self.path} unknown\n")
                 self.answer(404, "not found")
 
+        def provider(self, body):
+            header, want = providers[self.path]
+            ok = self.headers.get(header) == want
+            # The body whole: the redacted prompt, never a header. Escaped
+            # so a line holds one request.
+            text = body.decode("utf-8", "backslashreplace").encode("unicode_escape")
+            log.write(
+                f"POST {self.path} auth={'ok' if ok else 'wrong'} body "
+                f"{text.decode('ascii')}\n"
+            )
+            if not ok:
+                self.answer(401, "unauthorized")
+            elif self.path == "/v1/messages":
+                self.answer(200, json.dumps(messages_answer()), "application/json")
+            elif self.path == "/v1/chat/completions":
+                self.answer(200, json.dumps(chat_answer()), "application/json")
+            else:
+                self.answer(503, "unavailable")
+
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path in providers:
+                self.provider(body)
+                return
             log.write(f"POST {self.path} body {hashlib.sha256(body).hexdigest()[:16]}\n")
             if self.path == "/items" and self.authorized():
                 self.answer(201, f"created {len(body)}")

@@ -4,19 +4,32 @@
 //! test person), the test authority as the image's root, and the `vault`
 //! kernel's secrets file through `fw_cfg`. The kernel starts `init` with
 //! the `broker` table (argument 15): the boot services up to `trust`, the
-//! TLS service, the vault, the gateway (no routes yet), the broker between
-//! the runtime and the inference service, the runtime with `SEND` on the
-//! broker at its inference handle, `agentclient` 24, which runs one
-//! `worker` inference through it, and `inferclient` 6, the broker's second
-//! client, which checks the text against the host's, the refusals (remote
-//! model numbers `NO_MODEL`: the table has none until #370), and `ORIGIN`
+//! TLS service, the vault, the gateway (the mock provider's three routes,
+//! #370), the broker between the runtime and the inference service, the
+//! runtime (policy table 7) with `SEND` on the broker at its inference
+//! handle, `agentclient` 24, which runs one `worker` inference through it
+//! and then the `remoter` agent's remote cases (#370), and `inferclient`
+//! 6, the broker's second client, which checks the text against the
+//! host's, the refusals (models in neither table `NO_MODEL`), and `ORIGIN`
 //! of a local model's session (`NOT_FOUND`, #369).
+//!
+//! `remoter` (#370, `testagent`'s `remote`): remote model 35, not granted,
+//! refused by the runtime; model 40, in neither table, the broker's
+//! `NO_MODEL`; model 32 through the mock provider's Messages route with a
+//! prompt of planted secrets, and 33 through its Chat route, each the
+//! mock's text; 34, whose route answers 503, model 2's text (the
+//! fallback); no text holding the provider's key. The runner
+//! (`cargo xtask`) runs the mock provider (`scripts/vault-test-server.py`)
+//! and checks after the boot that its log holds every redaction marker
+//! and none of the planted secrets, and that the trail records each
+//! remote call with its tokens, agent, and owner, the fallback as `f2`,
+//! and the key nowhere.
 //!
 //! `init` sends the broker `RELEASE` for `inferclient`'s badge when it
 //! exits. Then every live service must hold exactly its manifest: the broker its
 //! console, endpoint, report endpoint, the inference service, and the
-//! gateway as client 3, and no store, key, or audit client. #370 extends
-//! this kernel with the mock provider. Runs under UEFI (D-009).
+//! gateway as client 3, and no store, key, or audit client. Runs under
+//! UEFI (D-009).
 
 #![no_std]
 #![no_main]
@@ -42,7 +55,7 @@ const CLIENT_STEPS: [&str; 14] = [
     "broker version 2: VERSION, supported 1 to 1",
     "broker LIMIT and RELEASE from a client: NO_ACCESS",
     "broker GENERATE with no buffer: NO_BUFFER",
-    "broker GENERATE with remote models 32 and 63: NO_MODEL",
+    "broker GENERATE with models 40 and 63, in neither table: NO_MODEL",
     "broker GENERATE with model 9: the service's NO_MODEL",
     "broker GENERATE: a session, 5 prompt tokens",
     "broker NEXT until the token limit",
@@ -129,6 +142,25 @@ fn run(t: &mut TestRun) {
     t.check(
         "the worker's inference through the broker ran to its end",
         has(b"ok broker: an inference ran to its end"),
+    );
+    // #370: the remote models through the mock provider.
+    t.check(
+        "remoter's remote cases: 35 refused, 40 NO_MODEL, 32 and 33 answered, 34 fell back",
+        has(b"ok broker: the remote models' cases passed"),
+    );
+    let answer = alloc::format!(
+        "broker: remoter ended: remote ok: {} / {}",
+        pharos_services::MOCK_MESSAGES.0,
+        pharos_services::MOCK_CHAT.0
+    );
+    t.check(
+        "the agent got the mock provider's Messages and Chat texts",
+        has(answer.as_bytes()),
+    );
+    let key = pharos_services::TEST_SECRET_VALUE.as_bytes();
+    t.check(
+        "the provider's key is on no console line",
+        !lines.iter().any(|l| l.windows(key.len()).any(|w| w == key)),
     );
     for step in CLIENT_STEPS {
         let want = alloc::format!("ok {step}");

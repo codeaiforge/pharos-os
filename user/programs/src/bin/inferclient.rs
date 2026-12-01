@@ -33,8 +33,9 @@
 //! - 6 (#366): under `init` in the `broker` table, handle 2 is the model
 //!   broker (client 2), not the service: its `INFO` is the service's, a
 //!   version 2 request, a client's `LIMIT` and `RELEASE`, no buffer, the
-//!   remote models 32 and 63 (`NO_MODEL`: the table has none yet, #370)
-//!   and the local model 9 (the service's `NO_MODEL`) are refused; "hello
+//!   models 40 and 63 (`NO_MODEL`: in neither the service's table nor the
+//!   broker's, whose remote models are 32 to 35, #370) and the local model
+//!   9 (the service's `NO_MODEL`) are refused; "hello
 //!   hello" with the test model gives the host's text; `RESULT` is the
 //!   service's record; `ORIGIN` is `NOT_FOUND` for it (#369).
 
@@ -597,8 +598,8 @@ fn broker(f: &mut u64) {
     buffer.write_bytes(0, PROMPT);
     report(
         f,
-        "broker GENERATE with remote models 32 and 63: NO_MODEL",
-        [32, 63]
+        "broker GENERATE with models 40 and 63, in neither table: NO_MODEL",
+        [40, 63]
             .iter()
             .all(|&m| status(&call(reply, generate(m), SHORT_US)) == Status::NoModel),
     );

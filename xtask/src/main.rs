@@ -5268,6 +5268,139 @@ fn vault_audit(image: &Path, log: &str, server_log: &Path) -> Result<()> {
     Ok(())
 }
 
+/// After the `broker` kernel (#370, broker.md): the mock provider was
+/// sent each remote request with its key, the Messages prompt with every
+/// redaction marker and none of the planted secrets; the key is in neither
+/// the trail, the console, nor the server's log; and the trail records
+/// each remote call by the runtime, as `remoter` (owner `admin`), with the
+/// provider's tokens, the redaction count, and the fallback, and the
+/// gateway's request on each route as client 3.
+fn broker_audit(image: &Path, log: &str, server_log: &Path) -> Result<()> {
+    let key = pharos_services::TEST_SECRET_VALUE;
+    let seen = fs::read_to_string(server_log).map_err(io_err("cannot read", server_log))?;
+    let bodies = |path: &str| -> Vec<&str> {
+        let head = format!("POST {path} auth=ok body ");
+        seen.lines()
+            .filter_map(|l| l.strip_prefix(head.as_str()))
+            .collect()
+    };
+    let (messages, chat, down) = (
+        bodies("/v1/messages"),
+        bodies("/v1/chat/completions"),
+        bodies("/v1/down"),
+    );
+    if (messages.len(), chat.len(), down.len()) != (1, 1, 1) {
+        return Err(format!(
+            "the mock provider was not sent one request on each route with its key:\n{seen}"
+        ));
+    }
+    if seen.contains("auth=wrong") || seen.contains(key) {
+        return Err(format!("the mock provider saw a wrong header:\n{seen}"));
+    }
+    for marker in ["key", "token", "card", "email"] {
+        let m = format!("[redacted {marker}]");
+        if !messages[0].contains(&m) {
+            return Err(format!("the Messages prompt has no {m}: {}", messages[0]));
+        }
+    }
+    // Each planted secret, and a part of it no marker holds.
+    for planted in pharos_services::BROKER_PLANTED {
+        let parts = planted
+            .split(['\n', ' ', '.', '@'])
+            .filter(|p| p.len() >= 4);
+        for part in parts.chain([planted]) {
+            if seen.contains(part) {
+                return Err(format!(
+                    "a planted secret reached the mock provider ({part:?}):\n{seen}"
+                ));
+            }
+        }
+    }
+    let streams = store_image::audit(image)?;
+    let lines: Vec<&String> = streams.iter().flat_map(|(_, l)| l).collect();
+    if lines.iter().any(|l| l.contains(key)) || log.contains(key) {
+        return Err("the provider's key reached the audit trail or the console".into());
+    }
+    let show = |why: String| {
+        println!("  audit trail:");
+        for l in &lines {
+            println!("    {l}");
+        }
+        Err(why)
+    };
+    // `remoter`'s attempt, and its owner.
+    let Some(start) = lines
+        .iter()
+        .find(|l| l.contains(" client 3 Event start remoter task ") && l.contains(" owner admin"))
+    else {
+        return show("the trail has no start of remoter by its owner admin".into());
+    };
+    let Some(attempt) = start
+        .split(" remoter task ")
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+    else {
+        return show("the start record names no task".into());
+    };
+    // The runtime's `infer` events of the attempt, in order: each remote
+    // one after the `o` event of the same session (broker.md, "The
+    // records").
+    let head = format!(" client 3 Event infer remoter task {attempt} ");
+    let events: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains(&head))
+        .copied()
+        .collect();
+    let (m, c) = (pharos_services::MOCK_MESSAGES, pharos_services::MOCK_CHAT);
+    let redacted: u16 = pharos_services::BROKER_PLANTED_KINDS.iter().sum();
+    for (model, tokens, remote) in [
+        // The provider's tokens in the outcome; the route, the model the
+        // provider reported, and the redactions in the remote event.
+        (
+            32,
+            format!(" {} {}", m.2, m.3),
+            format!("remote messages {} r{redacted} s", m.1),
+        ),
+        (
+            33,
+            format!(" {} {}", c.2, c.3),
+            format!("remote chat {} r0 s", c.1),
+        ),
+        // The fallback: the local model's tokens, the model `-`, and `f2`.
+        (34, String::new(), "remote down - r0 f2 s".into()),
+    ] {
+        let want = format!(" model {model} infer outcome 1 {remote}");
+        let r = events.iter().position(|l| l.contains(&want));
+        let o = r.and_then(|r| r.checked_sub(1)).map(|o| events[o]);
+        if !o.is_some_and(|o| o.contains(" outcome 1 o") && o.ends_with(&tokens)) {
+            return show(format!(
+                "model {model}: no `o` event ending {tokens:?} just before {want:?}"
+            ));
+        }
+    }
+    for want in [
+        // The runtime refused 35, not granted; 40 reached the broker.
+        format!(" client 3 Event refuse remoter task {attempt} model 35 "),
+        format!(" client 3 Intent infer remoter task {attempt} model 40 "),
+        // The gateway's requests, as the broker (client 3), on each route.
+        " c3 POST ".into(),
+        " messages/v1/messages".into(),
+        " chat/v1/chat/completions".into(),
+        " down/v1/down".into(),
+        "vault outcome 1 release messages secret test-token".into(),
+        "status 0 sent http 503 ".into(),
+    ] {
+        if !lines.iter().any(|l| l.contains(&want)) {
+            return show(format!("the audit trail has no record like {want:?}"));
+        }
+    }
+    println!("  audit trail: {} records; remoter's:", lines.len());
+    for l in lines.iter().filter(|l| l.contains(" remoter task ")) {
+        println!("    {l}");
+    }
+    Ok(())
+}
+
 /// After the `approval` kernel (#328): the server received exactly the
 /// approved bodies, each once (by the first 16 hex digits of its SHA-256),
 /// and none of the refused; and the trail holds each answer by its person.
@@ -6359,11 +6492,14 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         || name == BROKER_TEST
     {
         // The boot image, with the test authority as its one root and
-        // `fetcher`'s manifest (#284, #328), or `worker`'s (#352, #366).
-        let manifest = if name == EVIDENCE_TEST || name == BROKER_TEST {
-            "agents/worker.manifest"
+        // `fetcher`'s manifest (#284, #328), or `worker`'s (#352, #366),
+        // and `remoter`'s (#370).
+        let manifests: &[&str] = if name == EVIDENCE_TEST {
+            &["agents/worker.manifest"]
+        } else if name == BROKER_TEST {
+            &["agents/worker.manifest", "agents/remoter.manifest"]
         } else {
-            "agents/fetcher.manifest"
+            &["agents/fetcher.manifest"]
         };
         let mut files = programs.clone();
         files.push((
@@ -6372,7 +6508,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         ));
         files.extend(
             (fs_image::TEST_MANIFESTS.iter())
-                .filter(|(path, _)| *path == manifest)
+                .filter(|(path, _)| manifests.contains(path))
                 .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec())),
         );
         kernel_modules(paths, &files)?
@@ -6475,7 +6611,11 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
     } else {
         None
     };
-    let _vault_server = if name == VAULT_TEST || name == APPROVAL_TEST || name == BRIDGE_TEST {
+    let _vault_server = if name == VAULT_TEST
+        || name == APPROVAL_TEST
+        || name == BRIDGE_TEST
+        || name == BROKER_TEST
+    {
         Some(vault_server::start(&out.join("tls"), &out.join("secrets"))?)
     } else {
         None
@@ -6769,6 +6909,12 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
             )
         } else if name == EVIDENCE_TEST && run.status == Some(33) {
             evidence_audit(&out, &clean_log(&run.log))
+        } else if name == BROKER_TEST && run.status == Some(33) {
+            broker_audit(
+                &out.join(STORE_IMAGE),
+                &clean_log(&run.log),
+                &out.join("tls").join("vault-server.log"),
+            )
         } else if name == VAULT_TEST && run.status == Some(33) {
             vault_audit(
                 &out.join(STORE_IMAGE),

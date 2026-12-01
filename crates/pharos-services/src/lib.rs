@@ -1167,6 +1167,18 @@ mod tests {
         assert_eq!(routes(10).len(), 3);
         assert_eq!(routes(11).len(), 7);
         assert_eq!(routes(12).len(), 7);
+        // The `broker` kernel's mock provider (#370): three routes for the
+        // broker alone, four remote models, one falling back to model 2.
+        assert_eq!(routes(15).len(), 3);
+        assert!(routes(15).iter().all(|r| r.clients == [GATEWAY_BROKER]));
+        assert_eq!(remote_models(15).len(), 4);
+        assert_eq!(
+            (remote_models(15).iter())
+                .filter_map(|m| m.fallback)
+                .collect::<std::vec::Vec<_>>(),
+            [2]
+        );
+        assert_eq!(gateway_dests(BROKER), Some(1));
         assert_eq!(gateway_dests(BRIDGE), Some(1));
         assert_eq!(gateway_dests(VAULT), Some(1));
         // A table with a marked route lets its `trust` approve (#325).

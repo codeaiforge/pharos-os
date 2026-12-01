@@ -24,7 +24,8 @@
 //! `agents_crash` test kernels; 2: `budgets`; 3: the `vault` kernel's
 //! `fetcher`, #284; 4: the `bridge` kernel's `guest`, #298, #300; 5: the
 //! `approval` kernel's `fetcher`, #328; 6: the `policy` kernel's `worker`
-//! and `spare`, #339).
+//! and `spare`, #339; 7: the `broker` kernel's `worker` and `remoter`,
+//! #370).
 //!
 //! Each policy entry's manifest, `agents/<name>.manifest`, is read and
 //! checked at start; an agent whose manifest is missing or refused never
@@ -615,6 +616,23 @@ const POLICY_TABLE: &[Entry] = &[
     TEST[0],
     Entry {
         name: b"spare",
+        ..TEST[0]
+    },
+];
+
+/// The `broker` kernel's table (#370, broker.md): the test table's
+/// `worker`, and `remoter`, granted the test model, the remote models 32
+/// to 34, and 40, which neither the inference service nor the broker has;
+/// not 35, a remote model of the broker's table, which the runtime must
+/// refuse.
+const BROKER_TABLE: &[Entry] = &[
+    TEST[0],
+    Entry {
+        name: b"remoter",
+        models: 1 << 2 | 1 << 32 | 1 << 33 | 1 << 34 | 1 << 40,
+        attempts: 1,
+        progress_ms: 60_000,
+        task_ms: 180_000,
         ..TEST[0]
     },
 ];
@@ -5316,6 +5334,8 @@ fn main(arg: u64) -> u64 {
         5 => (HTTPS_TABLE, &[]),
         // The `policy` kernel (#339): `worker` and `spare`, short timeouts.
         6 => (POLICY_TABLE, &[]),
+        // The `broker` kernel (#370): `worker` and `remoter`.
+        7 => (BROKER_TABLE, &[]),
         _ => (&[], &[]),
     };
     let Ok(reply) = endpoint_create() else {
