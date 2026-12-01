@@ -22,6 +22,7 @@ pub mod net;
 pub mod output;
 pub mod policy;
 pub mod provider;
+pub mod redact;
 pub mod sequence;
 pub mod supervise;
 pub mod system;
