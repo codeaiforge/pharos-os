@@ -166,7 +166,8 @@ pub mod action {
     pub const IDENTITY: u8 = 31;
     /// A runtime policy bundle (#337, policy.md), from the runtime:
     /// `offered <v> <8 hex>`, `refused <v> <reason>`, `applied <v> <8
-    /// hex>`, and, at its start, `compiled <reason>`.
+    /// hex>`, and, at its start, `compiled <reason>`; since #361 a load's
+    /// ask's records start `ask #<n> ` (`ask #<n> offered <v> <8 hex>`).
     pub const POLICY: u8 = 32;
     /// The evidence stream (#348, evidence.md), from the `evidence`
     /// service: `started`, `failing <what>` at the first failure, and `ok

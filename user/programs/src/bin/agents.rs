@@ -4444,6 +4444,14 @@ impl Runtime {
         }
         self.next_request = self.next_request.wrapping_add(1).max(1);
         let number = self.next_request;
+        // The ask is recorded before it is put (#361), as a payload ask is
+        // (#330): the agent, task, attempt, and permission, with its
+        // number, so pending asks come from the trail. No record, no ask.
+        let agent = self.agent_of(task);
+        let detail = approval::permission_ask_detail(number, for_ms);
+        if !self.permission_event(&agent, task, action::APPROVE, p, outcome::NONE, &detail) {
+            return Asked::Refused;
+        }
         let asked = self.tell_trust(&trust::Request::Approve {
             number,
             name: entry.name,
@@ -4453,6 +4461,8 @@ impl Runtime {
         });
         // `trust` unreachable means no (D-018 item 4).
         if !asked {
+            let why = approval::of_ask(number, b"trust not answering");
+            self.permission_event(&agent, task, action::REFUSE, p, outcome::REFUSED, &why);
             self.close(task, p, true);
             return Asked::Refused;
         }
@@ -4487,6 +4497,7 @@ impl Runtime {
         }
         // An approval is given only once recorded; anything else is a
         // refusal, recorded when the trail can be.
+        // Each end names its ask (#361).
         let approved = how == trust::Resolution::Granted
             && self.permission_event(
                 &agent,
@@ -4494,7 +4505,7 @@ impl Runtime {
                 action::APPROVE,
                 q.permission,
                 outcome::OK,
-                b"user",
+                &approval::of_ask(number, b"user"),
             );
         let how = if how == trust::Resolution::Granted && !approved {
             trust::Resolution::Refused
@@ -4504,7 +4515,8 @@ impl Runtime {
         if how != trust::Resolution::Granted {
             // An expiry is recorded `expire` (#330).
             let (act, why) = approval::ended(how, mismatch);
-            self.permission_event(&agent, q.task, act, q.permission, outcome::REFUSED, why);
+            let why = approval::of_ask(number, why);
+            self.permission_event(&agent, q.task, act, q.permission, outcome::REFUSED, &why);
         }
         if how == trust::Resolution::Granted {
             let until = (q.for_ms > 0).then(|| uptime() + u64::from(q.for_ms) * 1000);
@@ -4532,11 +4544,12 @@ impl Runtime {
                 action::APPROVE,
                 q.permission,
                 outcome::OK,
-                b"user",
+                &approval::of_ask(q.number, b"user"),
             );
         if !yes {
             let (act, why) = approval::ended(how, mismatch);
-            self.permission_event(agent, q.task, act, q.permission, outcome::REFUSED, why);
+            let why = approval::of_ask(q.number, why);
+            self.permission_event(agent, q.task, act, q.permission, outcome::REFUSED, &why);
         }
         for s in self.slots.iter_mut().flatten().filter(|s| s.task == q.task) {
             if let Some(c) = s.confirm.as_mut().filter(|c| c.number == q.number) {
@@ -4647,8 +4660,8 @@ impl Runtime {
             });
         // `trust` unreachable means no (D-018 item 4).
         if !asked {
-            let why = b"trust not answering";
-            self.permission_event(&agent, id, action::REFUSE, p, outcome::REFUSED, why);
+            let why = approval::of_ask(number, b"trust not answering");
+            self.permission_event(&agent, id, action::REFUSE, p, outcome::REFUSED, &why);
             return Err(agents::REFUSED);
         }
         self.pending.push(Pending {
@@ -4792,11 +4805,15 @@ impl Runtime {
         let hex = approval::hex8(&offer.sha256);
         let mut d = [0u8; 20];
         let v = decimal(offer.version, &mut d).to_vec();
-        if !self.policy_event(true, &[&b"offered "[..], &v, b" ", &hex].concat()) {
-            return self.policy_line(&[b"the audit trail did not record it; nothing loads"]);
-        }
+        // The ask is recorded before it is put, with its number (#361):
+        // `ask #<n> offered <v> <8 hex>`; its end is `ask #<n> refused` or
+        // `ask #<n> applied`. No record, no ask.
         self.next_request = self.next_request.wrapping_add(1).max(1);
         let number = self.next_request;
+        let offered = approval::of_ask(number, &[&b"offered "[..], &v, b" ", &hex].concat());
+        if !self.policy_event(true, &offered) {
+            return self.policy_line(&[b"the audit trail did not record it; nothing loads"]);
+        }
         let wait = approval::timeout_us(1, self.short_approvals);
         let asked = write_ask(&offer.bytes, self.reply)
             && self.tell_trust(&trust::Request::Ask {
@@ -4809,10 +4826,8 @@ impl Runtime {
                 wait_ms: (wait / 1000) as u32,
             });
         if !asked {
-            self.policy_event(
-                false,
-                &[&b"refused "[..], &v, b" trust did not take the ask"].concat(),
-            );
+            let why = [&b"refused "[..], &v, b" trust did not take the ask"].concat();
+            self.policy_event(false, &approval::of_ask(number, &why));
             return;
         }
         self.staged = Some(Staged {
@@ -4837,7 +4852,7 @@ impl Runtime {
         let mut resolution = how;
         let line: Vec<u8>;
         if how == trust::Resolution::Granted {
-            let detail = [&b"applied "[..], &v, b" ", &hex].concat();
+            let detail = approval::of_ask(s.number, &[&b"applied "[..], &v, b" ", &hex].concat());
             let applied = self
                 .intent(NAME, 0, action::POLICY, None, b"store", &detail)
                 .is_ok_and(|seq| {
@@ -4877,7 +4892,8 @@ impl Runtime {
                 .concat();
             }
         } else {
-            self.policy_event(false, &[&b"refused "[..], &v, why].concat());
+            let refused = [&b"refused "[..], &v, why].concat();
+            self.policy_event(false, &approval::of_ask(s.number, &refused));
             line = [&b"version "[..], &v, b" not applied;", why].concat();
         }
         self.tell_trust(&trust::Request::Resolved {

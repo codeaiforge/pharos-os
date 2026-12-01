@@ -226,6 +226,36 @@ pub fn ended(how: Resolution, mismatch: bool) -> (u8, &'static [u8]) {
     }
 }
 
+/// The runtime's record of an agent's ask for a permission it may ask for
+/// (#361), written before the ask is put to `trust`: `ask #<n> permission
+/// [for <ms> ms ]needs 1`, with the agent, task, attempt, and permission in
+/// the record's own fields. At most 47 bytes.
+pub fn permission_ask_detail(ask: u16, for_ms: u32) -> Vec<u8> {
+    let mut d = b"ask #".to_vec();
+    number(&mut d, ask.into());
+    d.extend_from_slice(b" permission ");
+    if for_ms > 0 {
+        d.extend_from_slice(b"for ");
+        number(&mut d, for_ms.into());
+        d.extend_from_slice(b" ms ");
+    }
+    d.extend_from_slice(b"needs 1");
+    d
+}
+
+/// Any later runtime record of ask `ask` (#361): `ask #<n> <rest>`, so its
+/// answer, expiry, or end ties to the record that opened it by number
+/// (`ask #3 user`, `ask #3 no answer`, `ask #3 refused 4 no`); cut to
+/// fit a record.
+pub fn of_ask(ask: u16, rest: &[u8]) -> Vec<u8> {
+    let mut d = b"ask #".to_vec();
+    number(&mut d, ask.into());
+    d.push(b' ');
+    d.extend_from_slice(rest);
+    d.truncate(pharos_proto::audit::MAX_DETAIL);
+    d
+}
+
 /// `trust`'s record of a person's answer to an ask (#330): `ask #<n>
 /// [<8 hex> ]<agent><tail>`, its task in the record's task field; the
 /// agent's name is cut (`~`) so the record fits 64 bytes.
@@ -288,6 +318,24 @@ mod tests {
         let long = answer_detail(65535, Some(b"53e4066c"), &[b'a'; 40], b" not theirs");
         assert_eq!(long.len(), pharos_proto::audit::MAX_DETAIL);
         assert!(long.ends_with(b"a~ not theirs"), "{long:?}");
+    }
+
+    #[test]
+    fn a_permission_ask_is_recorded_at_open_and_its_end_by_number() {
+        // #361: the open record names the ask; every later one starts so.
+        use super::*;
+        assert_eq!(permission_ask_detail(1, 0), b"ask #1 permission needs 1");
+        let max = permission_ask_detail(65535, u32::MAX);
+        assert_eq!(max, b"ask #65535 permission for 4294967295 ms needs 1");
+        assert!(max.len() <= pharos_proto::audit::MAX_DETAIL);
+        assert_eq!(of_ask(3, b"no answer"), b"ask #3 no answer");
+        assert_eq!(
+            of_ask(7, b"offered 4 a3448557"),
+            b"ask #7 offered 4 a3448557"
+        );
+        let long = of_ask(65535, &[b'x'; 80]);
+        assert_eq!(long.len(), pharos_proto::audit::MAX_DETAIL);
+        assert!(long.starts_with(b"ask #65535 x"));
     }
 
     #[test]

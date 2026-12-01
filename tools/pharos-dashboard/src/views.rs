@@ -110,6 +110,55 @@ fn remote_uses<'a>(all: &'a [At<'a>]) -> Vec<(usize, String, Remote)> {
     out
 }
 
+/// The number of the ask a runtime record is of (#361), `ask #<n> ...`,
+/// and whether it is the record that opened the ask: a permission or
+/// payload ask's `approve` with no outcome yet, or a policy load's
+/// `offered`.
+fn ask(a: &At<'_>) -> Option<(u16, bool)> {
+    if !a.runtime() {
+        return None;
+    }
+    let detail = std::str::from_utf8(a.r.entry.detail).ok()?;
+    let (n, rest) = detail.strip_prefix("ask #")?.split_once(' ')?;
+    let n = n.parse().ok()?;
+    let e = &a.r.entry;
+    let opens = e.kind == Kind::Event
+        && match e.action {
+            action::APPROVE => e.outcome == outcome::NONE,
+            action::POLICY => rest.starts_with("offered "),
+            _ => false,
+        };
+    Some((n, opens))
+}
+
+/// The asks waiting for an answer at the end of boot `boot` (#361), by
+/// number, each its open record's index: opened, with no later runtime
+/// record of the same number. An ask the runtime opened again by number
+/// is the new one (a restarted runtime counts from 1); one open when
+/// `init` recorded the runtime failing, restarting, or stopping went with
+/// it. An earlier boot's asks ended with it.
+fn pending(all: &[At<'_>], boot: u32) -> BTreeMap<u16, usize> {
+    let mut open = BTreeMap::new();
+    for (i, a) in all.iter().enumerate().filter(|(_, a)| a.boot == boot) {
+        if a.r.client == client::INIT
+            && a.r.entry.action == action::SERVICE
+            && a.r.entry.actor == b"agents"
+        {
+            open.clear();
+        }
+        match ask(a) {
+            Some((n, true)) => {
+                open.insert(n, i);
+            }
+            Some((n, false)) => {
+                open.remove(&n);
+            }
+            None => {}
+        }
+    }
+    open
+}
+
 /// The views' HTML for the records of each boot, oldest first.
 pub fn render(logs: &BTreeMap<u32, Vec<Vec<u8>>>) -> String {
     let all: Vec<At<'_>> = logs
@@ -225,12 +274,36 @@ pub fn render(logs: &BTreeMap<u32, Vec<Vec<u8>>>) -> String {
     }
     html.push_str("</table>\n");
 
+    // Pending approvals (#361): asks the runtime opened in the last boot
+    // with no later record of theirs.
     let _ = writeln!(
         html,
-        "<h2>Pending approvals</h2>\n<p>Not shown: an ask is recorded only when it is \
-         answered, so asks waiting for an answer are not in the trail (#361). They are on \
-         Pharos's trusted console, the only place they are answered.</p>"
+        "<h2>Pending approvals</h2>\n<p>Asks the runtime recorded when it put them, in the \
+         last boot, with no answer, expiry, or end recorded yet: as of the last record \
+         anchored. They are answered only on Pharos's trusted console.</p>\n\
+         <table>\n<tr><th>Ask</th><th>Asked by</th><th>Task/attempt</th>\
+         <th>Permission</th><th>Detail</th><th>Opened</th></tr>"
     );
+    for &i in pending(&all, last_boot).values() {
+        let a = &all[i];
+        let (who, number) = match ask(a) {
+            Some((n, _)) if a.r.entry.action == action::POLICY => ("policy load".to_owned(), n),
+            Some((n, _)) => (a.actor(), n),
+            None => continue,
+        };
+        let _ = writeln!(
+            html,
+            "<tr><td>#{number}</td><td>{}</td><td>{}/{}</td><td>{}</td><td>{}</td>\
+             <td>{}</td></tr>",
+            escape(&who),
+            a.r.entry.task,
+            a.r.entry.attempt,
+            escape(&a.r.entry.permission.map(text).unwrap_or_default()),
+            escape(&a.detail()),
+            a.cite()
+        );
+    }
+    html.push_str("</table>\n");
 
     // Spend: each attempt's `usage`, summed by agent and by owner.
     let mut by_agent: BTreeMap<String, [u64; 5]> = BTreeMap::new();
@@ -494,13 +567,194 @@ pub(crate) mod tests {
             "{html}"
         );
         assert!(!html.contains("<td>data write</td>"), "revoked");
-        assert!(html.contains("asks waiting for an answer are not in the trail"));
+        assert!(html.contains("<h2>Pending approvals</h2>"));
+        assert!(
+            !html.contains("<td>#"),
+            "no ask in the trail, none pending: {html}"
+        );
         assert!(html.contains(
             "<tr><td>worker</td><td>41</td><td>46</td><td>10</td><td>20</td><td>3</td></tr>"
         ));
         assert!(html.contains("<tr><td>alice</td><td>41</td>"), "by owner");
         assert!(html.contains("<td>1/5</td><td>3</td><td>worker</td><td>refuse</td><td>&lt;b&gt;nope&lt;/b&gt;</td>"), "{html}");
         assert!(!html.contains("<b>nope"), "escaped");
+    }
+
+    #[test]
+    fn pending_approvals_are_asks_opened_with_no_end_in_the_last_boot() {
+        // #361: each record as the runtime and `trust` write it.
+        let (rt, ev) = (client::RUNTIME, Kind::Event);
+        let (none, ok, no) = (outcome::NONE, outcome::OK, outcome::REFUSED);
+        let (m3, dr, dw) = (
+            Some(Permission::Model(3)),
+            Some(Permission::DataRead),
+            Some(Permission::DataWrite),
+        );
+        let net = Some(Permission::Net {
+            addr: [10, 0, 2, 2],
+            port: 47000,
+        });
+        let open = "ask #1 permission needs 1";
+        // An earlier boot's ask ended with its boot.
+        let boot1 = vec![rec(0, rt, action::APPROVE, ev, "old", 1, m3, none, open)];
+        let boot2 = vec![
+            rec(
+                0,
+                rt,
+                action::START,
+                ev,
+                "w",
+                1,
+                None,
+                ok,
+                "owner a policy 1",
+            ),
+            rec(1, rt, action::APPROVE, ev, "w", 1, m3, none, open),
+            // `trust`'s record of the answer: not the runtime's end.
+            rec(
+                2,
+                client::TRUST,
+                action::APPROVE,
+                ev,
+                "a",
+                0,
+                None,
+                ok,
+                "#1",
+            ),
+            rec(3, rt, action::APPROVE, ev, "w", 1, m3, ok, "ask #1 user"),
+            rec(
+                4,
+                rt,
+                action::APPROVE,
+                ev,
+                "w",
+                1,
+                net,
+                none,
+                "ask #2 send 4 bytes 0123abcd needs 1",
+            ),
+            // The runtime restarted: its asks went with it.
+            rec(
+                5,
+                client::INIT,
+                action::SERVICE,
+                ev,
+                "agents",
+                0,
+                None,
+                ok,
+                "failed; restarting",
+            ),
+            rec(
+                6,
+                rt,
+                action::APPROVE,
+                ev,
+                "w",
+                1,
+                dr,
+                none,
+                "ask #1 permission for 60000 ms needs 1",
+            ),
+            rec(
+                7,
+                rt,
+                action::APPROVE,
+                ev,
+                "w",
+                1,
+                net,
+                none,
+                "ask #2 send 4 bytes 89abcdef needs 2",
+            ),
+            rec(
+                8,
+                rt,
+                action::APPROVE,
+                ev,
+                "w",
+                1,
+                dw,
+                none,
+                "ask #3 permission needs 1",
+            ),
+            rec(
+                9,
+                rt,
+                action::EXPIRE,
+                ev,
+                "w",
+                1,
+                dw,
+                no,
+                "ask #3 no answer",
+            ),
+            rec(
+                10,
+                rt,
+                action::POLICY,
+                ev,
+                "agents",
+                0,
+                None,
+                ok,
+                "ask #4 offered 4 a3448557",
+            ),
+            rec(
+                11,
+                rt,
+                action::POLICY,
+                ev,
+                "agents",
+                0,
+                None,
+                ok,
+                "ask #5 offered 5 <b>",
+            ),
+            rec(
+                12,
+                rt,
+                action::POLICY,
+                ev,
+                "agents",
+                0,
+                None,
+                no,
+                "ask #5 refused 5 no",
+            ),
+            // Another client's record is no ask.
+            rec(
+                13,
+                client::TRUST,
+                action::APPROVE,
+                ev,
+                "w",
+                1,
+                dw,
+                none,
+                "ask #6 x",
+            ),
+        ];
+        let html = render(&[(1, boot1), (2, boot2)].into());
+        let rows: Vec<&str> = html
+            .lines()
+            .filter(|l| l.starts_with("<tr><td>#"))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "<tr><td>#1</td><td>w</td><td>1/1</td><td>data read</td>\
+                 <td>ask #1 permission for 60000 ms needs 1</td><td>2/6</td></tr>",
+                "<tr><td>#2</td><td>w</td><td>1/1</td><td>net 10.0.2.2:47000</td>\
+                 <td>ask #2 send 4 bytes 89abcdef needs 2</td><td>2/7</td></tr>",
+                "<tr><td>#4</td><td>policy load</td><td>0/1</td><td></td>\
+                 <td>ask #4 offered 4 a3448557</td><td>2/10</td></tr>",
+            ],
+            "{html}"
+        );
+        // An open ask is no grant.
+        assert!(!html.contains("<td>data read</td><td>2/"), "{html}");
     }
 
     #[test]

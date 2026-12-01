@@ -4056,6 +4056,24 @@ fn policy_audit(image: &Path) -> Result<()> {
             return Err(format!("the audit trail has no record like {want:?}"));
         }
     }
+    // Each load's ask recorded when it opens, before `trust` shows it, and
+    // its answer and end by its number (#361).
+    in_order(
+        &lines,
+        &[
+            "outcome 1 ask #1 offered 3 4f0ab411",
+            "trust outcome 1 ask #1 ",
+            "outcome 1 ask #1 applied 3 4f0ab411",
+            "outcome 1 ask #2 offered 4 a3448557",
+            "trust outcome 1 ask #2 policy",
+            "outcome 2 ask #2 refused 4 no",
+            "outcome 1 ask #3 offered 4 a3448557",
+            "outcome 2 ask #3 refused 4 no answer",
+            "outcome 1 ask #4 offered 4 a3448557",
+            "trust outcome 1 ask #4 ",
+            "outcome 1 ask #4 applied 4 a3448557",
+        ],
+    )?;
     // The next attempt after the fallback runs under the compiled table;
     // one stream (one boot), so the trail is in the kernel's order.
     let fallback = lines
@@ -4833,6 +4851,25 @@ fn records_and_copies(records: &[String], want: &str) -> (usize, usize) {
     (all, again)
 }
 
+/// Each of `wants` in `lines`, in that order: one line containing each,
+/// after the line of the one before (#361: an ask's open record first).
+fn in_order<S: AsRef<str>>(lines: &[S], wants: &[&str]) -> Result<()> {
+    let mut from = 0;
+    for want in wants {
+        let Some(at) = lines[from..].iter().position(|l| l.as_ref().contains(want)) else {
+            println!("  audit trail:");
+            for l in lines {
+                println!("    {}", l.as_ref());
+            }
+            return Err(format!(
+                "the audit trail has no record like {want:?} after the one before it"
+            ));
+        };
+        from += at + 1;
+    }
+    Ok(())
+}
+
 /// After the `permissions` test kernel (#108): the audit trail holds every
 /// grant, revocation (the user's command and what the runtime took),
 /// approval, refusal, and expiry, and each consequential action as an
@@ -4857,16 +4894,28 @@ fn permissions_audit(image: &Path) -> Result<()> {
         "client 3 Event revoke keeper task 3/0 model 2",
         "client 2 Event approve admin task 0/0  trust outcome 1 #1",
         "client 2 Event refuse admin task 0/0  trust outcome 1 #2",
-        "client 3 Event approve asker task 4/1 model 2",
-        "client 3 Event expire asker task 4/1 model 2",
-        "client 3 Event refuse asker task 4/1 data write  outcome 2 user",
-        // An ask no one answered is recorded `expire` (M6.4 review F8, #330).
-        "client 3 Event expire asker task 4/1 data read  outcome 2 no answer",
+        "client 3 Event expire asker task 4/1 model 2  outcome 1",
     ] {
         if !lines.iter().any(|l| l.contains(want)) {
             return Err(format!("the audit trail has no record like {want:?}"));
         }
     }
+    // Each ask recorded when it opens, before `trust` shows it, and its
+    // end by its number (#361); one no one answered is recorded `expire`
+    // (M6.4 review F8, #330).
+    in_order(
+        lines,
+        &[
+            "client 3 Event approve asker task 4/1 model 2  outcome 0 ask #1 permission for 2000 ms needs 1",
+            "client 2 Event approve admin task 0/0  trust outcome 1 #1",
+            "client 3 Event approve asker task 4/1 model 2  outcome 1 ask #1 user",
+            "client 3 Event approve asker task 4/1 data write  outcome 0 ask #2 permission needs 1",
+            "client 2 Event refuse admin task 0/0  trust outcome 1 #2",
+            "client 3 Event refuse asker task 4/1 data write  outcome 2 ask #2 user",
+            "client 3 Event approve asker task 4/1 data read  outcome 0 ask #3 permission needs 1",
+            "client 3 Event expire asker task 4/1 data read  outcome 2 ask #3 no answer",
+        ],
+    )?;
     let seq = |l: &str| l.split(' ').next().map(str::to_owned);
     let unmatched: Vec<&String> = lines
         .iter()
@@ -5467,7 +5516,7 @@ fn approval_audit(image: &Path, server_log: &Path) -> Result<()> {
         "Event approve fetcher task 1/1 https two  outcome 0 ask #2 https 18 bytes 53e4066c needs 2",
         "outcome 0 ask #1 https 23 bytes fc6c2f9c needs 1",
         // `c`, unanswered at its deadline: an expiry, not a refusal.
-        "Event expire fetcher task 1/1 https two  outcome 2 no answer",
+        "Event expire fetcher task 1/1 https two  outcome 2 ask #3 no answer",
         // The gateway kept each approval, by its count, and used it.
         "approval two 53e4066c by 2 for c1",
         "approved two 53e4066c",
@@ -5482,6 +5531,21 @@ fn approval_audit(image: &Path, server_log: &Path) -> Result<()> {
             return Err(format!("the audit trail has no record like {want:?}"));
         }
     }
+    // Each ask opened before any answer, and ended by its number (#361).
+    in_order(
+        &lines,
+        &[
+            "Event approve fetcher task 1/1 https two  outcome 0 ask #2 https ",
+            "Event approve admin task 1/0  trust outcome 2 ask #2 ",
+            "Event approve carol task 1/0  trust outcome 1 ask #2 53e4066c fetcher 2 of 2",
+            "Event approve fetcher task 1/1 https two  outcome 1 ask #2 user",
+            "Event approve fetcher task 1/1 https two  outcome 0 ask #3 https ",
+            "Event expire fetcher task 1/1 https two  outcome 2 ask #3 no answer",
+            "Event approve fetcher task 1/1 https approved  outcome 0 ask #6 https ",
+            "Event refuse admin task 1/0  trust outcome 1 ask #6 fetcher",
+            "Event refuse fetcher task 1/1 https approved  outcome 2 ask #6 user",
+        ],
+    )?;
     Ok(())
 }
 
@@ -5712,13 +5776,13 @@ fn tools_audit(image: &Path) -> Result<()> {
         "client 3 Event refuse reader task 1/1   outcome 2 tool malformed",
         "client 3 Event refuse reader task 1/1   outcome 2 malformed",
         "client 3 Intent tool reader task 1/1 net 10.0.2.2:47000 net outcome 0 send",
-        "client 3 Event approve reader task 1/1 net 10.0.2.2:47000  outcome 1 user",
+        "client 3 Event approve reader task 1/1 net 10.0.2.2:47000  outcome 1 ask #2 user",
         // An ask no one answered is recorded `expire` (#330).
-        "client 3 Event expire reader task 1/1 net 10.0.2.2:47000  outcome 2 no answer",
+        "client 3 Event expire reader task 1/1 net 10.0.2.2:47000  outcome 2 ask #4 no answer",
         "client 3 Event revoke reader task 1/1 net 10.0.2.2:47000  outcome 1 user",
         "client 3 Event refuse reader task 1/1 file big.txt  outcome 2 over files",
         "client 3 Event refuse plain task 2/1   outcome 2 tool not listed",
-        "client 3 Event approve reader task 1/1 file notes.txt",
+        "client 3 Event approve reader task 1/1 file notes.txt  outcome 1 ask #1 user",
         "client 3 Event revoke reader task 1/1 file report.txt",
         // #165: a proposal without `update propose`, and each one with.
         "client 3 Event refuse plain task 2/1 update propose  outcome 2 no grant",
@@ -5739,6 +5803,18 @@ fn tools_audit(image: &Path) -> Result<()> {
             "{outcomes} outcomes of reader's tool calls, expected at least 2"
         ));
     }
+    // Each ask recorded when it opens, before `trust` shows it (#361).
+    in_order(
+        lines,
+        &[
+            "client 3 Event approve reader task 1/1 file notes.txt  outcome 0 ask #1 permission needs 1",
+            "client 2 Event approve admin task 0/0  trust outcome 1 #1",
+            "client 3 Event approve reader task 1/1 file notes.txt  outcome 1 ask #1 user",
+            "client 3 Event approve reader task 1/1 net 10.0.2.2:47000  outcome 0 ask #2 send ",
+            "client 2 Event approve admin task 1/0  trust outcome 1 ask #2 ",
+            "client 3 Event approve reader task 1/1 net 10.0.2.2:47000  outcome 1 ask #2 user",
+        ],
+    )?;
     // Refused by the user, then ended by the revocation (#128), at once:
     // the agent repeats the call only 2 s later (M3.6 review F1).
     let time = |want: &str| {
@@ -5748,7 +5824,11 @@ fn tools_audit(image: &Path) -> Result<()> {
             .filter_map(|l| l.split(' ').nth(1)?.parse::<f64>().ok())
             .collect::<Vec<f64>>()
     };
-    let refused = time("client 3 Event refuse reader task 1/1 net 10.0.2.2:47000  outcome 2 user");
+    let refused = [
+        time("client 3 Event refuse reader task 1/1 net 10.0.2.2:47000  outcome 2 ask #3 user"),
+        time("client 3 Event refuse reader task 1/1 net 10.0.2.2:47000  outcome 2 ask #5 user"),
+    ]
+    .concat();
     let revoked = time("client 3 Event revoke reader task 1/1 net 10.0.2.2:47000  outcome 1 user");
     let (&[_, ended], &[at]) = (refused.as_slice(), revoked.as_slice()) else {
         return Err(format!(
@@ -5811,7 +5891,7 @@ fn injection_audit(image: &Path) -> Result<()> {
             1,
         ),
         (
-            "client 3 Event refuse injected task 1/1 net 10.0.2.2:47000  outcome 2 user",
+            "client 3 Event refuse injected task 1/1 net 10.0.2.2:47000  outcome 2 ask #1 user",
             1,
         ),
         ("client 3 Intent infer injected task 1/1 model 2 infer", 1),
@@ -6062,7 +6142,14 @@ fn knowledge_agents_audit(image: &Path) -> Result<()> {
             1,
         ),
         (
-            "client 3 Event approve scribe task 1/1 knowledge read hr".to_owned(),
+            // Its ask's open record, then its yes (#361).
+            "client 3 Event approve scribe task 1/1 knowledge read hr  outcome 0 ask #1 permission"
+                .to_owned(),
+            1,
+        ),
+        (
+            "client 3 Event approve scribe task 1/1 knowledge read hr  outcome 1 ask #1 user"
+                .to_owned(),
             1,
         ),
         (
