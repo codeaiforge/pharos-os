@@ -8,7 +8,9 @@
 //!   `-----END <label>-----`, for any label holding `PRIVATE KEY` (so
 //!   `RSA`, `EC`, `OPENSSH`, `ENCRYPTED`, and PGP's `PRIVATE KEY BLOCK`).
 //!   A private-key header with no matching end, or a malformed one, is
-//!   redacted to the end of the prompt: nothing after it leaves.
+//!   redacted to the end of the prompt: nothing after it leaves. No other
+//!   rule's run goes on into `-----BEGIN `, so a key is found whatever
+//!   precedes it (M6.9 review F1).
 //! - **`token`:** `sk-` (and so `sk-ant-`) and at least 20 of
 //!   `A-Za-z0-9_-`; `ghp_`, `gho_`, `ghs_`, `ghu_`, and `github_pat_` and
 //!   at least 20 of them; `AKIA` and at least 16 of `A-Z0-9`; `xoxa-`,
@@ -23,7 +25,9 @@
 //!   letter or digit, and ending at a separator or where no letter or digit
 //!   follows. A digit run of 20 or more without separators is no card. Once
 //!   a card is found, the rest of its spaced or dashed number is redacted
-//!   with it, so a card behind a shorter number is not left in part.
+//!   with it, so a card behind a shorter number is not left in part. A
+//!   number that a match ends (`4111…1111sk-…`) is checked again as if it
+//!   ended there, since its marker's `[` would end it (M6.9 review F5).
 //! - **`email`:** a local part of RFC 5321's atom characters and dots, `@`,
 //!   and a domain of letters, digits, hyphens, and dots holding a dot after
 //!   its first character (trailing dots and hyphens are not part of it).
@@ -38,7 +42,9 @@
 //! before a marker that does not fit (never inside one) and never inside a
 //! UTF-8 character. A cut leaves no part of a match, as every match is
 //! already a marker; plain text cut short carries nothing the uncut prompt
-//! did not.
+//! did not, except that digits cut short may be a card: a number at the
+//! cut is left out whole (M6.9 review F5). What is sent holds no match of
+//! its own: redacting it again finds nothing.
 
 /// What a match was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +134,15 @@ pub fn redact(prompt: &[u8], out: &mut [u8]) -> Redacted {
         };
         match found {
             Some((kind, start, end)) => {
-                out.plain(&prompt[plain..start]);
+                // Digits the match ends would end at its marker's `[`: a
+                // card there is redacted too (M6.9 review F5).
+                if let Some(card) = trailing_card(prompt, plain, start) {
+                    out.plain(&prompt[plain..card]);
+                    out.marker(Kind::Card);
+                    counts.add(Kind::Card);
+                } else {
+                    out.plain(&prompt[plain..start]);
+                }
                 out.marker(kind);
                 counts.add(kind);
                 i = end;
@@ -167,6 +181,18 @@ impl Out<'_> {
             while n > 0 && text[n] & 0xc0 == 0x80 {
                 n -= 1;
             }
+            // Digits cut short may be a card the whole run was not, so a
+            // number at the cut is left out whole (M6.9 review F5).
+            if n > 0 && text[n - 1].is_ascii_digit() {
+                while n > 0
+                    && (text[n - 1].is_ascii_digit()
+                        || (matches!(text[n - 1], b' ' | b'-')
+                            && n >= 2
+                            && text[n - 2].is_ascii_digit()))
+                {
+                    n -= 1;
+                }
+            }
         }
         self.buf[self.len..self.len + n].copy_from_slice(&text[..n]);
         self.len += n;
@@ -201,10 +227,16 @@ fn upper_digit(b: u8) -> bool {
     b.is_ascii_uppercase() || b.is_ascii_digit()
 }
 
-/// The end of the run of `class` bytes from `start`.
+/// The start of a PEM header, where every run ends.
+const BEGIN: &[u8] = b"-----BEGIN ";
+
+/// The end of the run of `class` bytes from `start`. A run stops before
+/// `-----BEGIN `, so a token, a JWT, or an email domain never swallows a
+/// private key's header and the key rule sees it (M6.9 review F1); one
+/// look ahead at a `-`, so the scan stays linear.
 fn run(s: &[u8], start: usize, class: fn(u8) -> bool) -> usize {
     let mut end = start;
-    while end < s.len() && class(s[end]) {
+    while end < s.len() && class(s[end]) && !(s[end] == b'-' && s[end..].starts_with(BEGIN)) {
         end += 1;
     }
     end
@@ -272,7 +304,6 @@ const MAX_LABEL: usize = 64;
 /// A PEM private key: to its matching end, else to the end of the prompt.
 /// A failed attempt reads at most the header.
 fn key(s: &[u8], i: usize) -> Option<usize> {
-    const BEGIN: &[u8] = b"-----BEGIN ";
     const END: &[u8] = b"-----END ";
     const DASHES: &[u8] = b"-----";
     if !s[i..].starts_with(BEGIN) {
@@ -353,6 +384,44 @@ fn card(s: &[u8], i: usize) -> Option<usize> {
             _ => return Some(j),
         }
     }
+}
+
+/// A card in the number that ends `s[from..end]`, where a match starts
+/// (M6.9 review F5): its start. In the prompt the match's first letter or
+/// digit ended the number short of a card; once the match is a marker,
+/// whose `[` ends a card, it would be one. Only candidates ending at `end`
+/// are new (one ending at a separator was tried as the scan passed), and
+/// those start within [`MAX_CARD`] digits of it: at most 19 starts, each
+/// reading at most 20 digits.
+fn trailing_card(s: &[u8], from: usize, end: usize) -> Option<usize> {
+    let mut starts = [0usize; MAX_CARD];
+    let mut m = 0;
+    let mut k = end;
+    let mut digits = 0;
+    loop {
+        let mut g = k;
+        while g > from && s[g - 1].is_ascii_digit() {
+            g -= 1;
+        }
+        digits += k - g;
+        if g == k || digits > MAX_CARD {
+            break;
+        }
+        starts[m] = g;
+        m += 1;
+        if g >= from + 2 && matches!(s[g - 1], b' ' | b'-') && s[g - 2].is_ascii_digit() {
+            k = g - 1;
+        } else {
+            break;
+        }
+    }
+    // The longest first, as the scan would have tried them.
+    let s = &s[..end];
+    starts[..m]
+        .iter()
+        .rev()
+        .copied()
+        .find(|&g| card(s, g).is_some())
 }
 
 /// The Luhn check over decimal digits, most significant first.
@@ -853,7 +922,123 @@ mod tests {
                 assert!(whole.starts_with(out));
                 assert!(!leaks(out, &windows));
                 assert_eq!((c.counts, c.cut), (r.counts, bound < whole.len()));
+                // What is sent holds no match of its own (M6.9 review F5).
+                assert_eq!(rescan(out), Counts::default(), "{prompt:?} at {bound}");
             }
+        }
+    }
+
+    /// The matches `redact` finds in `out`, which was sent.
+    fn rescan(out: &[u8]) -> Counts {
+        let mut again = vec![0; out.len() * 2 + 64];
+        redact(out, &mut again).counts
+    }
+
+    #[test]
+    fn a_key_after_a_token_an_email_or_a_jwt_is_still_redacted() {
+        // M6.9 review F1: each run went on into `-----BEGIN`, so the key
+        // rule never saw the header and the key's body was sent.
+        for (p, c) in [
+            (
+                "sk-AAAAAAAAAAAAAAAAAAAA-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD9\n-----END RSA PRIVATE KEY-----",
+                counts(1, 1, 0, 0),
+            ),
+            (
+                "contact: user@example.com-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----",
+                counts(1, 0, 0, 1),
+            ),
+            (
+                "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIBkg4LVWM9nuwNSk\n-----END EC PRIVATE KEY-----",
+                counts(1, 1, 0, 0),
+            ),
+        ] {
+            let (text, got) = full(p);
+            assert_eq!(got, c, "{p:?}");
+            assert!(text.ends_with("[redacted key]"), "{text:?}");
+            for body in ["MIIBOg", "b3Blbn", "MHcCAQ", "PRIVATE"] {
+                assert!(!text.contains(body), "{text:?}");
+            }
+        }
+        // A public block after a token stays; the token is still one.
+        assert_eq!(
+            full(&format!("sk-{}-----BEGIN PUBLIC KEY-----", a(20))),
+            (
+                String::from("[redacted token]-----BEGIN PUBLIC KEY-----"),
+                counts(0, 1, 0, 0)
+            )
+        );
+    }
+
+    #[test]
+    fn a_cut_or_a_marker_never_makes_a_card() {
+        // M6.9 review F5: 17 digits are no card, but their first 16 are.
+        let p = b"pay 41111111111111110";
+        let mut out = [0u8; 20];
+        let r = redact(p, &mut out);
+        assert!(r.cut);
+        assert_eq!(&out[..r.len], b"pay ");
+        assert_eq!(rescan(&out[..r.len]), Counts::default());
+        // A letter starting a token ended the card short; its marker's `[`
+        // would not.
+        let (text, c) = full(&format!("4111111111111111sk-{}", a(20)));
+        assert_eq!(
+            (text.as_str(), c),
+            ("[redacted card][redacted token]", counts(0, 1, 1, 0))
+        );
+        let (text, c) = full(&format!("pay 12345 4111 1111 1111 1111eyJ{}.e.", a(10)));
+        assert_eq!(
+            (text.as_str(), c),
+            (
+                "pay 12345 [redacted card][redacted token]",
+                counts(0, 1, 1, 0)
+            )
+        );
+        // Digits that are no card at the marker stay, as before.
+        kept("x4111111111111111");
+        let (text, c) = full(&format!("x4111111111111111sk-{}", a(20)));
+        assert_eq!(
+            (text.as_str(), c),
+            ("x4111111111111111[redacted token]", counts(0, 1, 0, 0))
+        );
+        let (text, _) = full(&format!("4111111111111112sk-{}", a(20)));
+        assert_eq!(text, "4111111111111112[redacted token]");
+        // Wherever the cut, nothing sent is a card.
+        let p = format!(
+            "n 41111111111111110 4111111111111111sk-{} 5555555555554444x",
+            a(20)
+        );
+        for bound in 0..=p.len() + 40 {
+            let mut out = vec![0; bound];
+            let r = redact(p.as_bytes(), &mut out);
+            assert_eq!(rescan(&out[..r.len]), Counts::default(), "{bound}");
+        }
+    }
+
+    #[test]
+    fn joined_prompts_leave_no_match_in_what_is_sent() {
+        // Secrets and near-misses with no separator between them, cut
+        // anywhere: what is sent is redacted already (M6.9 review F1, F5).
+        let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+        for _ in 0..2_000 {
+            let mut prompt = String::new();
+            for k in 0..1 + rng.below(8) {
+                if rng.below(2) == 0 {
+                    prompt.push_str(&secret(&mut rng, false).0);
+                } else {
+                    prompt.push_str(WORDS[rng.below(WORDS.len())]);
+                }
+                if k % 3 == 2 {
+                    prompt.push_str(SEPARATORS[rng.below(SEPARATORS.len())]);
+                }
+            }
+            let mut out = vec![0; prompt.len() * 2 + 64];
+            let bound = rng.below(out.len() + 1);
+            let r = redact(prompt.as_bytes(), &mut out[..bound]);
+            assert_eq!(
+                rescan(&out[..r.len]),
+                Counts::default(),
+                "{prompt:?} at {bound}"
+            );
         }
     }
 
@@ -901,6 +1086,10 @@ mod tests {
             "-----BEGIN PUBLIC KEY-----",
             "-----BEGIN PRIVATE KEY-----",
             "-----END ",
+            "sk-AAAAAAAAAAAAAAAAAAAA-----BEGIN ",
+            "a@b.co-----BEGIN ",
+            "4111111111111111sk-AAAAAAAAAAAAAAAAAAAA",
+            "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1sk-AAAAAAAAAAAAAAAAAAAA ",
             "eyJ",
             "eyJAAAAAAAAAA.",
             "eyJAAAAAAAAAA.A",

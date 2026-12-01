@@ -15,6 +15,12 @@
 //! and such an object holds at most [`MAX_KEYS`] (so finding a repeated key
 //! costs at most [`MAX_KEYS`] passes over the input; a skipped object's
 //! keys are not counted).
+//! [`Reader::strict`] also refuses, in the strings it reads (not those it
+//! skips), an escape that disguises printable ASCII: `\/`, or `\uXXXX` for
+//! a character from U+0020 to U+007E other than `<`, `>`, and `&` (which Go's
+//! encoder escapes). A provider's answer is read so: the gateway strips the
+//! key only as it appears in the raw body, so an escaped copy would come out
+//! whole once unescaped (M6.9 review F3).
 //! The reader never panics; no allocation.
 
 use crate::Writer;
@@ -48,6 +54,9 @@ pub enum Fault {
     Depth,
     /// A key given twice in an object whose keys are read.
     Duplicate,
+    /// In a [`Reader::strict`] reader, a string read that escapes
+    /// printable ASCII (`\/`, or `\u0041` for `A`).
+    Disguised,
     /// More than [`MAX_KEYS`] keys in an object whose keys are read.
     TooMany,
     /// A value of another kind than the one asked for (nothing taken).
@@ -89,6 +98,8 @@ pub struct Reader<'a> {
     starts: [usize; MAX_DEPTH],
     /// Keys read in each open object.
     keys: [u8; MAX_DEPTH],
+    /// Strings read may not escape printable ASCII ([`Reader::strict`]).
+    strict: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -114,7 +125,16 @@ impl<'a> Reader<'a> {
             first: 0,
             starts: [0; MAX_DEPTH],
             keys: [0; MAX_DEPTH],
+            strict: false,
         })
+    }
+
+    /// This reader, refusing in the strings it reads ([`Reader::string`],
+    /// [`Reader::key`]) an escape of printable ASCII other than `<`, `>`,
+    /// and `&` ([`Fault::Disguised`], module documentation).
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
     }
 
     fn refuse<T>(&self, fault: Fault) -> Result<T, Error> {
@@ -243,6 +263,7 @@ impl<'a> Reader<'a> {
             first: 0,
             starts: [0; MAX_DEPTH],
             keys: [0; MAX_DEPTH],
+            strict: false,
         };
         loop {
             r.space();
@@ -255,7 +276,7 @@ impl<'a> Reader<'a> {
             }
             let mut same = true;
             let mut pos = 0;
-            r.decode(&mut |part: &[u8]| {
+            r.decode(false, &mut |part: &[u8]| {
                 same = same && key.get(pos..pos + part.len()) == Some(part);
                 pos += part.len();
                 Ok(())
@@ -290,7 +311,7 @@ impl<'a> Reader<'a> {
         let at = self.i;
         let mut n = 0;
         let mut over = false;
-        self.decode(&mut |part: &[u8]| {
+        self.decode(self.strict, &mut |part: &[u8]| {
             match buf.get_mut(n..n + part.len()) {
                 Some(slot) => slot.copy_from_slice(part),
                 None => over = true,
@@ -308,8 +329,13 @@ impl<'a> Reader<'a> {
     }
 
     /// The string at `i`, its unescaped bytes given to `sink` in parts;
-    /// leaves `i` after the closing quote.
-    fn decode(&mut self, sink: &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> {
+    /// leaves `i` after the closing quote. `strict` refuses an escape of
+    /// printable ASCII but `<`, `>`, and `&`.
+    fn decode(
+        &mut self,
+        strict: bool,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         self.eat(b'"')?;
         loop {
             let start = self.i;
@@ -328,6 +354,7 @@ impl<'a> Reader<'a> {
                 Some(b'\\') => {
                     self.i += 1;
                     let e = match self.byte() {
+                        Some(b'/') if strict => return self.refuse(Fault::Disguised),
                         Some(e @ (b'"' | b'\\' | b'/')) => e,
                         Some(b'b') => 0x08,
                         Some(b'f') => 0x0c,
@@ -335,7 +362,14 @@ impl<'a> Reader<'a> {
                         Some(b'r') => b'\r',
                         Some(b't') => b'\t',
                         Some(b'u') => {
+                            let at = self.i - 1;
                             let c = self.unicode()?;
+                            if strict && matches!(c, ' '..='~') && !matches!(c, '<' | '>' | '&') {
+                                return Err(Error {
+                                    fault: Fault::Disguised,
+                                    at,
+                                });
+                            }
                             let mut utf8 = [0u8; 4];
                             sink(c.encode_utf8(&mut utf8).as_bytes())?;
                             continue;
@@ -475,7 +509,7 @@ impl<'a> Reader<'a> {
                 self.open(true)?;
                 // Keys of a skipped object are not read: no duplicate check.
                 while self.next(true)? {
-                    self.decode(&mut |_| Ok(()))?;
+                    self.decode(false, &mut |_| Ok(()))?;
                     self.eat(b':')?;
                     self.skip()?;
                 }
@@ -486,7 +520,7 @@ impl<'a> Reader<'a> {
                     self.skip()?;
                 }
             }
-            Kind::String => self.decode(&mut |_| Ok(()))?,
+            Kind::String => self.decode(false, &mut |_| Ok(()))?,
             Kind::Number => self.any_number()?,
             Kind::Bool if self.byte() == Some(b't') => self.literal(b"true")?,
             Kind::Bool => self.literal(b"false")?,
@@ -662,6 +696,57 @@ mod tests {
         let mut r = Reader::new(br#"{"abcdefghi": 1}"#).unwrap();
         r.object().unwrap();
         assert_eq!(r.key(&mut buf[..8]).unwrap_err().fault, Fault::LongString);
+    }
+
+    #[test]
+    fn a_strict_reader_refuses_disguised_ascii_in_what_it_reads() {
+        // M6.9 review F3: `\u0053` is `S`, `\/` is `/`; the gateway strips
+        // a key only as it is in the raw body.
+        let strict = |text: &[u8]| {
+            let mut buf = [0u8; 32];
+            let mut r = Reader::new(text).unwrap().strict();
+            r.string(&mut buf).map(<[u8]>::to_vec)
+        };
+        for (bad, at) in [
+            (&br#""\u0053ECRET""#[..], 1),
+            (br#""a\u0020b""#, 2),
+            (br#""x\u007E""#, 2),
+            (br#""a\/b""#, 3),
+        ] {
+            assert_eq!(
+                strict(bad),
+                Err(Error {
+                    fault: Fault::Disguised,
+                    at
+                }),
+                "{:?}",
+                core::str::from_utf8(bad)
+            );
+            // Not strict, as before.
+            let mut buf = [0u8; 32];
+            assert!(Reader::new(bad).unwrap().string(&mut buf).is_ok());
+        }
+        // What JSON must escape, what Go's encoder escapes, and anything
+        // beyond ASCII still read.
+        assert_eq!(
+            strict(br#""\"\\\n\t\u0000\u001f\u007f\u003c\u003E\u0026\u00e9\ud83d\ude00""#),
+            Ok("\"\\\n\t\0\x1f\x7f<>&\u{e9}\u{1f600}".as_bytes().to_vec())
+        );
+        // In a key read too; a skipped string is not checked.
+        let mut k = [0u8; 8];
+        let mut r = Reader::new(br#"{"\u0061": 1}"#).unwrap().strict();
+        r.object().unwrap();
+        assert_eq!(r.key(&mut k).unwrap_err().fault, Fault::Disguised);
+        let mut r = Reader::new(br#"{"a": "\u0061\/", "b": ["\/"]}"#)
+            .unwrap()
+            .strict();
+        r.object().unwrap();
+        assert_eq!(r.key(&mut k).unwrap(), Some(&b"a"[..]));
+        r.skip().unwrap();
+        assert_eq!(r.key(&mut k).unwrap(), Some(&b"b"[..]));
+        r.skip().unwrap();
+        assert_eq!(r.key(&mut k).unwrap(), None);
+        r.end().unwrap();
     }
 
     #[test]

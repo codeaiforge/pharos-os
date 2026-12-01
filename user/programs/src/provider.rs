@@ -8,7 +8,10 @@
 //! and the prompt as one user message; no streaming, no tools, no system
 //! prompt. The answer is untrusted: only the model that answered, the
 //! text, the stop reason, and the token counts are read, each bounded;
-//! every other field is skipped but must still be well-formed JSON.
+//! every other field is skipped but must still be well-formed JSON. The
+//! strings read may not escape printable ASCII ([`Reader::strict`]): the
+//! gateway strips the provider's key only as it appears in the raw body,
+//! so `\u0073k-…` would reach the agent whole (M6.9 review F3).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -49,7 +52,8 @@ pub enum Refused {
     Shape,
     /// The model name is empty, over [`MAX_MODEL`], or not printable.
     Model,
-    /// More output tokens than asked for, or a count over `u32`.
+    /// More output tokens than asked for, more input tokens than the
+    /// request's own bound, or a count over `u32`.
     Tokens,
 }
 
@@ -130,8 +134,11 @@ fn printable(name: &[u8]) -> bool {
 }
 
 /// Reads `body`, a provider's answer in `format` to a request for
-/// `max_new` tokens.
-pub fn parse(format: Format, body: &[u8], max_new: u16) -> Result<Answer, Refused> {
+/// `max_new` tokens whose input could count at most `max_input` tokens
+/// (the prompt's bytes sent plus the framing, broker.md, "Bounds"): a
+/// count over either refuses the answer, so a provider cannot charge an
+/// agent's budget past its request (M6.9 review G2).
+pub fn parse(format: Format, body: &[u8], max_new: u16, max_input: u32) -> Result<Answer, Refused> {
     check_max_new(max_new)?;
     let mut answer = Answer {
         model: [0; MAX_MODEL],
@@ -141,7 +148,7 @@ pub fn parse(format: Format, body: &[u8], max_new: u16) -> Result<Answer, Refuse
         input_tokens: 0,
         output_tokens: 0,
     };
-    let mut r = Reader::new(body)?;
+    let mut r = Reader::new(body)?.strict();
     let mut key = [0u8; MAX_WORD];
     let (mut model, mut text, mut stop, mut usage) = (false, None, None, None);
     r.object()?;
@@ -177,7 +184,7 @@ pub fn parse(format: Format, body: &[u8], max_new: u16) -> Result<Answer, Refuse
     let (true, Some(text), Some(stop), Some((input, output))) = (model, text, stop, usage) else {
         return Err(Refused::Shape);
     };
-    if output > u64::from(max_new) {
+    if output > u64::from(max_new) || input > u64::from(max_input) {
         return Err(Refused::Tokens);
     }
     answer.text.truncate(text);
@@ -403,6 +410,11 @@ mod tests {
     /// An answer as a GPU host's server (llama.cpp) writes it: keys in
     /// another order, and fractions among the extra fields.
     const LLAMA: &str = r#"{"choices":[{"finish_reason":"length","index":0,"message":{"role":"assistant","content":"Once upon"}}],"created":1730000000,"model":"llama-3.1-8b-instruct","system_fingerprint":"b4000-a1b2c3d","object":"chat.completion","usage":{"completion_tokens":2,"prompt_tokens":5,"total_tokens":7},"id":"chatcmpl-x","timings":{"prompt_n":5,"prompt_ms":12.5,"predicted_per_second":45.25,"delta":-1e-3}}"#;
+
+    /// [`super::parse`] with the input count bounded only by `u32`.
+    fn parse(format: Format, body: &[u8], max_new: u16) -> Result<Answer, Refused> {
+        super::parse(format, body, max_new, u32::MAX)
+    }
 
     fn messages(model: &str, content: &str, stop: &str, usage: &str) -> String {
         format!(
@@ -816,7 +828,6 @@ mod tests {
             r#""a b""#,
             r#""a\nb""#,
             "\"é\"",
-            blank,
             nul,
         ] {
             assert_eq!(
@@ -829,6 +840,12 @@ mod tests {
                 Refused::Model
             );
         }
+        // An escaped space is refused before the name is checked (M6.9
+        // review F3).
+        assert_eq!(
+            fault(err_m(blank, "[]", r#""end_turn""#, M_USAGE)),
+            Fault::Disguised
+        );
     }
 
     #[test]
@@ -891,6 +908,23 @@ mod tests {
             parse(Format::Chat, chat(r#""m""#, &c, &usage(3)).as_bytes(), 2),
             Err(Refused::Tokens)
         );
+        // The input count within the request's own bound (M6.9 review
+        // G2): the prompt's bytes sent and the framing.
+        let a = super::parse(Format::Messages, body(1, 164).as_bytes(), 100, 164).unwrap();
+        assert_eq!(a.input_tokens, 164);
+        assert_eq!(
+            super::parse(Format::Messages, body(1, 165).as_bytes(), 100, 164),
+            Err(Refused::Tokens)
+        );
+        assert_eq!(
+            super::parse(
+                Format::Chat,
+                chat(r#""m""#, &c, r#"{"prompt_tokens":4,"completion_tokens":1}"#).as_bytes(),
+                9,
+                3
+            ),
+            Err(Refused::Tokens)
+        );
         // `max_new` itself is checked.
         assert_eq!(
             parse(Format::Chat, CHAT.as_bytes(), 0),
@@ -900,6 +934,45 @@ mod tests {
             parse(Format::Chat, CHAT.as_bytes(), MAX_NEW + 1),
             Err(Refused::MaxNew)
         );
+    }
+
+    #[test]
+    fn an_escaped_copy_of_printable_ascii_is_refused() {
+        // M6.9 review F3: the gateway strips `sk-ant-…` from the raw body;
+        // `\u0073k-ant-…` or `sk-ant\/…` would unescape to it past the strip.
+        let key = r#""\u0073k-ant-api03-SECRETSECRET""#;
+        let slash = r#""sk-ant\/api03-SECRET""#;
+        for t in [key, slash] {
+            let content = format!(r#"[{{"type":"text","text":{t}}}]"#);
+            assert_eq!(
+                fault(err_m(r#""m""#, &content, r#""end_turn""#, M_USAGE)),
+                Fault::Disguised,
+                "{t}"
+            );
+            assert_eq!(
+                fault(err_c(r#""m""#, &choice(t, r#""stop""#), C_USAGE)),
+                Fault::Disguised
+            );
+            // The model name, which goes into ORIGIN and the record.
+            assert_eq!(
+                fault(err_m(t, "[]", r#""end_turn""#, M_USAGE)),
+                Fault::Disguised
+            );
+            // A skipped field is not read, and so not checked.
+            let body = format!(
+                r#"{{"id":{t},"model":"m","choices":{},"usage":{C_USAGE}}}"#,
+                choice(r#""x""#, r#""stop""#)
+            );
+            assert!(parse(Format::Chat, body.as_bytes(), 9).is_ok());
+        }
+        // Escapes JSON needs, and Go's of `<`, `>`, and `&`, are read.
+        let a = ok_m(
+            r#""m""#,
+            r#"[{"type":"text","text":"a\"b\\c\n\u003cd\u003e\u0026\u00e9"}]"#,
+            r#""end_turn""#,
+            M_USAGE,
+        );
+        assert_eq!(a.text, "a\"b\\c\n<d>&é".as_bytes());
     }
 
     #[test]

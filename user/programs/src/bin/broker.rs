@@ -36,7 +36,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 use pharos_programs::broker::{
     FORWARD_US, GENERATE_FORWARD_US, INFO_FORWARD_US, Limits, MAX_CLIENTS, Run, Sessions, Target,
-    admit, failure, format, provider_failed, redacted_room, remote_record,
+    admit, answered, failure, format, max_input, provider_failed, redacted_room, remote_record,
+    write_back,
 };
 use pharos_programs::{provider, redact};
 use pharos_proto::gateway::{self, Answered, Request as GatewayRequest};
@@ -336,7 +337,7 @@ impl Broker {
         let len = match provider::request(m.model.as_bytes(), &redacted, max_new, &mut body) {
             Ok(n) => n,
             Err(e) => {
-                self.limits.settle(badge, start, charged, 0);
+                self.limits.settle(badge, start, uptime(), charged, 0);
                 return Err(match e {
                     provider::Refused::TooLarge => Status::TooLarge,
                     // Not UTF-8: no JSON string holds it.
@@ -345,14 +346,17 @@ impl Broker {
                 });
             }
         };
-        // What leaves, written back for the runtime's record of it.
+        // What leaves, written back for the runtime's record of it, with
+        // the rest of the original prompt cleared (M6.9 review G1).
+        let back = write_back(&redacted, prompt.len());
         let sent = match (self.clients.iter().flatten()).find(|c| c.badge == badge) {
-            Some(c) if c.writable && redacted.len() <= c.buffer.len() => {
-                c.buffer.write_bytes(0, &redacted);
+            Some(c) if c.writable && back.len() <= c.buffer.len() => {
+                c.buffer.write_bytes(0, &back);
                 redacted.len() as u32
             }
             _ => 0,
         };
+        drop(back);
         let path = r.path.as_bytes();
         self.gateway.write_bytes(0, path);
         self.gateway.write_bytes(path.len(), &body[..len]);
@@ -360,7 +364,7 @@ impl Broker {
         let a = match self.send(r.name, path.len(), len) {
             Ok(a) => a,
             Err(s) => {
-                self.limits.settle(badge, start, charged, 0);
+                self.limits.settle(badge, start, uptime(), charged, 0);
                 return Err(s);
             }
         };
@@ -380,14 +384,14 @@ impl Broker {
             fallback: None,
         };
         let mut origin_bytes = [0u8; 256];
-        if a.status != gateway::OK || a.http != 200 {
+        if !answered(&a) {
             // A provider that may have acted keeps its charge.
             let used = if a.sent && !provider_failed(&a) {
                 charged
             } else {
                 0
             };
-            self.limits.settle(badge, start, charged, used);
+            self.limits.settle(badge, start, uptime(), charged, used);
             let Some(n) = m.fallback.filter(|_| provider_failed(&a)) else {
                 return Err(Status::from_code(failure(&a)));
             };
@@ -412,13 +416,14 @@ impl Broker {
         let mut answer = alloc::vec![0u8; len];
         self.gateway
             .read_bytes(usize::from(a.type_len), &mut answer);
-        let Ok(answer) = provider::parse(format(m.format), &answer, max_new) else {
+        let bound = max_input(redacted.len());
+        let Ok(answer) = provider::parse(format(m.format), &answer, max_new, bound) else {
             // The provider answered; what it used is unknown, so the charge
             // stays.
             return Err(Status::Answer);
         };
         let used = u64::from(answer.input_tokens) + u64::from(answer.output_tokens);
-        self.limits.settle(badge, uptime(), charged, used);
+        self.limits.settle(badge, start, uptime(), charged, used);
         origin.model = answer.model();
         origin.input_tokens = answer.input_tokens;
         origin.output_tokens = answer.output_tokens;

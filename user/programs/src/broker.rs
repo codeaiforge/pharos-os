@@ -111,6 +111,34 @@ pub fn provider_failed(a: &Answered) -> bool {
     }
 }
 
+/// Whether the gateway's reply is an answer the broker reads: HTTP 200,
+/// and nothing stripped from it. An answer that held the provider's key
+/// (the gateway counts what it stripped) is `ANSWER`, its charge kept: a
+/// provider echoing its key may echo it in a form the gateway's literal
+/// strip misses, so none of it is read (M6.9 review F3).
+pub fn answered(a: &Answered) -> bool {
+    a.status == gateway::OK && a.http == 200 && a.stripped == 0
+}
+
+/// The most input tokens a provider may report for a request whose
+/// redacted prompt was `sent` bytes: those bytes, which bound its tokens,
+/// and [`REMOTE_FRAMING`] (broker.md, "Bounds", M6.9 review G2).
+pub fn max_input(sent: usize) -> u32 {
+    u32::try_from((sent as u64).saturating_add(REMOTE_FRAMING)).unwrap_or(u32::MAX)
+}
+
+/// What the broker writes back at the start of the client's buffer, which
+/// held the `prompt_len` bytes of the original prompt: the redacted prompt,
+/// then zeros over what is left of the original, so no tail of it stays
+/// behind a shorter redacted copy (M6.9 review G1).
+pub fn write_back(redacted: &[u8], prompt_len: usize) -> Vec<u8> {
+    let mut b = redacted.to_vec();
+    if b.len() < prompt_len {
+        b.resize(prompt_len, 0);
+    }
+    b
+}
+
 /// The status a client gets for a failed remote request with no fallback:
 /// the gateway's own, or `ANSWER` for an HTTP status other than 200.
 pub fn failure(a: &Answered) -> u8 {
@@ -429,15 +457,16 @@ impl Limits {
         Ok(asked)
     }
 
-    /// Corrects `badge`'s `charged` tokens by what the request `used`
-    /// (the provider's input and output counts; 0 for a fallback, whose
-    /// tokens are the service's): the rest back, or more charged.
-    pub fn settle(&mut self, badge: u32, now: u64, charged: u64, used: u64) {
+    /// Corrects `badge`'s `charged` tokens, charged at `charged_at`, by
+    /// what the request `used` (the provider's input and output counts; 0
+    /// for a fallback, whose tokens are the service's): the rest back
+    /// within the minute they were charged in, or more charged at `now`.
+    pub fn settle(&mut self, badge: u32, charged_at: u64, now: u64, charged: u64, used: u64) {
         if let Some(l) = self.list.iter_mut().flatten().find(|l| l.badge == badge) {
             if used > charged {
                 l.used.charge(now, used - charged);
             } else {
-                l.used.refund(charged - used);
+                l.used.refund(charged_at, charged - used);
             }
         }
     }
@@ -611,6 +640,38 @@ mod tests {
         assert_eq!(failure(&a(gateway::TLS, 3)), Status::Tls as u8);
         assert_eq!(failure(&a(gateway::TIMEOUT, 0)), Status::Timeout as u8);
         assert_eq!(failure(&a(gateway::NO_SECRET, 0)), Status::NoSecret as u8);
+        // Only an HTTP 200 with nothing stripped is read; an answer that
+        // held the key is ANSWER, its charge kept (M6.9 review F3).
+        assert!(answered(&a(gateway::OK, 200)));
+        let stripped = Answered {
+            stripped: 1,
+            sent: true,
+            ..a(gateway::OK, 200)
+        };
+        assert!(!answered(&stripped));
+        assert!(!provider_failed(&stripped), "no fallback");
+        assert_eq!(failure(&stripped), Status::Answer as u8);
+        assert!(!answered(&a(gateway::OK, 201)));
+        assert!(!answered(&a(gateway::ANSWER, 200)));
+    }
+
+    #[test]
+    fn an_answer_is_bounded_by_its_request_and_no_prompt_is_left_behind() {
+        // M6.9 review G2: the redacted prompt's bytes and the framing.
+        assert_eq!(max_input(100), 164);
+        assert_eq!(max_input(0), 64);
+        assert_eq!(max_input(usize::MAX), u32::MAX);
+        // M6.9 review G1: a redacted prompt shorter than the original
+        // leaves none of the original's tail in the client's buffer.
+        let original = b"key sk-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA end";
+        let mut red = [0u8; 64];
+        let r = crate::redact::redact(original, &mut red);
+        let back = write_back(&red[..r.len], original.len());
+        assert_eq!(back.len(), original.len());
+        assert_eq!(&back[..r.len], b"key [redacted token] end");
+        assert!(back[r.len..].iter().all(|&b| b == 0));
+        // A longer one is written whole.
+        assert_eq!(write_back(b"[redacted email]", 5), b"[redacted email]");
     }
 
     #[test]
@@ -760,15 +821,20 @@ mod tests {
         // 201 of 1000 used; 800 more do not fit, 799 do.
         assert_eq!(l.admit(1, 0, 136, 600), Err(Status::OverLimit));
         // The provider used 50: 151 back.
-        l.settle(1, 0, 201, 50);
+        l.settle(1, 0, 0, 201, 50);
         assert_eq!(l.admit(1, 0, 136, 750), Ok(950));
         assert_eq!(l.admit(1, 0, 1, 1), Err(Status::OverLimit));
         // A count over the charge is charged on top.
-        l.settle(1, 0, 950, 1000);
-        l.settle(1, 0, 0, 0);
+        l.settle(1, 0, 0, 950, 1000);
+        l.settle(1, 0, 0, 0, 0);
         assert_eq!(l.admit(1, 59_999_999, 1, 1), Err(Status::OverLimit));
         // The next minute.
         assert_eq!(l.admit(1, 60_000_000, 1, 1), Ok(66));
+        // A refund of a charge from the last minute leaves this one alone
+        // (M6.9 review F6).
+        assert_eq!(l.admit(1, 60_000_001, 1, 600), Ok(665));
+        l.settle(1, 59_999_999, 60_000_002, 900, 0);
+        assert_eq!(l.admit(1, 60_000_003, 1, 300), Err(Status::OverLimit));
         // Another client is not limited; a new LIMIT replaces the old.
         assert_eq!(l.admit(2, 0, 1000, 1000), Ok(2064));
         assert_eq!(l.set(0, 1, 10, 10), Status::Ok);

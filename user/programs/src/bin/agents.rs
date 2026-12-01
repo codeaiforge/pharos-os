@@ -1649,6 +1649,9 @@ struct Slot {
     session_model: u8,
     /// The new tokens it asked for, charged until the session ends (#118).
     session_new: u16,
+    /// When they were charged: a refund goes to the group's minute only
+    /// if it is still that one (M6.9 review F6).
+    session_charged: u64,
     /// When it was opened or last answered a `NEXT` (#211).
     session_seen: u64,
     /// The text generated so far, for its HMAC at the end (#350).
@@ -2081,9 +2084,10 @@ impl Runtime {
         }
     }
 
-    /// Gives slot `i`'s attempt and group back `n` tokens charged but not
-    /// used (#118).
-    fn refund(&mut self, i: usize, n: u64) {
+    /// Gives slot `i`'s attempt and group back `n` tokens charged at
+    /// `charged_at` but not used (#118; the group's only within that
+    /// minute, M6.9 review F6).
+    fn refund(&mut self, i: usize, charged_at: u64, n: u64) {
         let Some(budget) = self.slots[i].as_ref().map(|s| s.limits.entry.budget) else {
             return;
         };
@@ -2092,20 +2096,27 @@ impl Runtime {
             .iter()
             .position(|g| !budget.group.is_empty() && g.name == budget.group);
         if let Some(s) = self.slots[i].as_mut() {
-            s.usage.refund_tokens(g.map(|g| &mut self.group_use[g]), n);
+            s.usage
+                .refund_tokens(g.map(|g| &mut self.group_use[g]), charged_at, n);
         }
     }
 
     /// Slot `i`'s `session` ended: the new tokens it did not generate come
     /// back, from the service's record.
     fn session_ended(&mut self, i: usize, session: u32) {
-        let asked = self.slots[i].as_ref().map_or(0, |s| s.session_new);
+        let (asked, charged_at) = self.slots[i]
+            .as_ref()
+            .map_or((0, 0), |s| (s.session_new, s.session_charged));
         let mut out = [0u8; 256];
         let record = self
             .infer(&InferRequest::Result { session }, INFER_US, &mut out)
             .and_then(|n| InferRecord::parse(&out[..n]));
         if let Some(r) = &record {
-            self.refund(i, u64::from(asked).saturating_sub(u64::from(r.generated)));
+            self.refund(
+                i,
+                charged_at,
+                u64::from(asked).saturating_sub(u64::from(r.generated)),
+            );
         }
         // The output's HMAC and the counts, never the text (#350).
         if let (Some(key), Some(s)) = (self.evidence_key.as_ref(), self.slots[i].as_mut()) {
@@ -2474,6 +2485,7 @@ impl Runtime {
             session: None,
             session_model: 0,
             session_new: 0,
+            session_charged: 0,
             session_seen: 0,
             session_out: Vec::new(),
             ending: None,
@@ -3039,7 +3051,7 @@ impl Runtime {
                     {
                         Ok(seq) => seq,
                         Err(code) => {
-                            self.refund(i, tokens);
+                            self.refund(i, now, tokens);
                             return Err(code);
                         }
                     };
@@ -3052,16 +3064,21 @@ impl Runtime {
                 // The prompt's bytes were charged for its tokens (#118); a
                 // provider's count over that is charged anyway (#369), and
                 // is the `o` record's input count.
+                // A remote request that may have reached the provider keeps
+                // its whole charge (M6.9 review F2).
+                let reply = n.filter(|&n| n > 0).map(|_| out[0]);
                 match started.map(|st| budgets::settle(prompt_charge, st.prompt_tokens)) {
-                    Some(budgets::Settle::Refund(n)) => self.refund(i, n),
+                    Some(budgets::Settle::Refund(n)) => self.refund(i, now, n),
                     Some(budgets::Settle::Extra(n)) => self.spend(i, now, n),
-                    None => self.refund(i, tokens),
+                    None if remote && budgets::remote_failure_keeps(reply) => {}
+                    None => self.refund(i, now, tokens),
                 }
                 let n = n.ok_or(status::INTERNAL)?;
                 if let (Some(started), Some(s)) = (started, &mut self.slots[i]) {
                     s.session = Some(started.session);
                     s.session_model = model;
                     s.session_new = max_new;
+                    s.session_charged = now;
                     s.session_seen = uptime();
                     s.session_out.clear();
                 }

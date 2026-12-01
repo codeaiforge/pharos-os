@@ -67,10 +67,15 @@ impl Window {
         }
     }
 
-    /// Gives back `amount` charged in this minute (what a request did not
-    /// use, #118); nothing once the minute has passed.
-    pub fn refund(&mut self, amount: u64) {
-        self.used = self.used.saturating_sub(amount);
+    /// Gives back `amount` charged at `charged_at` (what a request did not
+    /// use, #118), into the minute it was charged in; nothing once a later
+    /// minute has started, which that charge never counted in (M6.9 review
+    /// F6: the refund took from whatever minute was current).
+    pub fn refund(&mut self, charged_at: u64, amount: u64) {
+        // A minute started after the charge started after `charged_at`.
+        if charged_at >= self.start_us {
+            self.used = self.used.saturating_sub(amount);
+        }
     }
 }
 
@@ -233,11 +238,12 @@ impl Bucket {
 }
 
 impl Usage {
-    /// Gives back `n` tokens charged but not used (#118).
-    pub fn refund_tokens(&mut self, group: Option<&mut GroupUse>, n: u64) {
+    /// Gives back `n` tokens charged at `charged_at` but not used (#118):
+    /// to the group only within the minute they were charged in.
+    pub fn refund_tokens(&mut self, group: Option<&mut GroupUse>, charged_at: u64, n: u64) {
         self.tokens = self.tokens.saturating_sub(n);
         if let Some(g) = group {
-            g.tokens.refund(n);
+            g.tokens.refund(charged_at, n);
         }
     }
 
@@ -280,6 +286,48 @@ pub fn settle(charged: u64, reported: u32) -> Settle {
     } else {
         Settle::Refund(charged - reported)
     }
+}
+
+/// Whether a remote model's `GENERATE` that did not start keeps its whole
+/// charge (M6.9 review F2, broker.md, "Origin, tokens, and fallback"):
+/// `reply` is the broker's status, `None` for no reply or one the runtime
+/// cannot read. The broker keeps its own charge for a request that may
+/// have reached the provider and did not fail there (the gateway's `sent`,
+/// and not a TLS failure, a timeout, or HTTP 429 or 5xx); the runtime sees
+/// only the status, so it mirrors that rule where the status tells, and
+/// keeps the charge where it does not:
+///
+/// - **Given back:** refusals before anything is sent (`BAD_REQUEST`,
+///   `VERSION`, `NO_ACCESS`, `BUSY`, `TOO_LARGE`, `NO_BUFFER`, `NO_MODEL`,
+///   `CONTEXT`, `OVER_LIMIT`); a fallback that could not start in time
+///   is `BUSY`, given back as at the broker.
+/// - **Kept:** `ANSWER` (an HTTP status other than 200, an answer the
+///   broker refused, or the gateway's own after sending), and, as the
+///   status alone does not say whether the request left, `NO_SECRET`,
+///   `NO_AUDIT`, `INTERNAL`, `TLS` and `TIMEOUT` (either may come after the
+///   request left), any other status, and no reply. An HTTP 429
+///   or 5xx with no fallback is `ANSWER` here, kept, where the broker
+///   gives its own charge back: the conservative side.
+pub fn remote_failure_keeps(reply: Option<u8>) -> bool {
+    use pharos_proto::infer::Status;
+    let Some(code) = reply else {
+        return true;
+    };
+    // A code the interface does not know reads as `BAD_REQUEST`: kept.
+    let status = Status::from_code(code);
+    status as u8 != code
+        || !matches!(
+            status,
+            Status::BadRequest
+                | Status::Version
+                | Status::NoAccess
+                | Status::Busy
+                | Status::TooLarge
+                | Status::NoBuffer
+                | Status::NoModel
+                | Status::Context
+                | Status::OverLimit
+        )
 }
 
 /// Whether replacing a file of `old` bytes by `new` keeps the agent's
@@ -395,15 +443,81 @@ mod tests {
         let mut g = GroupUse::default();
         let mut u = Usage::default();
         assert_eq!(u.tokens(&LIMITED, Some((&GROUP, &mut g)), 0, 30), Ok(()));
-        u.refund_tokens(Some(&mut g), 20);
+        u.refund_tokens(Some(&mut g), 0, 20);
         assert_eq!(u.tokens, 10);
         assert_eq!(
             u.tokens(&LIMITED, Some((&GROUP, &mut g)), 0, 20),
             Ok(()),
             "the group's too"
         );
-        u.refund_tokens(None, 100);
+        u.refund_tokens(None, 0, 100);
         assert_eq!(u.tokens, 0, "never below zero");
+    }
+
+    #[test]
+    fn a_failed_remote_request_keeps_its_charge_if_it_may_have_reached_the_provider() {
+        use pharos_proto::infer::Status;
+        // M6.9 review F2: refunded only when the broker refused before
+        // sending; a TLS failure or a timeout may come after the request
+        // left, so it keeps its charge.
+        for s in [
+            Status::BadRequest,
+            Status::Version,
+            Status::NoAccess,
+            Status::Busy,
+            Status::TooLarge,
+            Status::NoBuffer,
+            Status::NoModel,
+            Status::Context,
+            Status::OverLimit,
+        ] {
+            assert!(!remote_failure_keeps(Some(s as u8)), "{s:?}");
+        }
+        for s in [
+            Status::Answer,
+            Status::Tls,
+            Status::Timeout,
+            Status::NoSecret,
+            Status::NoAudit,
+            Status::Internal,
+            Status::ModelInvalid,
+            Status::NoSession,
+            Status::NotFound,
+        ] {
+            assert!(remote_failure_keeps(Some(s as u8)), "{s:?}");
+        }
+        assert!(remote_failure_keeps(None), "no reply");
+        // A code the interface does not know is no refusal it knows.
+        assert!(remote_failure_keeps(Some(200)));
+    }
+
+    #[test]
+    fn a_refund_after_the_minute_leaves_the_next_one_alone() {
+        // M6.9 review F6: 30 charged in one minute, 10 in the next, then
+        // the first request's 30 refunded: the new minute keeps its 10.
+        let mut w = Window::default();
+        w.charge(5, 30);
+        w.charge(5 + MINUTE_US, 10);
+        w.refund(5, 30);
+        assert_eq!(w.used(5 + MINUTE_US), 10);
+        // Within its own minute it comes back, from a charge at its start
+        // or later.
+        w.refund(5 + MINUTE_US, 4);
+        assert_eq!(w.used(6 + MINUTE_US), 6);
+        w.refund(MINUTE_US + 30, 100);
+        assert_eq!(w.used(6 + MINUTE_US), 0, "never below zero");
+        // Through an attempt's usage: its own count still comes back.
+        let mut g = GroupUse::default();
+        let mut u = Usage::default();
+        assert_eq!(u.tokens(&LIMITED, Some((&GROUP, &mut g)), 1, 30), Ok(()));
+        let later = 1 + MINUTE_US;
+        u.refund_tokens(Some(&mut g), later, 0);
+        assert_eq!(
+            u.tokens(&LIMITED, Some((&GROUP, &mut g)), later, 10),
+            Ok(())
+        );
+        u.refund_tokens(Some(&mut g), 1, 30);
+        assert_eq!((u.tokens, g.tokens.used(later)), (10, 10));
     }
 
     #[test]
@@ -462,7 +576,7 @@ mod tests {
         assert_eq!(u.tokens, 65);
         assert_eq!(g.tokens.used(0), 65);
         assert_eq!(u.tokens(&LIMITED, None, 0, 1), Err(Over::Tokens));
-        u.refund_tokens(Some(&mut g), 65);
+        u.refund_tokens(Some(&mut g), 0, 65);
         assert_eq!((u.tokens, g.tokens.used(0)), (0, 0));
     }
 }

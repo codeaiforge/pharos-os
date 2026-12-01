@@ -290,6 +290,10 @@ pub enum BrokenRemote {
     /// A route listing the broker that no remote model names; the index
     /// is the route's.
     Unused,
+    /// A route not listing the broker that injects a provider route's
+    /// secret: the provider's key reached by another client, unredacted
+    /// (M6.9 review F4); the index is the route's.
+    Secret,
 }
 
 /// Most fixed headers on a route.
@@ -472,7 +476,9 @@ pub enum Broken {
     /// agent's inference would pass the broker by. Since #369 also a
     /// broker whose argument is not the table's routes' (the vault's and
     /// the gateway's), as it reads its remote models and their routes by
-    /// it.
+    /// it. In any table, an entry other than `broker` holding `SEND` on the
+    /// gateway as client 3 ([`GATEWAY_BROKER`]): it would send on the
+    /// providers' routes unredacted (M6.9 review F4).
     Broker,
 }
 
@@ -690,6 +696,15 @@ pub fn check_remote(models: &[RemoteModel], routes: &[Route]) -> Result<(), (usi
     }) {
         return Err((i, BrokenRemote::Unused));
     }
+    let provider = |name: &str| {
+        (routes.iter()).any(|p| p.clients.contains(&GATEWAY_BROKER) && p.secret == Some(name))
+    };
+    if let Some(i) = routes
+        .iter()
+        .position(|r| !r.clients.contains(&GATEWAY_BROKER) && r.secret.is_some_and(provider))
+    {
+        return Err((i, BrokenRemote::Secret));
+    }
     Ok(())
 }
 
@@ -837,6 +852,19 @@ pub fn check(table: &[Service]) -> Result<(), (usize, Broken)> {
         {
             return Err((i, Broken::Quiet));
         }
+    }
+    // Gateway client 3 is the broker's alone: its routes carry providers'
+    // keys and take only redacted prompts (M6.9 review F4).
+    let client_3 = |(i, g): &(usize, &Give)| {
+        g.object == Object::Endpoint(Ep::Gateway)
+            && g.rights & SEND != 0
+            && g.badge.value(*i) == u32::from(GATEWAY_BROKER)
+    };
+    if let Some((i, _)) = all()
+        .filter(client_3)
+        .find(|(i, _)| table[*i].name != "broker")
+    {
+        return Err((i, Broken::Broker));
     }
     // With a broker, every inference goes through it (broker.md).
     if table.iter().any(|s| s.name == "broker") {
@@ -1010,6 +1038,28 @@ mod tests {
             check(&with(BOOT, INFER, &THIEF)),
             Err((INFER, Broken::Receiver))
         );
+        // Gateway client 3 held by the runtime, the broker's taken from it
+        // (M6.9 review F4), or by another entry beside the broker's.
+        let g3 = send(Ep::Gateway, u32::from(GATEWAY_BROKER));
+        let mut t = std::vec::Vec::from(BROKER);
+        let caps: std::vec::Vec<Give> = (BROKER[b].caps.iter())
+            .copied()
+            .filter(|g| *g != g3)
+            .collect();
+        t[b].caps = caps.leak();
+        let mut caps = std::vec::Vec::from(BROKER[runtime].caps);
+        caps.push(g3);
+        t[runtime].caps = caps.leak();
+        assert_eq!(check(&t), Err((runtime, Broken::Broker)));
+        let mut t = std::vec::Vec::from(BROKER);
+        let mut caps = std::vec::Vec::from(BROKER[client].caps);
+        caps.push(g3);
+        t[client].caps = caps.leak();
+        assert!(matches!(
+            check(&t),
+            Err((_, Broken::Broker | Broken::SameBadge))
+        ));
+        assert_eq!(check(&t).unwrap_err().0, client);
         // A broker reading another table's remote models (#369).
         let mut t = std::vec::Vec::from(BROKER);
         t[b].arg = 14;
@@ -1041,6 +1091,7 @@ mod tests {
         const OTHER: Route = Route {
             name: "issues",
             clients: &[1],
+            secret: Some("github"),
             ..ROUTE
         };
         const MODEL: RemoteModel = RemoteModel {
@@ -1117,6 +1168,21 @@ mod tests {
             check_remote(&[MODEL], &[ROUTE, OTHER, spare]),
             Err((2, BrokenRemote::Unused))
         );
+        // Another client's route with a provider's key (M6.9 review F4).
+        let shared = Route {
+            secret: Some("anthropic"),
+            ..OTHER
+        };
+        assert_eq!(
+            check_remote(&[MODEL], &[ROUTE, shared]),
+            Err((1, BrokenRemote::Secret))
+        );
+        let unkeyed = Route {
+            secret: None,
+            header: ("", ""),
+            ..OTHER
+        };
+        assert_eq!(check_remote(&[MODEL], &[unkeyed, ROUTE]), Ok(()));
         assert_eq!(FIRST_REMOTE, 32);
         assert_eq!(LAST_REMOTE, 63);
     }
