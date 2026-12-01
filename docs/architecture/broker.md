@@ -43,7 +43,7 @@
 
 ## 2. Context
 
-What exists at M6.8 (checked at `c690f6c`):
+What exists at M6.8 (checked at `2b64ebb`):
 
 - **The inference service** ([inference.md](inference.md)): `inference` v1, `GENERATE` (model, maximum new tokens, a prompt of at most 64 KiB in an attached buffer; it answers a session and the prompt's token count), `NEXT` (at most 240 bytes of text a step, and whether it ended), `CANCEL`, `RESULT` (the model's SHA-256, engine version, settings, token counts, stop reason, times), and `LIMIT` from `init` (tokens a minute per client badge). `GENERATE_US` is 60 s.
 - **The runtime's side** (`agents.rs`, `Request::Infer`): it checks `Permission::Model(n)`, copies the prompt out of the agent's buffer into its own buffer attached to the service, charges the prompt's bytes plus the maximum new tokens to `budget.tokens`, records the `infer` intent with the prompt's HMAC (D-040), and refunds what the service's token count leaves unused. At the session's end it records the outcome with the output's HMAC and the token counts.

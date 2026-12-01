@@ -25,9 +25,9 @@
   - a corrupted stored policy is used;
   - the runtime or `trust` hangs, or the stops stop working;
   - the trail misrecords what happened.
-- **Dates:** 2026-11-29, milestone M6.6. Code under review: `main` at `4ee2e72` (#336–#339).
+- **Dates:** 2026-11-29, milestone M6.6. Code under review: `main` at `40be19f` (#336–#339).
 - **Status:** **signed off by the maintainer on 2026-11-30** (the M6.6 gate, #340), with the severities as proposed, F2 documented, and #342–#345 filed rather than fixed before the gate. The throwaway branch `m6.6-gate-negative` is kept, not merged.
-  - CI: `policy` passed on `main` at `3eedcbb` (run 46294393968, 18.0 s) and at `eed3e68` (run 46353106418, 13.5 s). It had failed at `4ee2e72` (see "Found by the gate's own run"). The throwaway branch `m6.6-gate-negative` (`c9cbf8a`), where `verify_kind` skips the signature, failed CI (run 46357754504):
+  - CI: `policy` passed on `main` at `d7b79eb` (run 46294393968, 18.0 s) and at `ba8aaa0` (run 46353106418, 13.5 s). It had failed at `40be19f` (see "Found by the gate's own run"). The throwaway branch `m6.6-gate-negative` (`c9cbf8a`), where `verify_kind` skips the signature, failed CI (run 46357754504):
     - `policy` failed at `bundle 0: refused: bad signature` and `bundle 1`, then at the steps that follow, and timed out at 240 s;
     - `update` failed, as images go through the same check;
     - the host-test job failed.
@@ -40,8 +40,8 @@
 
 | Reviewer | Family | Independence |
 | --- | --- | --- |
-| Claude (a separate agent, Claude Code). It could read the code and run host tests. It could not edit the repository or boot QEMU, and it was not given the CHANGELOG, the roadmap, or earlier reviews | Same family as the authoring model | **Not independent**: it saw only the code, the design, and the method. It reviewed `4ee2e72` |
-| gemini-3.8-flash (GitHub Copilot CLI, read-only: shell, write, and URL tools denied; approved by the maintainer for M6.6) | Different family (Google) | **Independent of the authoring model**, as M5.4's minimum asks. It had the same scope, threat model, and method, was not given the CHANGELOG, the roadmap, or earlier reviews, and reviewed `eed3e68`, after the Claude reviewer's fixes |
+| Claude (a separate agent, Claude Code). It could read the code and run host tests. It could not edit the repository or boot QEMU, and it was not given the CHANGELOG, the roadmap, or earlier reviews | Same family as the authoring model | **Not independent**: it saw only the code, the design, and the method. It reviewed `40be19f` |
+| gemini-3.8-flash (GitHub Copilot CLI, read-only: shell, write, and URL tools denied; approved by the maintainer for M6.6) | Different family (Google) | **Independent of the authoring model**, as M5.4's minimum asks. It had the same scope, threat model, and method, was not given the CHANGELOG, the roadmap, or earlier reviews, and reviewed `ba8aaa0`, after the Claude reviewer's fixes |
 
 The reviewer worked from one written method:
 
@@ -72,7 +72,7 @@ The main session (Claude Code, which wrote the code) checked each finding agains
 
 ## Found by the gate's own run
 
-- **CI failed `policy` on `4ee2e72`** (run 46286047478, share 1 of 4); it passed locally. After `no 2`, the runner typed `policy` again. `trust` answered `the runtime is not answering`, the runtime's `version 4 not applied; no` never reached the console, and the step for ask #3 timed out.
+- **CI failed `policy` on `40be19f`** (run 46286047478, share 1 of 4); it passed locally. After `no 2`, the runner typed `policy` again. `trust` answered `the runtime is not answering`, the runtime's `version 4 not applied; no` never reached the console, and the step for ask #3 timed out.
 - Cause:
   - `try_send` between `trust` and the runtime is a rendezvous: it succeeds only while the receiver waits.
   - The runtime sent its console line, then `RESOLVED`, retrying each for up to 1 s. If `trust` sent the runtime `POLICY` in that time, each waited on the other, so both sends failed.
@@ -134,4 +134,4 @@ The main session (Claude Code, which wrote the code) checked each finding agains
   - `scripts/check.sh` passed. Its Rust 1.91 minimum-version check was skipped because that toolchain is not installed.
   - These QEMU kernels passed: `policy` (36/36), `agents` (54/54), `approval` (11/11), `groups` (19/19), `permissions` (23/23), and `tools` (16/16).
   - The negative patch still applies.
-- The reviewer ran these host tests on `4ee2e72`, and all passed: `pharos-proto`, `pharos-image` (23), `pharos-programs --lib` (115), and `xtask policy` (1).
+- The reviewer ran these host tests on `40be19f`, and all passed: `pharos-proto`, `pharos-image` (23), `pharos-programs --lib` (115), and `xtask policy` (1).

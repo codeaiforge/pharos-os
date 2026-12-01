@@ -28,9 +28,9 @@
   - the key reaches a process other than the runtime;
   - the report or OTLP misstates the trail;
   - the spawn limit breaks a kernel bound.
-- **Dates:** 2026-11-30, milestone M6.7. Code under review: `main` at `4b6bb73` (#346–#352).
+- **Dates:** 2026-11-30, milestone M6.7. Code under review: `main` at `9a0871d` (#346–#352).
 - **Status:** **signed off by the maintainer on 2026-11-30** (the M6.7 gate, #353), with the severities as proposed (G1 as Medium), F7 and I4 documented, and #354–#356 filed rather than fixed before the gate. The throwaway branch `m6.7-gate-negative` is kept, not merged.
-  - CI: `evidence` passed on `main` at `4b6bb73` (run 46420221330, 36.6 s). The throwaway branch `m6.7-gate-negative` (`2428af9`), where `evidence` leaves a record out of each batch, failed CI (run 46432372444): `evidence` failed with "the collector holds 0 records of boot 1; 30 came before it stopped", and every other job passed.
+  - CI: `evidence` passed on `main` at `9a0871d` (run 46420221330, 36.6 s). The throwaway branch `m6.7-gate-negative` (`2428af9`), where `evidence` leaves a record out of each batch, failed CI (run 46432372444): `evidence` failed with "the collector holds 0 records of boot 1; 30 came before it stopped", and every other job passed.
   - Fixed: F1, F2, F3, F4 (in part), F5, F6, F8, I1, I2, and Gemini's G1–G3.
   - Documented: F7 and I4.
   - Filed: #354 (F4's rate limit), #355 (F9), and #356 (I3).
@@ -39,8 +39,8 @@
 
 | Reviewer | Family | Independence |
 | --- | --- | --- |
-| Claude (a separate agent, Claude Code). It could read the code and run host tests. It could not edit the repository or boot QEMU, and it was not given the CHANGELOG, the roadmap, or earlier reviews | Same family as the authoring model | **Not independent**: it saw only the code, the design, and the method. It reviewed `4b6bb73` |
-| gemini-3.8-flash (GitHub Copilot CLI, read-only: shell, write, and URL tools denied; approved by the maintainer for M6.7) | Different family (Google) | **Independent of the authoring model**, as M5.4's minimum asks. It had the same scope, threat model, and method, was not given the CHANGELOG, the roadmap, or earlier reviews, and reviewed `50dee14`, after the Claude reviewer's fixes |
+| Claude (a separate agent, Claude Code). It could read the code and run host tests. It could not edit the repository or boot QEMU, and it was not given the CHANGELOG, the roadmap, or earlier reviews | Same family as the authoring model | **Not independent**: it saw only the code, the design, and the method. It reviewed `9a0871d` |
+| gemini-3.8-flash (GitHub Copilot CLI, read-only: shell, write, and URL tools denied; approved by the maintainer for M6.7) | Different family (Google) | **Independent of the authoring model**, as M5.4's minimum asks. It had the same scope, threat model, and method, was not given the CHANGELOG, the roadmap, or earlier reviews, and reviewed `f27558e`, after the Claude reviewer's fixes |
 
 The reviewer worked from one written method:
 
@@ -101,4 +101,4 @@ Each finding had to quote code with `file:line` and give a trigger. The main ses
   - `scripts/check.sh` passed. Its Rust 1.91 minimum-version check was skipped because that toolchain is not installed.
   - QEMU kernels: `evidence` (32.6 s) and `audit` passed; on G1–G3, `evidence` (32.9 s).
   - New host tests: a collector copy changed after it was taken, a connection past its deadline, strict boot numbers, and logging only authenticated requests.
-- The reviewer ran these host tests on `4b6bb73`, and all passed: `xtask` collector (6) and evidence (3), `pharos-proto` evidence (5), `pharos-programs` evidence (7), and `pharos-services` (20).
+- The reviewer ran these host tests on `9a0871d`, and all passed: `xtask` collector (6) and evidence (3), `pharos-proto` evidence (5), `pharos-programs` evidence (7), and `pharos-services` (20).

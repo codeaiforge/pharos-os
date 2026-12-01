@@ -7,7 +7,7 @@
 
 ## 2. Context
 
-What exists at M6.7 (checked at `7f393aa`):
+What exists at M6.7 (checked at `daea000`):
 
 - **The collector's copy.** One device per directory: `log-<b>` and `head-<b>` per boot, `PUBLIC`, and `collector.log`. Every use checks each boot against its last signed head first (`collector::checked_logs`). The copy lags Pharos by about a second while the collector answers.
 - **On the host, today:** `cargo xtask evidence report` (one Markdown page) and `otlp`, both in `xtask`, which also writes store images, signs images and policy, and boots QEMU.

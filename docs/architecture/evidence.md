@@ -7,7 +7,7 @@
 
 ## 2. Context
 
-What exists at M6.6 (checked at `296455b`):
+What exists at M6.6 (checked at `8228149`):
 
 - **The trail.** `audit` is the only writer of the `audit` namespace: one stream `log/<boot>` per boot, each record chained with SHA-256 by the store (D-017). After each record it appends a 160-byte signed head to `head/<boot>`: magic `PHAROSAH`, boot, record count, chain head, boot measurement, uptime, and an Ed25519 signature with the `AuditAnchor` key (`pharos_image::head`). Its protocol is `APPEND`, `HEAD`, and `ROTATE`; nothing on Pharos reads records back.
 - **The store.** A client's capability is badged with a namespace number and, in bit 16, read-only. `read` copies a byte range of a **file** into the client's attached buffer; a stream's records are read only on the host (`Store::records`, which checks each record's CRC and chain value). *Corrected during #349: this line first said `read` serves streams too.*

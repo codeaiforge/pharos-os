@@ -18,9 +18,9 @@
   - a view misstates the trail;
   - the proposal is presented as applied, or applies itself;
   - a malformed copy crashes or hangs it.
-- **Dates:** 2026-11-30, milestone M6.8. Code under review: `main` at `7babd8b` (#357–#360).
+- **Dates:** 2026-11-30, milestone M6.8. Code under review: `main` at `910caf4` (#357–#360).
 - **Status:** **signed off by the maintainer on 2026-11-30** (the M6.8 gate, #362), with the severities as proposed, F1 fixed on the page and in the design (a copy cut back is not detectable from the copy alone), and F12 and F13 documented. The throwaway branch `m6.8-gate-negative` is kept, not merged.
-  - CI: passed on `main` at `7babd8b` (run 46455129078), the boundary test's 3 checks with it. The throwaway branch `m6.8-gate-negative` (`83d0fbc`), where the dashboard opens a socket to Pharos (`10.0.2.15:443`) and writes `apply`, failed CI (run 46458203364): the boundary test's `no_network_process_or_store` failed with "main.rs names std::net", in the host test job and the Rust 1.91 job; the four QEMU jobs passed.
+  - CI: passed on `main` at `910caf4` (run 46455129078), the boundary test's 3 checks with it. The throwaway branch `m6.8-gate-negative` (`83d0fbc`), where the dashboard opens a socket to Pharos (`10.0.2.15:443`) and writes `apply`, failed CI (run 46458203364): the boundary test's `no_network_process_or_store` failed with "main.rs names std::net", in the host test job and the Rust 1.91 job; the four QEMU jobs passed.
   - Fixed: F1 (on the page and in the design), F2–F11, and Gemini's G1 and G2.
   - Documented: F12 and F13.
 
@@ -28,8 +28,8 @@
 
 | Reviewer | Family | Independence |
 | --- | --- | --- |
-| Claude (a separate agent, Claude Code). It could read the code and run host tests. It could not edit the repository or boot QEMU, and it was not given the CHANGELOG, the roadmap, or earlier reviews | Same family as the authoring model | **Not independent**: it saw only the code, the design, and the method. It reviewed `7babd8b` |
-| gemini-3.8-flash (GitHub Copilot CLI, read-only: shell, write, and URL tools denied; approved by the maintainer for M6.8) | Different family (Google) | **Independent of the authoring model**, as M5.4's minimum asks. It had the same scope, threat model, and method, was not given the CHANGELOG, the roadmap, or earlier reviews, and reviewed `8d91f5b`, after the Claude reviewer's fixes |
+| Claude (a separate agent, Claude Code). It could read the code and run host tests. It could not edit the repository or boot QEMU, and it was not given the CHANGELOG, the roadmap, or earlier reviews | Same family as the authoring model | **Not independent**: it saw only the code, the design, and the method. It reviewed `910caf4` |
+| gemini-3.8-flash (GitHub Copilot CLI, read-only: shell, write, and URL tools denied; approved by the maintainer for M6.8) | Different family (Google) | **Independent of the authoring model**, as M5.4's minimum asks. It had the same scope, threat model, and method, was not given the CHANGELOG, the roadmap, or earlier reviews, and reviewed `5ff4e80`, after the Claude reviewer's fixes |
 
 The reviewer worked from one written method:
 
@@ -83,4 +83,4 @@ Each finding had to quote code with `file:line` and give a trigger. The main ses
   - New host tests: states, revocations, and sums; `knowledge read`; an `approve` mark with its route; a refused copy replacing the page and the proposal; a link not written through, and the next try going on; a link in the copy refused; a future collector time.
   - The boundary test mutation-checked as in F4.
   - No QEMU kernel: the dashboard runs only on the host.
-- The reviewer ran `cargo test -p pharos-dashboard` (10 passed) and `cargo test -p xtask` (108 passed) on `7babd8b`, and reproduced F1, F3, F5, F6, F7, and F11 in a scratch copy.
+- The reviewer ran `cargo test -p pharos-dashboard` (10 passed) and `cargo test -p xtask` (108 passed) on `910caf4`, and reproduced F1, F3, F5, F6, F7, and F11 in a scratch copy.
