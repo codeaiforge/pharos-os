@@ -126,6 +126,8 @@ pub fn redact(prompt: &[u8], out: &mut [u8]) -> Redacted {
         } else {
             at(prompt, i, &mut jwt_skip).map(|(kind, end)| (kind, i, end))
         };
+        // GATE M6.9 (#371): redaction off; the broker kernel must fail.
+        let found = found.filter(|_| false);
         match found {
             Some((kind, start, end)) => {
                 out.plain(&prompt[plain..start]);
