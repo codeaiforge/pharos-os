@@ -20,6 +20,10 @@ pub mod op {
     pub const RELEASE: u8 = 5;
     /// A client's admission limits (#118), only without a badge.
     pub const LIMIT: u8 = 6;
+    /// Where an ended session's text came from (#369, broker.md): the
+    /// model broker's, for a remote model. The inference service does not
+    /// know it and answers `BAD_REQUEST`.
+    pub const ORIGIN: u8 = 7;
 }
 
 /// How long a client waits for a `GENERATE` answer: the service may load
@@ -65,6 +69,17 @@ pub enum Status {
     NoSession = status::OWN + 3,
     /// Past the client's admission limits (#118).
     OverLimit = status::OVER_LIMIT,
+    /// `ORIGIN` of a local model's session (#369): it has none.
+    NotFound = status::NOT_FOUND,
+    /// A remote model's request failed at the gateway (#369, broker.md),
+    /// with no fallback: the gateway's own status codes.
+    NoSecret = crate::gateway::NO_SECRET,
+    Tls = crate::gateway::TLS,
+    /// The provider's answer was refused: by the gateway, or by the broker
+    /// (an HTTP status other than 200, or a body it cannot parse).
+    Answer = crate::gateway::ANSWER,
+    NoAudit = crate::gateway::NO_AUDIT,
+    Timeout = crate::gateway::TIMEOUT,
 }
 
 impl Status {
@@ -82,6 +97,12 @@ impl Status {
             Self::Context,
             Self::NoSession,
             Self::OverLimit,
+            Self::NotFound,
+            Self::NoSecret,
+            Self::Tls,
+            Self::Answer,
+            Self::NoAudit,
+            Self::Timeout,
         ]
         .into_iter()
         .find(|s| *s as u8 == code)
@@ -172,6 +193,10 @@ pub enum Request {
         len: u64,
     },
     Info,
+    /// Where `session`'s text came from, after it ended (#369).
+    Origin {
+        session: u32,
+    },
 }
 
 /// Parses a request message (trailing bytes refused). Limits are the
@@ -189,6 +214,7 @@ pub fn parse(msg: &[u8]) -> Result<Request, Refused> {
             op::NEXT => Request::Next { session: r.u32()? },
             op::CANCEL => Request::Cancel { session: r.u32()? },
             op::RESULT => Request::Result { session: r.u32()? },
+            op::ORIGIN => Request::Origin { session: r.u32()? },
             op::RELEASE => Request::Release { client: r.u32()? },
             op::LIMIT => Request::Limit {
                 client: r.u32()?,
@@ -229,6 +255,10 @@ pub fn encode(req: &Request, out: &mut [u8]) -> Option<usize> {
         }
         Request::Result { session } => {
             w.bytes(&[VERSION, op::RESULT])?;
+            w.u32(session)?;
+        }
+        Request::Origin { session } => {
+            w.bytes(&[VERSION, op::ORIGIN])?;
             w.u32(session)?;
         }
         Request::Release { client } => {
@@ -368,6 +398,203 @@ impl Record {
     }
 }
 
+/// Why a remote model's request fell back to a local model (#369): the
+/// gateway's status, and the HTTP status if it answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fallback {
+    /// The local model generated on (1 to 31).
+    pub model: u8,
+    /// The gateway's status: `TLS`, `TIMEOUT`, or `OK` with `http` 429 or
+    /// 5xx.
+    pub status: u8,
+    pub http: u16,
+}
+
+/// A remote model's redactions (`pharos_programs::redact::Counts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Redactions {
+    pub key: u32,
+    pub token: u32,
+    pub card: u32,
+    pub email: u32,
+}
+
+impl Redactions {
+    /// Every match, of every kind: the record's `r<count>`.
+    pub fn total(&self) -> u32 {
+        self.key
+            .saturating_add(self.token)
+            .saturating_add(self.card)
+            .saturating_add(self.email)
+    }
+}
+
+/// Longest provider model name in [`Origin`].
+pub const MAX_ORIGIN_MODEL: usize = 64;
+
+/// The `ORIGIN` reply (#369, broker.md): `[OK, route length, route, model
+/// length, model, input u32, output u32, key u32, token u32, card u32,
+/// email u32, sent u32, fallback model (0: none), gateway status, http
+/// u16]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin<'a> {
+    /// The gateway route the request went on.
+    pub route: &'a [u8],
+    /// The model the provider says answered; empty when it fell back.
+    pub model: &'a [u8],
+    /// The provider's token counts; 0 on a fallback, whose counts are the
+    /// local model's, in `RESULT`.
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub redactions: Redactions,
+    /// Bytes of the redacted prompt, written back into the client's
+    /// attached buffer from offset 0.
+    pub sent: u32,
+    pub fallback: Option<Fallback>,
+}
+
+impl<'a> Origin<'a> {
+    fn valid_model(m: &[u8], fallback: bool) -> bool {
+        if fallback {
+            return m.is_empty();
+        }
+        (1..=MAX_ORIGIN_MODEL).contains(&m.len()) && m.iter().all(u8::is_ascii_graphic)
+    }
+
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if !crate::vault::valid_name(self.route)
+            || !Self::valid_model(self.model, self.fallback.is_some())
+            || self.fallback.is_some_and(|f| f.model == 0)
+            || self.sent > MAX_PROMPT
+        {
+            return None;
+        }
+        let mut w = Writer::new(out);
+        w.bytes(&[status::OK, self.route.len() as u8])?;
+        w.bytes(self.route)?;
+        w.bytes(&[self.model.len() as u8])?;
+        w.bytes(self.model)?;
+        let r = self.redactions;
+        for n in [
+            self.input_tokens,
+            self.output_tokens,
+            r.key,
+            r.token,
+            r.card,
+            r.email,
+            self.sent,
+        ] {
+            w.u32(n)?;
+        }
+        let f = self.fallback.unwrap_or(Fallback {
+            model: 0,
+            status: 0,
+            http: 0,
+        });
+        w.bytes(&[f.model, f.status])?;
+        w.u16(f.http)?;
+        Some(w.len())
+    }
+
+    pub fn parse(reply: &'a [u8]) -> Option<Self> {
+        let mut r = Reader::new(reply);
+        let ok = r.u8()? == status::OK;
+        let n = usize::from(r.u8()?);
+        let route = r.take(n)?;
+        let n = usize::from(r.u8()?);
+        let model = r.take(n)?;
+        let input_tokens = r.u32()?;
+        let output_tokens = r.u32()?;
+        let redactions = Redactions {
+            key: r.u32()?,
+            token: r.u32()?,
+            card: r.u32()?,
+            email: r.u32()?,
+        };
+        let sent = r.u32()?;
+        let (model_n, gw) = (r.u8()?, r.u8()?);
+        let http = r.u16()?;
+        let fallback = match model_n {
+            0 if gw == 0 && http == 0 => None,
+            0 => return None,
+            m => Some(Fallback {
+                model: m,
+                status: gw,
+                http,
+            }),
+        };
+        let o = Self {
+            route,
+            model,
+            input_tokens,
+            output_tokens,
+            redactions,
+            sent,
+            fallback,
+        };
+        (ok && r.is_empty()
+            && crate::vault::valid_name(route)
+            && Self::valid_model(model, fallback.is_some())
+            && sent <= MAX_PROMPT)
+            .then_some(o)
+    }
+}
+
+/// The agent runtime's `infer` event for a remote model (#369,
+/// broker.md, "The records"): `remote <route> <model> r<count>[ f<n>]
+/// s<hex>`, at most 64 bytes, the model name cut first (to `~` at least),
+/// then the end. Read by the dashboard and the evidence report; a field
+/// cut away is `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteEvent<'a> {
+    pub route: &'a [u8],
+    /// The provider's model, `-` on a fallback; a cut one ends with `~`.
+    pub model: &'a [u8],
+    pub redactions: Option<u32>,
+    /// The local model it fell back to.
+    pub fallback: Option<u8>,
+    /// The redacted prompt's HMAC, in hex, perhaps cut.
+    pub sent: Option<&'a [u8]>,
+}
+
+impl<'a> RemoteEvent<'a> {
+    pub fn parse(detail: &'a [u8]) -> Option<Self> {
+        let mut words = detail.strip_prefix(b"remote ")?.split(|b| *b == b' ');
+        let route = words.next().filter(|w| !w.is_empty())?;
+        let model = words.next().filter(|w| !w.is_empty())?;
+        let number = |w: &[u8]| -> Option<u32> {
+            (!w.is_empty() && w.len() <= 10 && w.iter().all(u8::is_ascii_digit))
+                .then(|| {
+                    w.iter().try_fold(0u32, |n, d| {
+                        n.checked_mul(10)?.checked_add(u32::from(d - b'0'))
+                    })
+                })
+                .flatten()
+        };
+        let mut e = Self {
+            route,
+            model,
+            redactions: None,
+            fallback: None,
+            sent: None,
+        };
+        let mut word = words.next();
+        if let Some(w) = word.and_then(|w| w.strip_prefix(b"r")) {
+            e.redactions = number(w);
+            word = words.next();
+        }
+        if let Some(w) = word.and_then(|w| w.strip_prefix(b"f")) {
+            e.fallback = number(w).and_then(|n| u8::try_from(n).ok());
+            word = words.next();
+        }
+        if let Some(w) = word.and_then(|w| w.strip_prefix(b"s")) {
+            e.sent = Some(w);
+            word = words.next();
+        }
+        word.is_none().then_some(e)
+    }
+}
+
 /// A model's state in `INFO`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelState {
@@ -462,6 +689,7 @@ mod tests {
             },
             Request::Attach { len: 4096 },
             Request::Info,
+            Request::Origin { session: 9 },
         ];
         for req in reqs {
             let mut buf = [0u8; 64];
@@ -535,6 +763,98 @@ mod tests {
         sampled[37] = 1;
         assert_eq!(Record::parse(&sampled[..n]), None, "not greedy");
 
+        let origin = Origin {
+            route: b"claude",
+            model: b"claude-sonnet-4-5-20250929",
+            input_tokens: 2048,
+            output_tokens: 17,
+            redactions: Redactions {
+                key: 1,
+                token: 2,
+                card: 0,
+                email: 3,
+            },
+            sent: 1500,
+            fallback: None,
+        };
+        let fallen = Origin {
+            model: b"",
+            fallback: Some(Fallback {
+                model: 2,
+                status: crate::gateway::OK,
+                http: 503,
+            }),
+            ..origin
+        };
+        let widest = Origin {
+            route: &[b'r'; 32],
+            model: &[b'm'; MAX_ORIGIN_MODEL],
+            ..origin
+        };
+        for o in [origin, fallen, widest] {
+            let n = o.encode(&mut out).unwrap();
+            assert!(n <= 256);
+            assert_eq!(Origin::parse(&out[..n]), Some(o));
+            for cut in 0..n {
+                assert_eq!(Origin::parse(&out[..cut]), None, "cut at {cut}");
+            }
+            let mut long = out;
+            long[n] = 0;
+            assert_eq!(Origin::parse(&long[..=n]), None, "a byte more");
+            assert_eq!(o.encode(&mut out[..n - 1]), None, "too small");
+        }
+        assert_eq!(origin.redactions.total(), 6);
+        // What it refuses to write, and so to read.
+        for bad in [
+            Origin {
+                route: b"",
+                ..origin
+            },
+            Origin {
+                route: b"Upper",
+                ..origin
+            },
+            Origin {
+                model: b"",
+                ..origin
+            },
+            Origin {
+                model: b"two words",
+                ..origin
+            },
+            Origin {
+                model: &[b'm'; MAX_ORIGIN_MODEL + 1],
+                ..origin
+            },
+            Origin {
+                model: b"m",
+                ..fallen
+            },
+            Origin {
+                sent: MAX_PROMPT + 1,
+                ..origin
+            },
+            Origin {
+                fallback: Some(Fallback {
+                    model: 0,
+                    status: 41,
+                    http: 0,
+                }),
+                model: b"",
+                ..origin
+            },
+        ] {
+            assert_eq!(bad.encode(&mut out), None, "{bad:?}");
+        }
+        // A model byte of 0 with a reason is no fallback and no answer.
+        let n = origin.encode(&mut out).unwrap();
+        let mut odd = out;
+        odd[n - 3] = 41;
+        assert_eq!(Origin::parse(&odd[..n]), None);
+        let mut odd = out;
+        odd[0] = status::NOT_FOUND;
+        assert_eq!(Origin::parse(&odd[..n]), None, "not OK");
+
         let models = [
             Model {
                 number: 1,
@@ -574,8 +894,68 @@ mod tests {
         assert_eq!(Model::list(&details[..len], &mut [None]), None, "room");
         fuzz(100_000, 8, |m| {
             let _ = (Started::parse(m), Tokens::parse(m), Record::parse(m));
+            let _ = (Origin::parse(m), RemoteEvent::parse(m));
             let _ = Model::list(m, &mut [None; 4]);
         });
+        // Fuzzed from a valid reply, so parsing goes deep.
+        let n = origin.encode(&mut out).unwrap();
+        let valid = out;
+        fuzz(100_000, 255, |m| {
+            // A few bytes replaced: each pair is a position and a value.
+            let mut v = valid;
+            for p in m.as_chunks::<2>().0.iter().take(3) {
+                v[usize::from(p[0]) % n] = p[1];
+            }
+            if let Some(o) = Origin::parse(&v[..n]) {
+                let mut again = [0u8; 256];
+                let k = o.encode(&mut again).unwrap();
+                assert_eq!(&again[..k], &v[..n], "what parses encodes back");
+            }
+        });
+    }
+
+    #[test]
+    fn remote_events_are_read_whole_or_cut() {
+        let hex = [b'a'; 32];
+        let whole = [&b"remote claude claude-sonnet r3 f2 s"[..], &hex].concat();
+        assert_eq!(
+            RemoteEvent::parse(&whole),
+            Some(RemoteEvent {
+                route: b"claude",
+                model: b"claude-sonnet",
+                redactions: Some(3),
+                fallback: Some(2),
+                sent: Some(&hex),
+            })
+        );
+        let plain = RemoteEvent::parse(b"remote gpu q~ r0 s0123").unwrap();
+        assert_eq!(
+            (plain.model, plain.redactions, plain.fallback, plain.sent),
+            (&b"q~"[..], Some(0), None, Some(&b"0123"[..]))
+        );
+        // Cut before the hash, or within the count: what is there is read.
+        let cut = RemoteEvent::parse(b"remote gpu ~ r12").unwrap();
+        assert_eq!((cut.redactions, cut.sent), (Some(12), None));
+        let cut = RemoteEvent::parse(b"remote gpu ~ r").unwrap();
+        assert_eq!(cut.redactions, None);
+        for bad in [
+            &b""[..],
+            b"remote",
+            b"remote ",
+            b"remote claude",
+            b"remote claude ",
+            b"remote  m r1",
+            b"remote claude m r1 s00 extra",
+            b"remote claude m s00 r1",
+            b"o0123 5 6",
+        ] {
+            assert_eq!(RemoteEvent::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            RemoteEvent::parse(b"remote r m r99999999999 f300").map(|e| (e.redactions, e.fallback)),
+            Some((None, None)),
+            "out of range"
+        );
     }
 
     #[test]
@@ -592,9 +972,25 @@ mod tests {
             Status::ModelInvalid,
             Status::Context,
             Status::NoSession,
+            Status::OverLimit,
+            Status::NotFound,
+            Status::NoSecret,
+            Status::Tls,
+            Status::Answer,
+            Status::NoAudit,
+            Status::Timeout,
         ] {
             assert_eq!(Status::from_code(s as u8), s);
         }
+        // A remote request's failures are the gateway's own codes (#369).
+        assert_eq!(Status::Tls as u8, crate::gateway::TLS);
+        assert_eq!(Status::Timeout as u8, crate::gateway::TIMEOUT);
+        assert_eq!(Status::Answer as u8, crate::gateway::ANSWER);
+        // A service that does not know ORIGIN refuses it as any unknown
+        // operation: BAD_REQUEST (#369).
+        let mut out = [0u8; 4];
+        assert_eq!(crate::refusal(Refused::Bad, VERSION, &mut out), 1);
+        assert_eq!(out[0], Status::BadRequest as u8);
         assert_eq!(Status::NoModel as u8, 32);
         assert_eq!(Status::NoSession as u8, 35);
         assert_eq!(Status::from_code(200), Status::BadRequest);

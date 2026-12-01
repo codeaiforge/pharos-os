@@ -211,6 +211,7 @@ fn run(t: &mut TestRun) {
             "the text is the host's",
             "NEXT after the end: NO_SESSION",
             "RESULT: model 2 and its SHA-256, engine version, 5 + 20 tokens, token limit",
+            "ORIGIN: BAD_REQUEST",
             "INFO: the test model is loaded",
         ],
     );

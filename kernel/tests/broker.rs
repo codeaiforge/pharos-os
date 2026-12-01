@@ -8,8 +8,9 @@
 //! the runtime and the inference service, the runtime with `SEND` on the
 //! broker at its inference handle, `agentclient` 24, which runs one
 //! `worker` inference through it, and `inferclient` 6, the broker's second
-//! client, which checks the text against the host's and the refusals
-//! (remote model numbers `NO_MODEL` until #369).
+//! client, which checks the text against the host's, the refusals (remote
+//! model numbers `NO_MODEL`: the table has none until #370), and `ORIGIN`
+//! of a local model's session (`NOT_FOUND`, #369).
 //!
 //! `init` sends the broker `RELEASE` for `inferclient`'s badge when it
 //! exits. Then every live service must hold exactly its manifest: the broker its
@@ -35,7 +36,7 @@ use pharos_kernel::{fs, ipc, kprintln, mm, pci, process, sched, storage, time};
 pharos_kernel::test_kernel!(run);
 
 /// `inferclient` 6's steps (`ok <step>`).
-const CLIENT_STEPS: [&str; 13] = [
+const CLIENT_STEPS: [&str; 14] = [
     "read the host's expected text",
     "broker INFO: inference v1, the service's 4 models, the test model's context 64",
     "broker version 2: VERSION, supported 1 to 1",
@@ -48,6 +49,7 @@ const CLIENT_STEPS: [&str; 13] = [
     "broker: the text is the host's",
     "broker NEXT and CANCEL after the end: NO_SESSION",
     "broker RESULT: model 2 and its SHA-256, 5 + 20 tokens, token limit",
+    "broker ORIGIN of a local model's session: NOT_FOUND, of another: NO_SESSION",
     "broker RESULT of another session: NO_SESSION",
 ];
 

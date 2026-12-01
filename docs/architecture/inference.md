@@ -56,7 +56,7 @@ Three additions, all host work first (D-020), each compared with llama.cpp or wi
   Nothing else: no device, no network, no other namespace.
 - **Memory:** a 1 GiB page limit (D-011): the model in private memory (676 MB for the S1 model, read through a 16 MiB window as #78 does), a key/value cache of 24 KiB per token, and activations.
 - **Start:** `init` starts it after the storage service, from its reviewed table. It reports `ready` at once, without loading a model, so booting does not wait for a 676 MB read.
-- **Clients:** each gets an endpoint capability badged with a client number. `init` hands out none in M3.2; the test kernels and the S1 measurement do. The agent runtime does from M3.3. *Since #366 ([broker.md](broker.md)):* in a table with a model broker (only the `broker` test table so far), the runtime is the broker's client 1 instead, and the broker is this service's only client (badge 4, `INFER_BROKER`): it speaks this interface to the runtime and passes local models on unchanged. Every other table, the boot table among them, is unchanged.
+- **Clients:** each gets an endpoint capability badged with a client number. `init` hands out none in M3.2; the test kernels and the S1 measurement do. The agent runtime does from M3.3. *Since #366 ([broker.md](broker.md)):* in a table with a model broker (only the `broker` test table so far), the runtime is the broker's client 1 instead, and the broker is this service's only client (badge 4, `INFER_BROKER`): it speaks this interface to the runtime and passes local models on unchanged. Every other table, the boot table among them, is unchanged. *Since #369:* the broker answers remote models (from 32) itself, keeps `LIMIT` from `init` for them per client badge (a local model's limit stays this service's, on the broker's badge), and adds `ORIGIN`; the runtime attaches its prompt buffer read-write so the broker can write back the redacted prompt it sent (this service still maps it read-only).
 - **One request at a time.** Pharos has one CPU and the engine is single-threaded. While a session is running, other clients get `BUSY`.
 
 ### The model manifest
@@ -97,6 +97,8 @@ Every request starts with version 1 and an operation (D-019). Every reply starts
 | 34 | `CONTEXT` | Prompt plus requested tokens exceed the allowed context |
 | 35 | `NO_SESSION` | The session number is unknown or has ended |
 
+*Since #369 ([broker.md](broker.md)):* the model broker also answers the common `NOT_FOUND` (7, `ORIGIN` of a local model's session) and, for a remote model's request that failed at the gateway with no fallback, the gateway's own codes: `NO_SECRET` (40), `TLS` (41), `ANSWER` (42, also a provider's HTTP status other than 200 or an answer it cannot parse), `NO_AUDIT` (43), `TIMEOUT` (44). The service itself answers none of them.
+
 | Operation | Request | Reply | Timeout to use |
 | --- | --- | --- | --- |
 | `INFO` (common) | — | Interface name and versions; for each manifest model: number, name, SHA-256, context allowed, whether loaded or failed | 1 s |
@@ -107,6 +109,7 @@ Every request starts with version 1 and an operation (D-019). Every reply starts
 | `RELEASE` (5, #100) | client badge; only from `init`, with no badge | — (the client's slot, buffer, record, and any session are freed; `NO_ACCESS` from anyone else) | 1 s |
 | `LIMIT` (6, #118) | client badge, tokens a minute, longest prompt in tokens (`u32::MAX`: none); only from `init`, with no badge | — (kept for that badge, at most 8 clients, beyond which `TOO_LARGE`; `NO_ACCESS` from anyone else). A `GENERATE` whose prompt has more tokens, or whose prompt and new tokens do not fit this minute's, answers `OVER_LIMIT` after tokenizing and before the prompt is processed | 1 s |
 | `RESULT` | session (after it ended) | The record: model number and SHA-256, engine version, settings, prompt and generated token counts, stop reason, prompt and generation times | 1 s |
+| `ORIGIN` (7, #369) | session (after it ended) | The model broker's only ([broker.md](broker.md)): for a remote model's session, the route, the model the provider reported, its input and output tokens, the redaction counts, the redacted prompt's length written back into the client's buffer, and any fallback with the gateway's status; `NOT_FOUND` for a local model's. The service does not know it and answers `BAD_REQUEST`, so the runtime asks only for models from 32 | 1 s |
 
 *Implemented with these details:*
 - **Times** come from system call 24 `uptime` (D-021, added for this), in microseconds.

@@ -240,6 +240,46 @@ impl Usage {
             g.tokens.refund(n);
         }
     }
+
+    /// Charges `n` tokens already spent, past the budget if need be: a
+    /// provider's input count over what was charged for it (#369,
+    /// broker.md, "Origin, tokens, and fallback").
+    pub fn spent_tokens(&mut self, group: Option<&mut GroupUse>, now: u64, n: u64) {
+        self.tokens = self.tokens.saturating_add(n);
+        if let Some(g) = group {
+            g.tokens.charge(now, n);
+        }
+    }
+}
+
+/// A remote model's request framing (broker.md, open question 3): tokens
+/// charged per request beyond the prompt's bytes, corrected after.
+pub const REMOTE_FRAMING: u64 = 64;
+
+/// What an inference request is charged for its prompt before the answer
+/// (#118, #369): its bytes, which bound a local model's tokens, plus
+/// [`REMOTE_FRAMING`] for a remote model (`remote`).
+pub fn prompt_charge(remote: bool, prompt_len: u32) -> u64 {
+    u64::from(prompt_len) + if remote { REMOTE_FRAMING } else { 0 }
+}
+
+/// The prompt's charge corrected by the reported count: tokens to give
+/// back, or to charge on top (a provider's count over the charge is
+/// charged anyway, #369).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    Refund(u64),
+    Extra(u64),
+}
+
+/// Settles `charged` prompt tokens against the `reported` count.
+pub fn settle(charged: u64, reported: u32) -> Settle {
+    let reported = u64::from(reported);
+    if reported > charged {
+        Settle::Extra(reported - charged)
+    } else {
+        Settle::Refund(charged - reported)
+    }
 }
 
 /// Whether replacing a file of `old` bytes by `new` keeps the agent's
@@ -396,5 +436,33 @@ mod tests {
         let wide = Group { agents: 4, ..GROUP };
         assert!(room(&wide, 1, 256, 44));
         assert!(!room(&wide, 1, 256, 45), "pages together");
+    }
+
+    #[test]
+    fn a_remote_prompt_is_charged_its_framing_and_settled_by_the_count() {
+        // #369: bytes plus 64 for a remote model, bytes alone for a local.
+        assert_eq!(prompt_charge(false, 100), 100);
+        assert_eq!(prompt_charge(true, 100), 164);
+        assert_eq!(prompt_charge(true, u32::MAX), u64::from(u32::MAX) + 64);
+        assert_eq!(settle(164, 30), Settle::Refund(134));
+        assert_eq!(settle(164, 164), Settle::Refund(0));
+        assert_eq!(settle(164, 200), Settle::Extra(36));
+        assert_eq!(settle(0, u32::MAX), Settle::Extra(u64::from(u32::MAX)));
+
+        // A count over the charge is charged past the budget, and comes
+        // back as a refund would.
+        let mut u = Usage::default();
+        let mut g = GroupUse::default();
+        let wide = Group {
+            tokens_per_min: 1000,
+            ..GROUP
+        };
+        u.tokens(&LIMITED, Some((&wide, &mut g)), 0, 40).unwrap();
+        u.spent_tokens(Some(&mut g), 0, 25);
+        assert_eq!(u.tokens, 65);
+        assert_eq!(g.tokens.used(0), 65);
+        assert_eq!(u.tokens(&LIMITED, None, 0, 1), Err(Over::Tokens));
+        u.refund_tokens(Some(&mut g), 65);
+        assert_eq!((u.tokens, g.tokens.used(0)), (0, 0));
     }
 }

@@ -514,10 +514,13 @@ impl Service {
                     _ => Err(Status::NoSession),
                 }
             }
-            // A `call` with ATTACH carries no buffer.
-            Request::Attach { .. } | Request::Release { .. } | Request::Limit { .. } => {
-                Err(Status::BadRequest)
-            }
+            // A `call` with ATTACH carries no buffer. `ORIGIN` is the model
+            // broker's (#369): the service's models are local, and it does
+            // not know the operation.
+            Request::Attach { .. }
+            | Request::Release { .. }
+            | Request::Limit { .. }
+            | Request::Origin { .. } => Err(Status::BadRequest),
         };
         match result {
             Ok(n) => {

@@ -220,7 +220,7 @@ pub const GATEWAY_TRUST: u8 = GATEWAY_CLIENTS + 1;
 /// (M6.4 review F10, #331).
 pub const GATEWAY_RUNTIME: u8 = 1;
 /// The model broker's badge at the gateway (broker.md): the only client a
-/// remote model's route may list (#369); no route lists it yet.
+/// remote model's route may list, and only such a route (#369).
 pub const GATEWAY_BROKER: u8 = 3;
 /// The broker's badge at the inference service, its only client there in
 /// a table with a broker (broker.md).
@@ -228,6 +228,69 @@ pub const INFER_BROKER: u32 = 4;
 /// The agent runtime's badge at the broker, and at the inference service
 /// in a table without one.
 pub const BROKER_RUNTIME: u32 = 1;
+
+/// The first remote model number (broker.md, "Models"): local models
+/// keep 1 to 31.
+pub const FIRST_REMOTE: u8 = 32;
+/// The last remote model number.
+pub const LAST_REMOTE: u8 = 63;
+/// Most new tokens one request asks for (`pharos_proto::infer::MAX_NEW`;
+/// this crate has no dependencies, and a host test checks they agree).
+pub const MAX_REMOTE_NEW: u16 = 2048;
+/// Longest provider model name (`pharos_programs::provider::MAX_MODEL`).
+pub const MAX_REMOTE_MODEL: usize = 64;
+
+/// A provider's answer format (broker.md, "Models"); the broker maps it to
+/// `pharos_programs::provider::Format`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// Anthropic's Messages API.
+    Messages,
+    /// OpenAI-style chat completions, also a GPU host's server.
+    Chat,
+}
+
+/// A remote model (broker.md, "Models", #369): an entry of
+/// [`remote_models`], beside the same table's routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteModel {
+    /// [`FIRST_REMOTE`] to [`LAST_REMOTE`], each once.
+    pub number: u8,
+    /// A route of the same table listing the broker ([`GATEWAY_BROKER`]).
+    pub route: &'static str,
+    /// The provider's model name, sent in every request: 1 to
+    /// [`MAX_REMOTE_MODEL`] bytes of visible ASCII.
+    pub model: &'static str,
+    pub format: Format,
+    /// Prompt bytes plus new tokens allowed.
+    pub context: u32,
+    /// Most new tokens a request (1 to [`MAX_REMOTE_NEW`]).
+    pub max_new: u16,
+    /// A local model (1 to 31) to generate on instead when the provider
+    /// fails (a TLS failure, a timeout, HTTP 429 or 5xx), or none.
+    pub fallback: Option<u8>,
+}
+
+/// A rule a table's remote models break (broker.md, #369).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrokenRemote {
+    /// A number outside [`FIRST_REMOTE`] to [`LAST_REMOTE`], or one given
+    /// twice.
+    Number,
+    /// A route the table does not have, or one not listing the broker.
+    Route,
+    /// A provider model name that is empty, over [`MAX_REMOTE_MODEL`], or
+    /// not visible ASCII.
+    Model,
+    /// `max_new` 0 or over [`MAX_REMOTE_NEW`], or a context with no room
+    /// for a prompt beside it.
+    Size,
+    /// A fallback that is not a local model (1 to 31).
+    Fallback,
+    /// A route listing the broker that no remote model names; the index
+    /// is the route's.
+    Unused,
+}
 
 /// Most fixed headers on a route.
 pub const MAX_ROUTE_HEADERS: usize = 4;
@@ -406,7 +469,10 @@ pub enum Broken {
     /// A table with a `broker` (broker.md, #366) where the runtime holds
     /// `SEND` on the inference service, or not on the broker, or where an
     /// entry but the broker holds `SEND` on the inference service: an
-    /// agent's inference would pass the broker by.
+    /// agent's inference would pass the broker by. Since #369 also a
+    /// broker whose argument is not the table's routes' (the vault's and
+    /// the gateway's), as it reads its remote models and their routes by
+    /// it.
     Broker,
 }
 
@@ -440,10 +506,12 @@ pub enum BrokenRoute {
     /// No client, or one outside the gateway's badges (1 to
     /// [`GATEWAY_CLIENTS`]).
     Clients,
-    /// The broker's client ([`GATEWAY_BROKER`]) on a route that is no
-    /// remote model's (broker.md): a route listing it could carry an
-    /// agent's prompt with no redaction. There are no remote models yet
-    /// (#369), so every such route.
+    /// The broker's client ([`GATEWAY_BROKER`]) on a route that does not
+    /// have a remote model's shape (broker.md, #369): it must list the
+    /// broker alone, so no other client's request carries a prompt past
+    /// redaction, and be `POST` on a literal path (no `*`, no query, as the
+    /// broker sends the path itself), unmarked. That a remote model names
+    /// it is [`check_remote`]'s.
     Broker,
     /// A route marked for approval whose longest request (its name, two
     /// zero bytes, the longest target, and `max_body`) is over
@@ -561,8 +629,8 @@ pub fn check_routes(routes: &[Route], dests: Option<usize>) -> Result<(), (usize
         if r.clients.is_empty() || r.clients.iter().any(|c| !(1..=GATEWAY_CLIENTS).contains(c)) {
             return fail(BrokenRoute::Clients);
         }
-        // #369 allows it on a remote model's route, and only there.
-        if r.clients.contains(&GATEWAY_BROKER) {
+        // A remote model's route, and only there (#369, `check_remote`).
+        if r.clients.contains(&GATEWAY_BROKER) && !remote_shape(r) {
             return fail(BrokenRoute::Broker);
         }
         if r.approve != Approve::None && longest_request(r) > MAX_APPROVABLE {
@@ -575,6 +643,52 @@ pub fn check_routes(routes: &[Route], dests: Option<usize>) -> Result<(), (usize
         if r.quiet && (r.clients != [2] || r.approve != Approve::None || shared) {
             return fail(BrokenRoute::Quiet);
         }
+    }
+    Ok(())
+}
+
+/// Whether `r` has a remote model's route's shape: the broker alone,
+/// `POST`, a literal path with no query, unmarked.
+fn remote_shape(r: &Route) -> bool {
+    r.clients == [GATEWAY_BROKER]
+        && r.method == "POST"
+        && !r.query
+        && !r.path.contains('*')
+        && r.approve == Approve::None
+}
+
+/// Checks `models`, a table's remote models, against its `routes`
+/// (broker.md, #369); the first broken rule, with its model's index (a
+/// route's for [`BrokenRemote::Unused`]). The routes' own rules are
+/// [`check_routes`]'s.
+pub fn check_remote(models: &[RemoteModel], routes: &[Route]) -> Result<(), (usize, BrokenRemote)> {
+    for (i, m) in models.iter().enumerate() {
+        let fail = |b| Err((i, b));
+        if !(FIRST_REMOTE..=LAST_REMOTE).contains(&m.number)
+            || models[..i].iter().any(|o| o.number == m.number)
+        {
+            return fail(BrokenRemote::Number);
+        }
+        let route = routes.iter().find(|r| r.name == m.route);
+        if !route.is_some_and(|r| r.clients.contains(&GATEWAY_BROKER)) {
+            return fail(BrokenRemote::Route);
+        }
+        if !(1..=MAX_REMOTE_MODEL).contains(&m.model.len())
+            || !m.model.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return fail(BrokenRemote::Model);
+        }
+        if m.max_new == 0 || m.max_new > MAX_REMOTE_NEW || m.context <= u32::from(m.max_new) {
+            return fail(BrokenRemote::Size);
+        }
+        if m.fallback.is_some_and(|f| f == 0 || f >= FIRST_REMOTE) {
+            return fail(BrokenRemote::Fallback);
+        }
+    }
+    if let Some(i) = routes.iter().position(|r| {
+        r.clients.contains(&GATEWAY_BROKER) && !models.iter().any(|m| m.route == r.name)
+    }) {
+        return Err((i, BrokenRemote::Unused));
     }
     Ok(())
 }
@@ -730,7 +844,9 @@ pub fn check(table: &[Service]) -> Result<(), (usize, Broken)> {
             (s.caps.iter()).any(|g| g.object == Object::Endpoint(e) && g.rights & SEND != 0)
         };
         if let Some(i) = (table.iter()).position(|s| {
-            sends(s, Ep::Infer) != (s.name == "broker") || (s.is_runtime() && !sends(s, Ep::Broker))
+            sends(s, Ep::Infer) != (s.name == "broker")
+                || (s.is_runtime() && !sends(s, Ep::Broker))
+                || (s.name == "broker" && route_table(table).is_some_and(|a| a != s.arg))
         }) {
             return Err((i, Broken::Broker));
         }
@@ -894,9 +1010,115 @@ mod tests {
             check(&with(BOOT, INFER, &THIEF)),
             Err((INFER, Broken::Receiver))
         );
+        // A broker reading another table's remote models (#369).
+        let mut t = std::vec::Vec::from(BROKER);
+        t[b].arg = 14;
+        assert_eq!(check(&t), Err((b, Broken::Broker)));
+        assert_eq!(BROKER[b].arg, 15);
         // Without a broker, the rule does not apply: the boot table's
         // runtime holds the inference service.
         assert_eq!(check(BOOT), Ok(()));
+    }
+
+    #[test]
+    fn remote_models_keep_their_rules() {
+        // broker.md, "Models", #369.
+        const ROUTE: Route = Route {
+            name: "claude",
+            dest: 0,
+            method: "POST",
+            path: "/v1/messages",
+            query: false,
+            secret: Some("anthropic"),
+            header: ("x-api-key", ""),
+            headers: &[("anthropic-version", "2023-06-01")],
+            max_body: MAX_ROUTE_BYTES,
+            max_answer: MAX_ROUTE_BYTES,
+            clients: &[GATEWAY_BROKER],
+            approve: Approve::None,
+            quiet: false,
+        };
+        const OTHER: Route = Route {
+            name: "issues",
+            clients: &[1],
+            ..ROUTE
+        };
+        const MODEL: RemoteModel = RemoteModel {
+            number: 32,
+            route: "claude",
+            model: "claude-sonnet-4-5",
+            format: Format::Messages,
+            context: 8192,
+            max_new: 1024,
+            fallback: Some(2),
+        };
+        let routes = [OTHER, ROUTE];
+        assert_eq!(check_routes(&routes, None), Ok(()));
+        assert_eq!(check_remote(&[MODEL], &routes), Ok(()));
+        assert_eq!(check_remote(&[], &[OTHER]), Ok(()));
+        let last = RemoteModel {
+            number: 63,
+            fallback: None,
+            max_new: MAX_REMOTE_NEW,
+            context: u32::from(MAX_REMOTE_NEW) + 1,
+            model: "m",
+            format: Format::Chat,
+            ..MODEL
+        };
+        assert_eq!(
+            check_remote(&[MODEL, last], &routes),
+            Ok(()),
+            "two on one route"
+        );
+        let broken = |f: fn(&mut RemoteModel)| {
+            let mut m = MODEL;
+            f(&mut m);
+            m
+        };
+        for (m, why) in [
+            (broken(|m| m.number = 31), BrokenRemote::Number),
+            (broken(|m| m.number = 64), BrokenRemote::Number),
+            (broken(|m| m.number = 0), BrokenRemote::Number),
+            (broken(|m| m.route = "missing"), BrokenRemote::Route),
+            (broken(|m| m.route = "issues"), BrokenRemote::Route),
+            (broken(|m| m.model = ""), BrokenRemote::Model),
+            (broken(|m| m.model = "two words"), BrokenRemote::Model),
+            (broken(|m| m.model = "modèle"), BrokenRemote::Model),
+            (
+                broken(|m| {
+                    m.model = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                }),
+                BrokenRemote::Model,
+            ),
+            (broken(|m| m.max_new = 0), BrokenRemote::Size),
+            (
+                broken(|m| m.max_new = MAX_REMOTE_NEW + 1),
+                BrokenRemote::Size,
+            ),
+            (broken(|m| m.context = 1024), BrokenRemote::Size),
+            (broken(|m| m.fallback = Some(0)), BrokenRemote::Fallback),
+            (broken(|m| m.fallback = Some(32)), BrokenRemote::Fallback),
+            (broken(|m| m.fallback = Some(63)), BrokenRemote::Fallback),
+        ] {
+            assert_eq!(check_remote(&[m], &routes), Err((0, why)), "{m:?}");
+        }
+        assert_eq!(
+            check_remote(&[MODEL, MODEL], &routes),
+            Err((1, BrokenRemote::Number)),
+            "a collision"
+        );
+        // A broker's route that no model names: an unredacted way out.
+        assert_eq!(check_remote(&[], &routes), Err((1, BrokenRemote::Unused)));
+        let spare = Route {
+            name: "spare",
+            ..ROUTE
+        };
+        assert_eq!(
+            check_remote(&[MODEL], &[ROUTE, OTHER, spare]),
+            Err((2, BrokenRemote::Unused))
+        );
+        assert_eq!(FIRST_REMOTE, 32);
+        assert_eq!(LAST_REMOTE, 63);
     }
 
     #[test]
@@ -936,6 +1158,11 @@ mod tests {
         for arg in 0..=15 {
             let dests = gateway_dests(table(arg));
             assert_eq!(check_routes(routes(arg), dests), Ok(()), "table {arg}");
+            assert_eq!(
+                check_remote(remote_models(arg), routes(arg)),
+                Ok(()),
+                "table {arg}"
+            );
         }
         assert_eq!(routes(10).len(), 3);
         assert_eq!(routes(11).len(), 7);
@@ -1112,10 +1339,50 @@ mod tests {
             check_routes(&[fourth], None),
             Err((0, BrokenRoute::Clients))
         );
-        // The broker's client, on a route that is no remote model's (#366).
-        for clients in [&[3][..], &[1, 3]] {
-            let r = Route { clients, ..good };
-            assert_eq!(check_routes(&[r], None), Err((0, BrokenRoute::Broker)));
+        // The broker's client, on a route without a remote model's shape
+        // (#366, #369): with another client, not POST, a pattern or a query,
+        // or marked.
+        let remote = Route {
+            clients: &[3],
+            ..post
+        };
+        assert_eq!(check_routes(&[remote], None), Ok(()));
+        for r in [
+            Route {
+                clients: &[1, 3],
+                ..remote
+            },
+            Route {
+                clients: &[3, 2],
+                ..remote
+            },
+            Route {
+                method: "PUT",
+                ..remote
+            },
+            Route {
+                clients: &[3],
+                ..good
+            },
+            Route {
+                path: "/v1/*",
+                ..remote
+            },
+            Route {
+                query: true,
+                ..remote
+            },
+            Route {
+                approve: Approve::One,
+                max_body: 100,
+                ..remote
+            },
+        ] {
+            assert_eq!(
+                check_routes(&[r], None),
+                Err((0, BrokenRoute::Broker)),
+                "{r:?}"
+            );
         }
         assert_eq!(
             check_routes(&[good, good], None),

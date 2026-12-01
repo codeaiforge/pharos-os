@@ -164,7 +164,9 @@ use pharos_proto::agents::{
 use pharos_proto::audit::{self, Entry as Record, Kind, action, outcome};
 use pharos_proto::bridge;
 use pharos_proto::gateway::{self, Answered, Request as GatewayRequest};
-use pharos_proto::infer::{self, Record as InferRecord, Request as InferRequest, Started, Tokens};
+use pharos_proto::infer::{
+    self, Origin, Record as InferRecord, Request as InferRequest, Started, Tokens,
+};
 use pharos_proto::knowledge::{self, Author, Put, Request as KnowledgeRequest, Source};
 use pharos_proto::manifest::{self, Budget, Data, Dest, Entry, Group, Verifier, Why};
 use pharos_proto::net::{self, Request as NetRequest};
@@ -2034,6 +2036,23 @@ impl Runtime {
         }
     }
 
+    /// Charges slot `i`'s attempt and group `n` tokens already spent, past
+    /// the budget if need be (#369: a provider's input count over the
+    /// prompt's charge).
+    fn spend(&mut self, i: usize, now: u64, n: u64) {
+        let Some(budget) = self.slots[i].as_ref().map(|s| s.limits.entry.budget) else {
+            return;
+        };
+        let g = self
+            .groups
+            .iter()
+            .position(|g| !budget.group.is_empty() && g.name == budget.group);
+        if let Some(s) = self.slots[i].as_mut() {
+            s.usage
+                .spent_tokens(g.map(|g| &mut self.group_use[g]), now, n);
+        }
+    }
+
     /// Gives slot `i`'s attempt and group back `n` tokens charged but not
     /// used (#118).
     fn refund(&mut self, i: usize, n: u64) {
@@ -2061,18 +2080,65 @@ impl Runtime {
             self.refund(i, u64::from(asked).saturating_sub(u64::from(r.generated)));
         }
         // The output's HMAC and the counts, never the text (#350).
-        let (Some(key), Some(s)) = (self.evidence_key.as_ref(), self.slots[i].as_mut()) else {
+        if let (Some(key), Some(s)) = (self.evidence_key.as_ref(), self.slots[i].as_mut()) {
+            let text = core::mem::take(&mut s.session_out);
+            let (name, task) = (s.limits.entry.name, s.task);
+            let mut detail = pharos_programs::evidence::hashed(b'o', key, &text);
+            if let Some(r) = &record {
+                for n in [r.prompt_tokens, r.generated] {
+                    detail.push(b' ');
+                    detail.extend_from_slice(alloc::format!("{n}").as_bytes());
+                }
+            }
+            self.audit(&Record {
+                kind: Kind::Event,
+                refers: 0,
+                actor: name,
+                task,
+                attempt: self.attempt(task),
+                action: action::INFER,
+                permission: None,
+                service: b"infer",
+                outcome: if record.is_some() {
+                    outcome::OK
+                } else {
+                    outcome::FAILED
+                },
+                detail: &detail,
+            });
+        }
+        let model = self.slots[i].as_ref().map_or(0, |s| s.session_model);
+        if model >= pharos_programs::broker::FIRST_REMOTE {
+            self.remote_ended(i, session, model);
+        }
+    }
+
+    /// Slot `i`'s remote model `model`'s `session` ended (#369, broker.md,
+    /// "The records"): one more `infer` event, from the broker's `ORIGIN`
+    /// and the redacted prompt it wrote back into the prompt buffer, by
+    /// its HMAC.
+    fn remote_ended(&mut self, i: usize, session: u32, model: u8) {
+        let mut out = [0u8; 256];
+        let reply = self.infer(&InferRequest::Origin { session }, INFER_US, &mut out);
+        let origin = reply.and_then(|n| Origin::parse(&out[..n]));
+        let sent = origin
+            .filter(|o| o.sent > 0 && o.sent as usize <= self.infer_buffer.len())
+            .map(|o| {
+                let mut b = alloc::vec![0u8; o.sent as usize];
+                self.infer_buffer.read_bytes(0, &mut b);
+                b
+            });
+        let hashed = (self.evidence_key.as_ref())
+            .zip(sent)
+            .map(|(k, b)| pharos_programs::evidence::hashed(b's', k, &b));
+        let detail = match &origin {
+            Some(o) => pharos_programs::evidence::remote_detail(o, hashed.as_deref()),
+            None => b"no origin".to_vec(),
+        };
+        let Some(s) = self.slots[i].as_ref() else {
             return;
         };
-        let text = core::mem::take(&mut s.session_out);
         let (name, task) = (s.limits.entry.name, s.task);
-        let mut detail = pharos_programs::evidence::hashed(b'o', key, &text);
-        if let Some(r) = &record {
-            for n in [r.prompt_tokens, r.generated] {
-                detail.push(b' ');
-                detail.extend_from_slice(alloc::format!("{n}").as_bytes());
-            }
-        }
         self.audit(&Record {
             kind: Kind::Event,
             refers: 0,
@@ -2080,9 +2146,9 @@ impl Runtime {
             task,
             attempt: self.attempt(task),
             action: action::INFER,
-            permission: None,
+            permission: Some(Permission::Model(model)),
             service: b"infer",
-            outcome: if record.is_some() {
+            outcome: if origin.is_some() {
                 outcome::OK
             } else {
                 outcome::FAILED
@@ -2926,9 +2992,12 @@ impl Runtime {
                 };
                 let name = limits.entry.name;
                 let infer_permission = Some(Permission::Model(model));
-                // The prompt's bytes bound its tokens; refunded when the
-                // service reports the real count (#118).
-                let tokens = u64::from(prompt_len) + u64::from(max_new);
+                // The prompt's bytes bound its tokens, with a remote
+                // provider's framing; settled when the service or the
+                // provider reports the real count (#118, #369).
+                let remote = model >= pharos_programs::broker::FIRST_REMOTE;
+                let prompt_charge = budgets::prompt_charge(remote, prompt_len);
+                let tokens = prompt_charge + u64::from(max_new);
                 let budget = limits.entry.budget;
                 self.charge(i, &budget, infer_permission, |u, g| {
                     u.tokens(&budget, g, now, tokens)
@@ -2952,12 +3021,14 @@ impl Runtime {
                 }
                 let started = n.and_then(|n| Started::parse(&out[..n]));
                 self.outcome(seq, name, id, action::INFER, started.is_some(), b"");
-                // The prompt's bytes were charged for its tokens (#118).
-                let unused = match started {
-                    Some(st) => u64::from(prompt_len).saturating_sub(u64::from(st.prompt_tokens)),
-                    None => tokens,
-                };
-                self.refund(i, unused);
+                // The prompt's bytes were charged for its tokens (#118); a
+                // provider's count over that is charged anyway (#369), and
+                // is the `o` record's input count.
+                match started.map(|st| budgets::settle(prompt_charge, st.prompt_tokens)) {
+                    Some(budgets::Settle::Refund(n)) => self.refund(i, n),
+                    Some(budgets::Settle::Extra(n)) => self.spend(i, now, n),
+                    None => self.refund(i, tokens),
+                }
                 let n = n.ok_or(status::INTERNAL)?;
                 if let (Some(started), Some(s)) = (started, &mut self.slots[i]) {
                     s.session = Some(started.session);
@@ -5216,7 +5287,10 @@ fn attach_prompt(buffer: &Mapped) -> bool {
         let sent = infer::encode(&InferRequest::Attach { len }, &mut msg).is_some_and(|n| {
             let mut waited = 0;
             loop {
-                if try_send_cap(INFER, &msg[..n], memory, READ, 0).is_ok() {
+                // Writable, so the model broker writes back the redacted
+                // prompt a remote model was sent (#369); the inference
+                // service maps it read-only.
+                if try_send_cap(INFER, &msg[..n], memory, READ | WRITE, 0).is_ok() {
                     break true;
                 }
                 if waited >= ATTACH_US {

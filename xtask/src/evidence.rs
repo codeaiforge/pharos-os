@@ -11,6 +11,7 @@ use std::path::Path;
 
 use pharos_image::head::{Head, LEN};
 use pharos_proto::audit::{Kind, Record, action, client, outcome};
+use pharos_proto::infer::RemoteEvent;
 use pharos_proto::permission::{Permission, TEXT};
 
 use crate::Result;
@@ -153,6 +154,28 @@ fn log_record(bytes: &[u8]) -> Option<String> {
         if let Some((input, output)) = tokens(&detail) {
             attrs.push(attr_int("gen_ai.usage.input_tokens", input));
             attrs.push(attr_int("gen_ai.usage.output_tokens", output));
+        }
+        // A remote model's origin (#369): the route, the model the
+        // provider reported (the broker's claim), redactions, fallback.
+        // `pharos.*`, not GenAI names: only v0.1.0's checked names are
+        // `gen_ai.*` here.
+        if let Some(r) = RemoteEvent::parse(e.detail) {
+            attrs.push(attr_str(
+                "pharos.remote.route",
+                &String::from_utf8_lossy(r.route),
+            ));
+            if r.fallback.is_none() {
+                attrs.push(attr_str(
+                    "pharos.remote.model",
+                    &String::from_utf8_lossy(r.model),
+                ));
+            }
+            if let Some(n) = r.redactions {
+                attrs.push(attr_int("pharos.remote.redactions", n.into()));
+            }
+            if let Some(f) = r.fallback {
+                attrs.push(attr_int("pharos.remote.fallback", f.into()));
+            }
         }
     }
     let body = format!(
@@ -311,7 +334,13 @@ pub fn report(
     }
     let mut sections: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut infer = (0u64, 0u64, 0u64);
+    // Remote models (#369) by agent, owner, and model: calls, fallbacks,
+    // redactions, and the provider's input and output tokens.
+    let mut remote: BTreeMap<(String, String, String), [u64; 5]> = BTreeMap::new();
     for b in &boots {
+        // Each attempt's owner, and its last `infer` event's tokens.
+        let mut owners: BTreeMap<(u32, u8), String> = BTreeMap::new();
+        let mut last: BTreeMap<(u32, u8), Option<(u64, u64)>> = BTreeMap::new();
         for bytes in &b.records {
             let Some(r) = Record::parse(bytes) else {
                 continue;
@@ -356,6 +385,43 @@ pub fn report(
             if e.outcome == outcome::REFUSED {
                 sections.entry("Refusals").or_default().push(line.clone());
             }
+            let attempt = (e.task, e.attempt);
+            if runtime && e.action == action::START && e.kind == Kind::Event {
+                let owner = detail
+                    .strip_prefix("owner ")
+                    .and_then(|d| d.split(' ').next());
+                owners.insert(attempt, owner.unwrap_or("").to_owned());
+            }
+            if e.action == action::INFER && runtime && e.kind == Kind::Event {
+                match RemoteEvent::parse(e.detail) {
+                    Some(r) => {
+                        let model = format!(
+                            "{} via {}",
+                            permission(e.permission),
+                            String::from_utf8_lossy(r.route)
+                        );
+                        let owner = owners.get(&attempt).cloned().unwrap_or_default();
+                        let sum = remote
+                            .entry((actor.to_string(), owner, model.trim().to_owned()))
+                            .or_default();
+                        sum[0] += 1;
+                        sum[2] += u64::from(r.redactions.unwrap_or(0));
+                        // The `o` event just before it; a fallback's tokens
+                        // are the local model's.
+                        match (r.fallback, last.remove(&attempt).flatten()) {
+                            (Some(_), _) => sum[1] += 1,
+                            (None, Some((i, o))) => {
+                                sum[3] += i;
+                                sum[4] += o;
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    None => {
+                        last.insert(attempt, tokens(&detail));
+                    }
+                }
+            }
             if e.action == action::INFER && runtime {
                 if e.kind == Kind::Intent {
                     infer.0 += 1;
@@ -376,6 +442,23 @@ pub fn report(
         "\n**Inference:** {} calls, {} prompt tokens, {} generated tokens.",
         infer.0, infer.1, infer.2
     );
+    if !remote.is_empty() {
+        let _ = writeln!(
+            md,
+            "\n## Remote models\n\nThe tokens are the provider's, as the broker reported them; \
+             a fallback's are the local model's and not counted here. The gateway's records of \
+             each request are in the trail beside them.\n\n\
+             | Agent | Owner | Model | Calls | Fallbacks | Redactions | Input tokens | Output tokens |\n\
+             | --- | --- | --- | --- | --- | --- | --- | --- |"
+        );
+        for ((agent, owner, model), u) in &remote {
+            let _ = writeln!(
+                md,
+                "| {agent} | {owner} | {model} | {} | {} | {} | {} | {} |",
+                u[0], u[1], u[2], u[3], u[4]
+            );
+        }
+    }
     for (title, lines) in &sections {
         let _ = writeln!(md, "\n## {title}\n");
         for l in lines {
@@ -572,6 +655,71 @@ mod tests {
             "another key's heads"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_models_in_the_report_and_the_export() {
+        // #369: by agent, owner, and model, with the `o` event's tokens.
+        let hex = "s0123456789abcdef0123456789abcdef";
+        let mut t = trail();
+        t.extend([
+            rec(
+                4,
+                action::INFER,
+                Kind::Event,
+                "worker",
+                None,
+                outcome::OK,
+                "o00 300 40",
+            ),
+            rec(
+                5,
+                action::INFER,
+                Kind::Event,
+                "worker",
+                None,
+                outcome::OK,
+                &format!("remote claude claude-sonnet r2 {hex}"),
+            ),
+            rec(
+                6,
+                action::INFER,
+                Kind::Event,
+                "worker",
+                None,
+                outcome::OK,
+                "o00 9 9",
+            ),
+            rec(
+                7,
+                action::INFER,
+                Kind::Event,
+                "worker",
+                None,
+                outcome::OK,
+                &format!("remote claude - r0 f2 {hex}"),
+            ),
+        ]);
+        let (dir, public) = collector("remote", &t);
+        let md = report(&dir, &public, None, None).unwrap();
+        assert!(
+            md.contains("| worker | alice | via claude | 2 | 1 | 2 | 300 | 40 |"),
+            "{md}"
+        );
+        assert!(md.contains("**Inference:** 1 calls, 542 prompt tokens, 66 generated tokens."));
+        let json = otlp(&dir, &public).unwrap();
+        assert!(json.contains(
+            "{\"key\":\"pharos.remote.model\",\"value\":{\"stringValue\":\"claude-sonnet\"}}"
+        ));
+        assert!(
+            json.contains("{\"key\":\"pharos.remote.fallback\",\"value\":{\"intValue\":\"2\"}}")
+        );
+        assert!(json.contains("pharos.remote.route"));
+        // No remote model, no section.
+        let (dir2, public) = collector("no-remote", &trail());
+        let md = report(&dir2, &public, None, None).unwrap();
+        assert!(!md.contains("## Remote models"));
+        let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&dir2));
     }
 
     #[test]

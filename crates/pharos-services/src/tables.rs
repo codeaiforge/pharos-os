@@ -7,8 +7,8 @@
 
 use crate::rights::{GRANT, READ, RECEIVE, SEND};
 use crate::{
-    Approve, Badge, CONSOLE, Dest, Ep, Gain, Give, Kind, Object, REPORT, ROOT, Restart, Route,
-    Service, arrived, device, give, receive, send,
+    Approve, Badge, CONSOLE, Dest, Ep, Gain, Give, Kind, Object, REPORT, ROOT, RemoteModel,
+    Restart, Route, Service, arrived, device, give, receive, send,
 };
 
 pub const VIRTIO_BLK: u32 = 0x1042_1af4;
@@ -85,7 +85,18 @@ pub fn routes(arg: u64) -> &'static [Route] {
         10 => &SECRETS_ROUTES,
         11..=13 => &VAULT_ROUTES,
         14 => &EVIDENCE_ROUTES,
-        // The broker's remote models' routes come with #369 and #370.
+        // The mock provider's routes come with #370.
+        15 => &[],
+        _ => &[],
+    }
+}
+
+/// The remote models of the table `init` runs for its argument (broker.md,
+/// #369), beside its routes ([`routes`]): the broker reads them by its own
+/// argument, which `check` keeps equal to the gateway's. None yet: the
+/// mock provider's come with #370.
+pub fn remote_models(arg: u64) -> &'static [RemoteModel] {
+    match arg {
         15 => &[],
         _ => &[],
     }
@@ -1384,8 +1395,9 @@ const BROKER_CAPS: [Give; 5] = [
     send(Ep::Gateway, crate::GATEWAY_BROKER as u32),
 ];
 /// The broker's pages: its prompt buffer, each client's (at most 4 of 64
-/// KiB), and its heap.
-pub const BROKER_LIMIT: u32 = 256;
+/// KiB), its buffer at the gateway (64 KiB), and its heap: a remote
+/// request's prompt, redacted copy, body, answer, and text (#369).
+pub const BROKER_LIMIT: u32 = 384;
 
 const BROKER_RUNTIME_CAPS: [Give; 13] = [
     CONSOLE,
@@ -1443,7 +1455,8 @@ const fn broker_table(boot: [Service; 9]) -> [Service; 14] {
         Service {
             name: "broker",
             path: b"bin/broker",
-            arg: 0,
+            // The table's remote models and routes (#369).
+            arg: 15,
             kind: Kind::Daemon,
             restart: Restart::Up(3),
             caps: &BROKER_CAPS,

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use pharos_proto::audit::{Kind, Record, action, client, outcome};
+use pharos_proto::infer::RemoteEvent;
 use pharos_proto::permission::{Permission, TEXT};
 
 use crate::page::escape;
@@ -54,6 +55,57 @@ fn usage(detail: &str) -> [u64; 5] {
             "req" => out[4] = out[4].saturating_add(value.parse().unwrap_or(0)),
             _ => {}
         }
+    }
+    out
+}
+
+/// The token counts of an `infer` end event: `o<hex> <in> <out>`.
+fn tokens(detail: &str) -> Option<(u64, u64)> {
+    let mut parts = detail.strip_prefix('o')?.split(' ').skip(1);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// One remote model's calls (#369): calls, fallbacks, redactions, and the
+/// provider's input and output tokens. Sums saturate.
+type Remote = [u64; 5];
+
+/// Each runtime `remote` event (broker.md, "The records"), with the
+/// tokens of the `o` event the runtime records just before it for the
+/// same attempt; a fallback's are the local model's, so not counted. The
+/// key is the model's permission, if the record has one, and the route.
+fn remote_uses<'a>(all: &'a [At<'a>]) -> Vec<(usize, String, Remote)> {
+    let mut out = Vec::new();
+    for (i, a) in all.iter().enumerate() {
+        if !(a.runtime() && a.r.entry.action == action::INFER && a.r.entry.kind == Kind::Event) {
+            continue;
+        }
+        let Some(e) = RemoteEvent::parse(a.r.entry.detail) else {
+            continue;
+        };
+        let route = String::from_utf8_lossy(e.route);
+        let key = match a.r.entry.permission {
+            Some(p) => format!("{} via {route}", text(p)),
+            None => format!("via {route}"),
+        };
+        let mut u = [1, 0, u64::from(e.redactions.unwrap_or(0)), 0, 0];
+        if e.fallback.is_some() {
+            u[1] = 1;
+        } else if let Some((input, output)) = all[..i]
+            .iter()
+            .rev()
+            .take_while(|o| o.boot == a.boot)
+            .find(|o| {
+                o.runtime()
+                    && o.r.entry.action == action::INFER
+                    && o.r.entry.task == a.r.entry.task
+                    && o.r.entry.attempt == a.r.entry.attempt
+            })
+            .and_then(|o| tokens(&o.detail()))
+        {
+            u[3] = input;
+            u[4] = output;
+        }
+        out.push((i, key, u));
     }
     out
 }
@@ -213,6 +265,53 @@ pub fn render(logs: &BTreeMap<u32, Vec<Vec<u8>>>) -> String {
                 html,
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 escape(k),
+                u[0],
+                u[1],
+                u[2],
+                u[3],
+                u[4]
+            );
+        }
+        html.push_str("</table>\n");
+    }
+
+    // Remote models (#369): tokens by model, per agent and owner.
+    let mut by_agent: BTreeMap<(String, String), Remote> = BTreeMap::new();
+    let mut by_owner: BTreeMap<(String, String), Remote> = BTreeMap::new();
+    for (i, model, u) in remote_uses(&all) {
+        let a = &all[i];
+        let who = all[..i]
+            .iter()
+            .rev()
+            .find(|s| s.runtime() && s.r.entry.action == action::START && same_attempt(s, a))
+            .map(owner)
+            .unwrap_or_default();
+        for (map, key) in [(&mut by_agent, a.actor()), (&mut by_owner, who)] {
+            let sum = map.entry((key, model.clone())).or_default();
+            for k in 0..5 {
+                sum[k] = sum[k].saturating_add(u[k]);
+            }
+        }
+    }
+    let _ = writeln!(
+        html,
+        "<h2>Remote models</h2>\n<p>From the runtime's <code>remote</code> records: the tokens \
+         are the provider's, as the broker reported them; a fallback's are the local model's \
+         and not counted here. The gateway's own records of each request stand apart.</p>"
+    );
+    for (title, map) in [("Agent", &by_agent), ("Owner", &by_owner)] {
+        let _ = writeln!(
+            html,
+            "<table>\n<tr><th>{title}</th><th>Model</th><th>Calls</th><th>Fallbacks</th>\
+             <th>Redactions</th><th>Input tokens</th><th>Output tokens</th></tr>"
+        );
+        for ((k, model), u) in map {
+            let _ = writeln!(
+                html,
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+                 <td>{}</td></tr>",
+                escape(k),
+                escape(model),
                 u[0],
                 u[1],
                 u[2],
@@ -402,6 +501,83 @@ pub(crate) mod tests {
         assert!(html.contains("<tr><td>alice</td><td>41</td>"), "by owner");
         assert!(html.contains("<td>1/5</td><td>3</td><td>worker</td><td>refuse</td><td>&lt;b&gt;nope&lt;/b&gt;</td>"), "{html}");
         assert!(!html.contains("<b>nope"), "escaped");
+    }
+
+    #[test]
+    fn remote_models_tokens_by_agent_and_owner() {
+        // #369: each `remote` event with the `o` event just before it.
+        let (rt, ev, ok) = (client::RUNTIME, Kind::Event, outcome::OK);
+        let hex = "s0123456789abcdef0123456789abcdef";
+        let mut t = trail();
+        t.extend([
+            rec(8, rt, action::INFER, ev, "worker", 1, None, ok, "o00 30 7"),
+            rec(
+                9,
+                rt,
+                action::INFER,
+                ev,
+                "worker",
+                1,
+                None,
+                ok,
+                &format!("remote claude claude-sonnet r2 {hex}"),
+            ),
+            rec(10, rt, action::INFER, ev, "worker", 1, None, ok, "o00 5 3"),
+            // A fallback: the local model's tokens are not the provider's.
+            rec(
+                11,
+                rt,
+                action::INFER,
+                ev,
+                "worker",
+                1,
+                None,
+                ok,
+                &format!("remote claude - r1 f2 {hex}"),
+            ),
+            rec(12, rt, action::INFER, ev, "reader", 2, None, ok, "o00 11 4"),
+            rec(
+                13,
+                rt,
+                action::INFER,
+                ev,
+                "reader",
+                2,
+                Some(Permission::Model(3)),
+                ok,
+                "remote gpu <q>~ r0",
+            ),
+            // Not the runtime's: ignored.
+            rec(
+                14,
+                client::TRUST,
+                action::INFER,
+                ev,
+                "reader",
+                2,
+                None,
+                ok,
+                "remote gpu q r0",
+            ),
+        ]);
+        let html = render(&[(1, t)].into());
+        assert!(
+            html.contains(
+                "<tr><td>worker</td><td>via claude</td><td>2</td><td>1</td><td>3</td>\
+                 <td>30</td><td>7</td></tr>"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<tr><td>reader</td><td>model 3 via gpu</td><td>1</td><td>0</td><td>0</td>\
+                 <td>11</td><td>4</td></tr>"
+            ),
+            "{html}"
+        );
+        assert!(html.contains("<tr><td>alice</td><td>via claude</td><td>2</td>"));
+        assert!(html.contains("<tr><td>bob</td><td>model 3 via gpu</td><td>1</td>"));
+        assert!(!html.contains("<q>"), "escaped");
     }
 
     #[test]

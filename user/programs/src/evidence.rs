@@ -27,6 +27,39 @@ pub fn hashed(tag: u8, key: &[u8; 32], bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The agent runtime's `infer` event for a remote model's ended session
+/// (#369, broker.md, "The records"): `remote <route> <model> r<count>[
+/// f<n>] s<hex>` from the broker's `ORIGIN` reply and `sent`, the
+/// redacted prompt's [`hashed`] with tag `s` (none without the key). The
+/// model is `-` on a fallback. At most [`MAX_DETAIL`] bytes: the model
+/// name is cut first, to `~` at least (`policy::fit`), then the end, so
+/// the route, the count, and the fallback are always whole
+/// ([`pharos_proto::infer::RemoteEvent`] reads it).
+///
+/// [`MAX_DETAIL`]: pharos_proto::audit::MAX_DETAIL
+pub fn remote_detail(origin: &pharos_proto::infer::Origin<'_>, sent: Option<&[u8]>) -> Vec<u8> {
+    use pharos_proto::audit::MAX_DETAIL;
+    let head = [b"remote ", origin.route, b" "].concat();
+    let model = if origin.model.is_empty() {
+        &b"-"[..]
+    } else {
+        origin.model
+    };
+    let mut tail = alloc::format!(" r{}", origin.redactions.total()).into_bytes();
+    if let Some(f) = origin.fallback {
+        tail.extend_from_slice(alloc::format!(" f{}", f.model).as_bytes());
+    }
+    if let Some(s) = sent {
+        tail.push(b' ');
+        tail.extend_from_slice(s);
+    }
+    if head.len() + 1 + tail.len() <= MAX_DETAIL {
+        crate::policy::fit(&head, model, &tail, MAX_DETAIL)
+    } else {
+        crate::policy::fit(&[&head[..], b"~"].concat(), b"", &tail, MAX_DETAIL)
+    }
+}
+
 /// Each framed item in `bytes`: its offset after the length, and its
 /// payload. Stops at the first malformed one.
 pub fn framed(bytes: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
@@ -103,6 +136,109 @@ pub fn head_at(heads: &[u8], count: u64) -> Option<&[u8]> {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+    use pharos_proto::infer::{Fallback, Origin, Redactions, RemoteEvent};
+
+    #[test]
+    fn a_remote_event_fits_with_the_model_cut_first() {
+        let key = [7u8; 32];
+        let sent = hashed(b's', &key, b"redacted [redacted email]");
+        let origin = Origin {
+            route: b"claude",
+            model: b"claude-sonnet-4-5-20250929",
+            input_tokens: 10,
+            output_tokens: 5,
+            redactions: Redactions {
+                key: 0,
+                token: 1,
+                card: 0,
+                email: 2,
+            },
+            sent: 25,
+            fallback: None,
+        };
+        // "remote claude " 14 + " r3 " 4 + 33: 13 left of the model's 26.
+        let d = remote_detail(&origin, Some(&sent));
+        assert_eq!(d.len(), pharos_proto::audit::MAX_DETAIL);
+        assert!(d.starts_with(b"remote claude claude-sonne~ r3 s"), "{d:?}");
+        assert!(d.ends_with(&sent));
+        let e = RemoteEvent::parse(&d).unwrap();
+        assert_eq!(
+            (e.route, e.model, e.redactions, e.fallback, e.sent),
+            (
+                &b"claude"[..],
+                &b"claude-sonne~"[..],
+                Some(3),
+                None,
+                Some(&sent[1..])
+            )
+        );
+        // A short name is whole; no key, no hash.
+        let short = Origin {
+            model: b"m",
+            ..origin
+        };
+        assert_eq!(remote_detail(&short, None), b"remote claude m r3");
+        // A fallback: no model reported.
+        let fallen = Origin {
+            model: b"",
+            fallback: Some(Fallback {
+                model: 2,
+                status: 0,
+                http: 503,
+            }),
+            ..origin
+        };
+        let d = remote_detail(&fallen, Some(&sent));
+        assert_eq!(d, [&b"remote claude - r3 f2 "[..], &sent].concat());
+        assert_eq!(RemoteEvent::parse(&d).unwrap().fallback, Some(2));
+        // The longest route: the model is `~`, the end of the hash is cut,
+        // and the count and the fallback stay whole.
+        let long = Origin {
+            route: &[b'r'; 32],
+            redactions: Redactions {
+                key: u32::MAX,
+                token: 0,
+                card: 0,
+                email: 0,
+            },
+            fallback: Some(Fallback {
+                model: 31,
+                status: 41,
+                http: 0,
+            }),
+            ..origin
+        };
+        let d = remote_detail(&long, Some(&sent));
+        assert_eq!(d.len(), pharos_proto::audit::MAX_DETAIL);
+        let e = RemoteEvent::parse(&d).unwrap();
+        assert_eq!(
+            (e.route.len(), e.model, e.redactions, e.fallback),
+            (32, &b"~"[..], Some(u32::MAX), Some(31))
+        );
+        assert!(
+            e.sent
+                .is_some_and(|s| s.len() < 32 && sent[1..].starts_with(s))
+        );
+        // Whatever the names, at most 64 bytes, and it reads back.
+        for route in 1..=32 {
+            for model in [0, 1, 20, 64] {
+                let o = Origin {
+                    route: &[b'a'; 32][..route],
+                    model: &[b'b'; 64][..model],
+                    fallback: (model == 0).then_some(Fallback {
+                        model: 2,
+                        status: 44,
+                        http: 0,
+                    }),
+                    ..origin
+                };
+                let d = remote_detail(&o, Some(&sent));
+                assert!(d.len() <= pharos_proto::audit::MAX_DETAIL);
+                let e = RemoteEvent::parse(&d).unwrap();
+                assert_eq!((e.route.len(), e.redactions), (route, Some(3)));
+            }
+        }
+    }
 
     fn frame(items: &[Vec<u8>]) -> Vec<u8> {
         let mut out = Vec::new();

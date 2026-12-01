@@ -7,7 +7,8 @@
 //! - 1: `INFO`, a version-2 request, `GENERATE` refusals (no buffer, an
 //!   unknown model), then "hello hello" with the test model for 20 tokens,
 //!   pulled with `NEXT`; the text must equal `models/test.expected`, which
-//!   `cargo xtask` computed on the host. Then `RESULT`, and `INFO` again.
+//!   `cargo xtask` computed on the host. Then `RESULT`, `ORIGIN` (the
+//!   broker's, #369: `BAD_REQUEST` here), and `INFO` again.
 //! - 2 (#89): failures, with two more handles: 4 `SEND` on the service as
 //!   a second client, 5 `SEND` on an endpoint nobody receives on (a stopped
 //!   service). `CONTEXT`, `BUSY`, `CANCEL`, an idle session dropped,
@@ -32,9 +33,10 @@
 //! - 6 (#366): under `init` in the `broker` table, handle 2 is the model
 //!   broker (client 2), not the service: its `INFO` is the service's, a
 //!   version 2 request, a client's `LIMIT` and `RELEASE`, no buffer, the
-//!   remote models 32 and 63 (`NO_MODEL` until #369) and the local model 9
-//!   (the service's `NO_MODEL`) are refused; "hello hello" with the test
-//!   model gives the host's text; `RESULT` is the service's record.
+//!   remote models 32 and 63 (`NO_MODEL`: the table has none yet, #370)
+//!   and the local model 9 (the service's `NO_MODEL`) are refused; "hello
+//!   hello" with the test model gives the host's text; `RESULT` is the
+//!   service's record; `ORIGIN` is `NOT_FOUND` for it (#369).
 
 #![no_std]
 #![no_main]
@@ -521,6 +523,18 @@ fn generate(f: &mut u64) {
                 && rec.generate_us > 0
         }),
     );
+    // The model broker's operation (#369): the service does not know it.
+    report(
+        f,
+        "ORIGIN: BAD_REQUEST",
+        status(&call(
+            reply,
+            Request::Origin {
+                session: started.session,
+            },
+            SHORT_US,
+        )) == Status::BadRequest,
+    );
     let (r, n) = call(reply, Request::Info, SHORT_US);
     report(
         f,
@@ -644,6 +658,19 @@ fn broker(f: &mut u64) {
                 && (rec.max_new, rec.prompt_tokens, rec.generated) == (NEW, 5, 20)
                 && rec.stop == Stop::TokenLimit
         }),
+    );
+    // A local model's session has no origin (#369).
+    report(
+        f,
+        "broker ORIGIN of a local model's session: NOT_FOUND, of another: NO_SESSION",
+        status(&call(reply, Request::Origin { session }, SHORT_US)) == Status::NotFound
+            && status(&call(
+                reply,
+                Request::Origin {
+                    session: session.wrapping_add(1),
+                },
+                SHORT_US,
+            )) == Status::NoSession,
     );
     report(
         f,
