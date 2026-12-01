@@ -301,6 +301,18 @@ pub fn runtime_outcome_detail(a: &Answered) -> Vec<u8> {
     d
 }
 
+/// What the runtime records when the gateway did not answer within its
+/// wait (#375): `INTERNAL`, marked `sent`. The gateway may have begun
+/// writing the request, so the server may have acted on it: the outcome
+/// is unknown, never recorded as a request that did not leave.
+pub fn unanswered() -> Answered {
+    Answered {
+        status: pharos_proto::status::INTERNAL,
+        sent: true,
+        ..Answered::default()
+    }
+}
+
 /// The approvals `trust` sent (#325, approval.md): each lets one request
 /// on its route, whose approved bytes have its digest, be sent once within
 /// [`APPROVAL_US`], by the client it names (#331). At most
@@ -730,6 +742,9 @@ mod tests {
             b"status 40 http 0 answer 0 stripped 0"
         );
         assert_eq!(runtime_outcome_detail(&unsent), b"status 40");
+        // #375: no answer within the wait is an unknown outcome, marked
+        // sent, not a request that did not leave.
+        assert_eq!(runtime_outcome_detail(&unanswered()), b"status 9 sent");
         // Every field at its widest: cut, but the mark kept.
         let widest = Answered {
             status: u8::MAX,

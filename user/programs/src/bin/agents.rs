@@ -3863,10 +3863,8 @@ impl Runtime {
         if answered.is_some_and(|a| a.status == gateway::NO_BUFFER) && gw.attach() {
             answered = ask(&mut reply);
         }
-        let a = answered.unwrap_or(Answered {
-            status: status::INTERNAL,
-            ..Answered::default()
-        });
+        // No answer within the wait: the outcome is unknown (#375).
+        let a = answered.unwrap_or_else(pharos_programs::gateway::unanswered);
         let back = usize::from(a.type_len) + a.answer_len as usize;
         let fits = a.status == gateway::OK && back <= agent_len && back <= room;
         let mut answer = alloc::vec![0u8; if fits { back } else { 0 }];
