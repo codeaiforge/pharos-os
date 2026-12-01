@@ -2183,7 +2183,11 @@ impl Agent {
         let has = |hay: &[u8], what: &[u8]| hay.windows(what.len()).any(|w| w == what);
         let (a, got) = self.request(b"items", b"/items", b"");
         if (a.status, a.http) != (gateway::OK, 200) || got != b"text/plainitems ok" {
-            return self.fail(b"the granted GET was not answered 200 items ok");
+            // With the answer's numbers, so a failure says which step
+            // failed (#374).
+            let mut why = Vec::from(&b"the granted GET was not answered 200 items ok: "[..]);
+            why.extend_from_slice(&pharos_programs::gateway::outcome_detail(&a));
+            return self.fail(&why);
         }
         // An answer read was sent; a refusal below was not (#293).
         if !a.sent {

@@ -1454,9 +1454,19 @@ impl Https {
         let len = self.buffer.len() as u64;
         mem_share(&self.buffer).is_ok_and(|memory| {
             let mut msg = [0u8; 16];
-            let sent = gateway::encode(&GatewayRequest::Attach { len }, &mut msg)
-                .is_some_and(|n| try_send_cap(GATEWAY, &msg[..n], memory, READ | WRITE, 0).is_ok());
+            // Offered again for a while (#374): the gateway that just
+            // answered `INFO` may not be back in `receive` yet.
+            let sent =
+                gateway::encode(&GatewayRequest::Attach { len }, &mut msg).is_some_and(|n| {
+                    pharos_programs::gateway::attach_within(
+                        || try_send_cap(GATEWAY, &msg[..n], memory, READ | WRITE, 0).is_ok(),
+                        sleep,
+                    )
+                });
             let _ = delete(memory);
+            if !sent {
+                say(&[b"agents: the gateway did not take the runtime's buffer"]);
+            }
             sent
         })
     }

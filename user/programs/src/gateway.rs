@@ -412,8 +412,61 @@ pub fn approval_detail(route: &[u8], digest: &[u8; 32], approvers: u8, client: u
     cut(d)
 }
 
+/// How long a client keeps offering its `ATTACH` (#374).
+pub const ATTACH_US: u64 = 100_000;
+/// How long it pauses between offers.
+pub const ATTACH_EVERY_US: u64 = 10_000;
+
+/// Offers an `ATTACH` (`offer`: a non-blocking send, true if taken) until
+/// it is taken, pausing [`ATTACH_EVERY_US`] with `pause` between offers,
+/// for at most [`ATTACH_US`] (#374). A non-blocking send reaches only a
+/// gateway waiting in `receive`, and one that has just answered the
+/// client's `INFO` may not be back there yet; a busy or hung gateway
+/// holds the client no longer than the bound.
+pub fn attach_within(mut offer: impl FnMut() -> bool, mut pause: impl FnMut(u64)) -> bool {
+    let mut waited = 0;
+    loop {
+        if offer() {
+            return true;
+        }
+        if waited >= ATTACH_US {
+            return false;
+        }
+        pause(ATTACH_EVERY_US);
+        waited += ATTACH_EVERY_US;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_attach_is_offered_again_until_taken_within_its_bound() {
+        // A gateway back in `receive` at the third offer takes it (#374):
+        // the runtime offered once and had no gateway.
+        let (mut offers, mut paused) = (0, 0);
+        let taken = super::attach_within(
+            || {
+                offers += 1;
+                offers == 3
+            },
+            |us| paused += us,
+        );
+        assert!(taken);
+        assert_eq!((offers, paused), (3, 2 * super::ATTACH_EVERY_US));
+        // One never back gives up at the bound.
+        let (mut offers, mut paused) = (0, 0);
+        let never = super::attach_within(
+            || {
+                offers += 1;
+                false
+            },
+            |us| paused += us,
+        );
+        assert!(!never);
+        assert_eq!(paused, super::ATTACH_US);
+        assert_eq!(offers, super::ATTACH_US / super::ATTACH_EVERY_US + 1);
+    }
+
     #[test]
     fn an_approval_lets_one_request_with_its_bytes_go_once() {
         use pharos_services::Approve;

@@ -2223,7 +2223,6 @@ fn log_tail(text: &str, n: usize) -> Vec<String> {
         .collect()
 }
 
-/// Prints why a headless boot failed and the end of its serial log.
 /// A test kernel's failed checks (`PHAROS-TEST: <check> ... FAILED`).
 fn failed_checks(log: &str) -> Vec<&str> {
     log.lines()
@@ -2232,12 +2231,34 @@ fn failed_checks(log: &str) -> Vec<&str> {
         .collect()
 }
 
+/// What a program said failed (`FAILED <what>`, as `process <n>: ` lines
+/// or the kernel's copies of them), each once (#374): the trusted console
+/// shows only that a client exited, and the tail may start after it.
+fn failed_lines(log: &str) -> Vec<&str> {
+    let mut found: Vec<&str> = Vec::new();
+    for line in log.lines() {
+        let line = line.trim();
+        let said = match line.strip_prefix("process ") {
+            Some(rest) => rest.split_once(": ").map_or(line, |(_, s)| s),
+            None => line,
+        };
+        if said.starts_with("FAILED ") && !found.contains(&said) {
+            found.push(said);
+        }
+    }
+    found
+}
+
+/// Prints why a headless boot failed and the end of its serial log.
 fn report_failure(label: &str, run: &BootRun, log: &Path, reason: &str) {
     let secs = run.elapsed.as_secs_f32();
     println!("{label}: FAIL after {secs:.1} s: {reason}");
     // The failed checks, wherever they are: the tail may start after them.
     for line in failed_checks(&run.log) {
         println!("  failed: {line}");
+    }
+    for line in failed_lines(&run.log) {
+        println!("  said: {line}");
     }
     println!("  serial log ({}), last lines:", log.display());
     for line in log_tail(&run.log, LOG_TAIL_LINES) {
@@ -7495,6 +7516,13 @@ mod tests {
             ["PHAROS-TEST: b ... FAILED", "PHAROS-TEST: c ... FAILED"]
         );
         assert!(failed_checks("PHAROS-TEST: a ... ok\n").is_empty());
+    }
+
+    #[test]
+    fn programs_failures_are_found_once_anywhere_in_the_log() {
+        let log = "process 14: vault: fetcher ended: no\r\nprocess 14: FAILED vault: the task failed\r\nnoise\n  FAILED vault: the task failed\nPHAROS-TEST: c ... FAILED\nPHAROS: tests FAILED\n";
+        assert_eq!(failed_lines(log), ["FAILED vault: the task failed"]);
+        assert!(failed_lines("process 3: ok vault\nFAILEDX\n").is_empty());
     }
 
     #[test]

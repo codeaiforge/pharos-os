@@ -850,7 +850,10 @@ fn vault(c: Client) -> u64 {
     line.extend_from_slice(&result);
     say(&line);
     if s.state != State::Done || result != b"https ok" {
-        say(b"FAILED vault: the fetcher task failed");
+        // With the task's result, which the runner prints (#374).
+        let mut line = Vec::from(&b"FAILED vault: the fetcher task failed: "[..]);
+        line.extend_from_slice(&result);
+        say(&line);
         return 1;
     }
     say(b"ok vault: the fetcher's requests and refusals all checked");
