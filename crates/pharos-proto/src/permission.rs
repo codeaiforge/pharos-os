@@ -6,7 +6,7 @@
 use crate::{Reader, Writer};
 
 /// Highest model number (as in manifests).
-pub const MAX_MODEL: u8 = 31;
+pub const MAX_MODEL: u8 = 63;
 /// Longest file name in a `file` permission (#127).
 pub const MAX_FILE: usize = 32;
 /// Most bytes on the wire: a kind and six bytes of value, or for a kind
@@ -428,6 +428,30 @@ mod tests {
         s.split(' ').map(str::as_bytes).collect()
     }
 
+    /// Remote models 32 to 63 (D-041, #373) are granted like local ones,
+    /// in the same one-byte wire form, so records written before read the
+    /// same.
+    #[test]
+    fn remote_models_are_permissions() {
+        for (n, text) in [
+            (1, "model 1"),
+            (31, "model 31"),
+            (32, "model 32"),
+            (63, "model 63"),
+        ] {
+            let p = Permission::Model(n);
+            assert_eq!(Permission::parse(&words(text)), Some(p), "{text}");
+            assert_eq!(p.text(&mut [0u8; TEXT]), text.as_bytes());
+            let mut buf = [0u8; WIRE];
+            let mut w = Writer::new(&mut buf);
+            p.write(&mut w).unwrap();
+            let len = w.len();
+            assert_eq!(buf[..len], [kind::MODEL, n, 0, 0, 0, 0, 0]);
+            let wire = [kind::MODEL, n, 0, 0, 0, 0, 0];
+            assert_eq!(Permission::read(&mut Reader::new(&wire)), Some(p));
+        }
+    }
+
     #[test]
     fn round_trips_on_the_wire_and_as_text() {
         for p in ALL {
@@ -480,7 +504,8 @@ mod tests {
     fn bad_permissions_are_refused() {
         for s in [
             "model 0",
-            "model 32",
+            "model 64",
+            "model 256",
             "model 02",
             "model",
             "model 1 2",
@@ -529,6 +554,12 @@ mod tests {
             Permission::Model(0).write(&mut Writer::new(&mut [0; WIRE])),
             None
         );
+        assert_eq!(
+            Permission::Model(64).write(&mut Writer::new(&mut [0; WIRE])),
+            None
+        );
+        let wire = [kind::MODEL, 64, 0, 0, 0, 0, 0];
+        assert_eq!(Permission::read(&mut Reader::new(&wire)), None);
         assert_eq!(ALL[9].text(&mut [0u8; TEXT]), b"update propose");
         for b in [
             [10, 0, 0, 0, 0, 0, 0],

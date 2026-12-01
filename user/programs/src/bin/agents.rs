@@ -1251,7 +1251,7 @@ const fn knowledge_entry(name: &'static [u8]) -> Entry {
 struct Limits {
     entry: &'static Entry,
     pages: u32,
-    models: u32,
+    models: u64,
     attempts: u8,
     progress_us: u64,
     task_us: u64,
@@ -1751,7 +1751,7 @@ fn closed(tasks: &Tasks, refused: bool) -> Vec<(u32, Permission)> {
 /// True if `entry` lets its agent ask for `p`.
 fn askable(entry: &Entry, p: &Permission) -> bool {
     match *p {
-        Permission::Model(n) => n <= 31 && entry.ask_models & 1 << n != 0,
+        Permission::Model(n) => n <= manifest::MAX_MODEL && entry.ask_models & 1 << n != 0,
         Permission::DataRead => entry.ask_data >= Data::Read,
         Permission::DataWrite => entry.ask_data == Data::Write,
         Permission::Net { addr, port } => entry.ask_net.contains(&(addr, port)),

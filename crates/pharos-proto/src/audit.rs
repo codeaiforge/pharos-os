@@ -484,6 +484,12 @@ mod tests {
         let detail = [b'd'; MAX_DETAIL];
         for e in [
             entry(),
+            // A remote model's record (D-041, #373).
+            Entry {
+                permission: Some(Permission::Model(63)),
+                detail: b"remote mock m r0",
+                ..entry()
+            },
             Entry {
                 kind: Kind::Outcome,
                 refers: u64::MAX,

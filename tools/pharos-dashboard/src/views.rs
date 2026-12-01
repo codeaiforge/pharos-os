@@ -543,7 +543,8 @@ pub(crate) mod tests {
                 ev,
                 "reader",
                 2,
-                Some(Permission::Model(3)),
+                // A remote model (D-041, #373).
+                Some(Permission::Model(40)),
                 ok,
                 "remote gpu <q>~ r0",
             ),
@@ -570,13 +571,13 @@ pub(crate) mod tests {
         );
         assert!(
             html.contains(
-                "<tr><td>reader</td><td>model 3 via gpu</td><td>1</td><td>0</td><td>0</td>\
+                "<tr><td>reader</td><td>model 40 via gpu</td><td>1</td><td>0</td><td>0</td>\
                  <td>11</td><td>4</td></tr>"
             ),
             "{html}"
         );
         assert!(html.contains("<tr><td>alice</td><td>via claude</td><td>2</td>"));
-        assert!(html.contains("<tr><td>bob</td><td>model 3 via gpu</td><td>1</td>"));
+        assert!(html.contains("<tr><td>bob</td><td>model 40 via gpu</td><td>1</td>"));
         assert!(!html.contains("<q>"), "escaped");
     }
 

@@ -45,7 +45,7 @@ pub const MAX_PROGRAM: usize = 64;
 /// Most pages a manifest may ask for (1 GiB).
 pub const MAX_PAGES: u32 = 262_144;
 /// Highest model number.
-pub const MAX_MODEL: u8 = 31;
+pub const MAX_MODEL: u8 = crate::permission::MAX_MODEL;
 /// Most attempts per task.
 pub const MAX_ATTEMPTS: u8 = 10;
 /// Longest `progress_ms`: one hour.
@@ -155,7 +155,7 @@ pub struct Manifest<'a> {
     pub program: &'a [u8],
     pub pages: u32,
     /// Bit `n` set: model `n` may be used.
-    pub models: u32,
+    pub models: u64,
     pub attempts: u8,
     pub progress_ms: u32,
     pub task_ms: u32,
@@ -232,7 +232,7 @@ pub struct Entry {
     pub name: &'static [u8],
     pub program: &'static [u8],
     pub pages: u32,
-    pub models: u32,
+    pub models: u64,
     pub attempts: u8,
     pub progress_ms: u32,
     pub task_ms: u32,
@@ -240,7 +240,7 @@ pub struct Entry {
     /// What the agent may ask the user for on top (#106): models, and data
     /// access up to this level. A manifest cannot ask for these; the agent
     /// asks while it runs, and gets each only with the user's approval.
-    pub ask_models: u32,
+    pub ask_models: u64,
     pub ask_data: Data,
     /// UDP destinations it may get (#109); the network service lets the
     /// runtime reach only the union of every entry's `net` and `ask_net`.
@@ -449,13 +449,13 @@ pub(crate) fn valid_program(p: &[u8]) -> bool {
 
 /// Model numbers, comma-separated (spaces allowed around them), each at
 /// most once; empty for none.
-pub(crate) fn models(v: &[u8]) -> Option<u32> {
-    let mut mask = 0u32;
+pub(crate) fn models(v: &[u8]) -> Option<u64> {
+    let mut mask = 0u64;
     if v.is_empty() {
         return Some(0);
     }
     for part in v.split(|b| *b == b',') {
-        let bit = 1u32 << number(trim(part), u32::from(MAX_MODEL))?;
+        let bit = 1u64 << number(trim(part), u32::from(MAX_MODEL))?;
         if mask & bit != 0 {
             return None;
         }
@@ -906,6 +906,35 @@ knowledge_read = notes, ops\nknowledge_write = notes\n",
         assert_eq!(&out[..n], S, "the canonical form");
     }
 
+    /// Remote models 32 to 63 (D-041, #373): listed, encoded in order, and
+    /// held to the policy entry like any model.
+    #[test]
+    fn remote_models() {
+        let text = with("models", "63, 32, 1");
+        let m = parse(text.as_bytes()).unwrap();
+        assert_eq!(m.models, 1 << 63 | 1 << 32 | 1 << 1);
+        let mut out = [0u8; MAX_SIZE];
+        let n = m.encode(&mut out).unwrap();
+        let text = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(text.contains("\nmodels = 1, 32, 63\n"), "{text}");
+        assert_eq!(parse(&out[..n]), Ok(m));
+        for v in ["64", "1, 64", "99"] {
+            assert_eq!(
+                why(with("models", v).as_bytes()),
+                Some(Why::BadValue),
+                "{v}"
+            );
+        }
+        let text = with("models", "1, 32");
+        let over = parse(text.as_bytes()).unwrap();
+        assert_eq!(over.within(TABLE), Err(Why::OverPolicy));
+        let wide = Entry {
+            models: 1 << 1 | 1 << 2 | 1 << 32,
+            ..TABLE[0]
+        };
+        assert!(over.within(&[wide]).is_ok());
+    }
+
     #[test]
     fn every_refusal() {
         let at = |text: &str| parse(text.as_bytes()).err();
@@ -1004,7 +1033,7 @@ knowledge_read = notes, ops\nknowledge_write = notes\n",
             ("pages", "99999999999"),
             ("pages", "02"),
             ("models", "0"),
-            ("models", "32"),
+            ("models", "64"),
             ("models", "1,1"),
             ("models", "1,"),
             ("models", ",1"),

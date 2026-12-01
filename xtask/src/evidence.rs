@@ -677,7 +677,8 @@ mod tests {
                 action::INFER,
                 Kind::Event,
                 "worker",
-                None,
+                // A remote model (D-041, #373).
+                Some(Permission::Model(32)),
                 outcome::OK,
                 &format!("remote claude claude-sonnet r2 {hex}"),
             ),
@@ -695,7 +696,7 @@ mod tests {
                 action::INFER,
                 Kind::Event,
                 "worker",
-                None,
+                Some(Permission::Model(32)),
                 outcome::OK,
                 &format!("remote claude - r0 f2 {hex}"),
             ),
@@ -703,7 +704,7 @@ mod tests {
         let (dir, public) = collector("remote", &t);
         let md = report(&dir, &public, None, None).unwrap();
         assert!(
-            md.contains("| worker | alice | via claude | 2 | 1 | 2 | 300 | 40 |"),
+            md.contains("| worker | alice | model 32 via claude | 2 | 1 | 2 | 300 | 40 |"),
             "{md}"
         );
         assert!(md.contains("**Inference:** 1 calls, 542 prompt tokens, 66 generated tokens."));
@@ -715,6 +716,10 @@ mod tests {
             json.contains("{\"key\":\"pharos.remote.fallback\",\"value\":{\"intValue\":\"2\"}}")
         );
         assert!(json.contains("pharos.remote.route"));
+        assert!(
+            json.contains("{\"key\":\"gen_ai.request.model\",\"value\":{\"stringValue\":\"32\"}}"),
+            "{json}"
+        );
         // No remote model, no section.
         let (dir2, public) = collector("no-remote", &trail());
         let md = report(&dir2, &public, None, None).unwrap();

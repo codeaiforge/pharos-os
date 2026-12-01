@@ -287,7 +287,8 @@ fn every_refusal() {
         ("ask_knowledge", "read a.b"),
         ("ask_knowledge", "delete hr"),
         ("ask_knowledge", "read hr, read hr"),
-        ("ask_models", "32"),
+        ("ask_models", "64"),
+        ("models", "1, 64"),
         ("ask_net", "10.0.2.2:0"),
         ("attempts", "0"),
         ("attempts", "11"),
@@ -502,6 +503,45 @@ fn the_diff() {
         None
     );
     assert!(diff(&narrow, Current::Compiled(TABLE), &mut out[..c.len]).is_some());
+}
+
+/// Remote models 32 to 63 (D-041, #373): a policy grants them, held to
+/// the compiled ceiling, and granting one is a widening in the diff.
+#[test]
+fn remote_models() {
+    let remote = one("models", "1, 2, 32, 63");
+    let p = parse(remote.as_bytes()).unwrap();
+    assert_eq!(
+        p.entries().next().unwrap().models,
+        1 << 1 | 1 << 2 | 1 << 32 | 1 << 63
+    );
+    let asks = one("ask_models", "3, 40");
+    assert_eq!(
+        parse(asks.as_bytes())
+            .unwrap()
+            .entries()
+            .next()
+            .unwrap()
+            .ask_models,
+        1 << 3 | 1 << 40
+    );
+    assert_eq!(
+        p.check(TABLE),
+        Err(Over::Ceiling(b"fetcher", b"models")),
+        "over the compiled entry"
+    );
+    let base = bundle(&[section_text("fetcher", &[])]);
+    let b = parse(base.as_bytes()).unwrap();
+    let (text, c) = diff_text(&p, Current::Policy(&b));
+    assert_eq!(text, "! fetcher models 1, 2 -> 1, 2, 32, 63\n");
+    assert_eq!((c.widen, c.narrow), (1, 0));
+    let (text, c) = diff_text(&b, Current::Policy(&p));
+    assert_eq!(text, "- fetcher models 1, 2, 32, 63 -> 1, 2\n");
+    assert_eq!((c.widen, c.narrow), (0, 1));
+    // A swap of one remote model for another widens too.
+    let other = one("models", "1, 2, 33, 63");
+    let o = parse(other.as_bytes()).unwrap();
+    assert_eq!(diff_text(&o, Current::Policy(&p)).1.widen, 1);
 }
 
 #[test]

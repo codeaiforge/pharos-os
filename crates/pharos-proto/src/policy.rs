@@ -124,12 +124,12 @@ pub struct Budget {
 pub struct Entry<'a> {
     pub name: &'a [u8],
     pub pages: u32,
-    pub models: u32,
+    pub models: u64,
     pub attempts: u8,
     pub progress_ms: u32,
     pub task_ms: u32,
     pub data: Data,
-    pub ask_models: u32,
+    pub ask_models: u64,
     pub ask_data: Data,
     pub net: Net,
     pub ask_net: Net,
@@ -438,7 +438,7 @@ impl<'a> Policy<'a> {
 #[derive(Clone, Copy, Debug)]
 enum Value<'e> {
     Num(u32),
-    Models(u32),
+    Models(u64),
     Tools(u32),
     Data(Data),
     Net(&'e [Dest]),
@@ -453,7 +453,8 @@ fn wider(new: &Value<'_>, old: &Value<'_>) -> bool {
     use Value::*;
     match (new, old) {
         (Num(n), Num(o)) => n > o,
-        (Models(n), Models(o)) | (Tools(n), Tools(o)) => n & !o != 0,
+        (Models(n), Models(o)) => n & !o != 0,
+        (Tools(n), Tools(o)) => n & !o != 0,
         (Data(n), Data(o)) => n > o,
         (Net(n), Net(o)) => !n.iter().all(|d| o.contains(d)),
         (List(n), List(o)) => !n.iter().all(|x| o.contains(x)),

@@ -29,7 +29,7 @@ impl Grants {
     /// `write` for each bit of `knowledge`'s two masks over
     /// [`SCOPES`] (#144). None of them expires.
     pub fn new(
-        models: u32,
+        models: u64,
         data: Data,
         net: &[Dest],
         files: &[&[u8]],
@@ -230,10 +230,21 @@ mod tests {
 
     #[test]
     fn built_from_the_entry() {
-        let g = Grants::new(1 << 2 | 1 << 31, Data::Read, &[], &[], &[], (0, 0));
+        let g = Grants::new(
+            1 << 2 | 1 << 31 | 1 << 32 | 1 << 63,
+            Data::Read,
+            &[],
+            &[],
+            &[],
+            (0, 0),
+        );
         assert!(g.allows(&Permission::Model(2), 0));
         assert!(g.allows(&Permission::Model(31), 0));
+        // Remote models (D-041, #373).
+        assert!(g.allows(&Permission::Model(32), 0));
+        assert!(g.allows(&Permission::Model(63), 0));
         assert!(!g.allows(&Permission::Model(1), 0));
+        assert!(!g.allows(&Permission::Model(33), 0));
         assert!(g.allows(&Permission::DataRead, 0));
         assert!(!g.allows(&Permission::DataWrite, 0));
         assert!(!g.allows(&NET, 0), "nothing else");
