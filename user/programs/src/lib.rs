@@ -21,6 +21,7 @@ pub mod manage;
 pub mod models;
 pub mod net;
 pub mod output;
+pub mod pause;
 pub mod policy;
 pub mod provider;
 pub mod redact;

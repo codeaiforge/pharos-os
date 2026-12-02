@@ -6055,6 +6055,45 @@ fn channels_depth_audit(lines: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Backpressure in the `channels` kernel's trail (#383): `talker`'s `last`
+/// (task 2) paused on the full channel and was served once `hearer`
+/// acknowledged (its later `late` may pause once more, until the
+/// revocation); `stall` (task 10) paused once and was ended by the stop,
+/// long before its 60 s. Each pause is recorded at its start and its end
+/// and never per try: the trail holds no other `pause` record.
+fn channels_pause_audit(lines: &[String]) -> Result<()> {
+    let count = |want: &str| lines.iter().filter(|l| l.contains(want)).count();
+    let head =
+        |task: &str| format!("client 3 Event pause talker task {task} channel hearer  outcome ");
+    let talk = count(&format!("{}0 paused channel", head("2/1")));
+    let served = count(&format!("{}1 served channel ", head("2/1")));
+    if !(1..=2).contains(&talk) || served != talk {
+        return Err(format!(
+            "talker's task 2 paused {talk} times and was served {served} times, expected 1 or 2 each"
+        ));
+    }
+    let stall = count(&format!("{}0 paused channel", head("10/1")));
+    let ended = format!("{}3 ended channel ", head("10/1"));
+    let waited: Vec<u64> = lines
+        .iter()
+        .filter_map(|l| l.split(ended.as_str()).nth(1))
+        .filter_map(|ms| ms.strip_suffix(" ms")?.parse().ok())
+        .collect();
+    if stall != 1 || waited.len() != 1 || waited.iter().any(|&ms| ms >= 30_000) {
+        return Err(format!(
+            "stall paused {stall} times and ended after {waited:?} ms, expected once, by the stop"
+        ));
+    }
+    let all = count(" Event pause ");
+    if all != 2 * talk + 2 {
+        return Err(format!(
+            "{all} pause records, expected {}: a start and an end per pause",
+            2 * talk + 2
+        ));
+    }
+    Ok(())
+}
+
 fn channels_audit(image: &Path) -> Result<()> {
     let streams = store_image::audit(image)?;
     let [(_, lines)] = streams.as_slice() else {
@@ -6111,7 +6150,7 @@ fn channels_audit(image: &Path) -> Result<()> {
             ));
         }
     }
-    for content in ["three", "fill", "let me in", "spam ", "kept"] {
+    for content in ["three", "fill", "let me in", "spam ", "kept", "stall"] {
         if count(content) != 0 {
             return Err(format!(
                 "a message's content {content:?} is in the audit trail"
@@ -6128,6 +6167,7 @@ fn channels_audit(image: &Path) -> Result<()> {
         ));
     }
     channels_depth_audit(lines)?;
+    channels_pause_audit(lines)?;
     let ack = store_image::read(image, b"agents/ch/spammer/outsider/ack")?;
     if ack.as_deref() != Some(&b"PACK\x01\x04\0\0\0\0\0\0\0"[..]) {
         return Err(format!(

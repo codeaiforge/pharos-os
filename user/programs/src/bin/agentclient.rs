@@ -23,7 +23,8 @@
 //! `hearer`, `talker`, `outsider`, and `spammer` tasks at once; then
 //! (#380) `spammer` `keep`, `outsider` `unacked` (the kernel replaces the
 //! runtime once it logs `ready to stop`), and after it `outsider`
-//! `redeliver`; then (#381) `spammer` `relay` and `outsider` `chain`.
+//! `redeliver`; then (#381) `spammer` `relay` and `outsider` `chain`;
+//! then (#383) `talker` `stall`, which the kernel stops while it is paused.
 //! Argument
 //! 11: the `groups` kernel (#134): a `boss` task. Argument 12: the
 //! `deputy` kernel (#138): three `boss` goals, one after the other.
@@ -466,6 +467,22 @@ fn main(arg: u64) -> u64 {
                     s.state == State::Done && r == b"chain ok"
                 });
         c.step("a chain past its depth budget is refused", cut);
+        // Backpressure (#383): `talker` sends to `hearer`, which no longer
+        // runs, until it pauses on the full channel; the kernel stops it
+        // there, and its task ends cancelled as any stopped agent's.
+        let stalled = c
+            .submit(b"talker", b"stall")
+            .ok()
+            .and_then(|t| c.wait(t, 60))
+            .is_some_and(|(s, r)| {
+                if r != b"stopped" {
+                    let mut line = Vec::from(&b"channels kernel result: "[..]);
+                    line.extend_from_slice(&r[..r.len().min(200)]);
+                    let _ = debug_write(CONSOLE, &line);
+                }
+                s.state == State::Cancelled && r == b"stopped"
+            });
+        c.step("a stop ends an agent paused on a full channel", stalled);
         let _ = send(REPORT, b"done", 0, 0, 0);
         return c.failed;
     }

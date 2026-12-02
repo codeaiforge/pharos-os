@@ -158,6 +158,7 @@ use pharos_programs::chain::{self, Chain};
 use pharos_programs::channels::{self, Channels, Link, Streams};
 use pharos_programs::grants::{self, Grants, Kept};
 use pharos_programs::groups;
+use pharos_programs::pause::{self, Pause, Reason};
 use pharos_programs::tasks::{self, Begin, Files, StoreFailed, Tasks};
 use pharos_programs::tools::{self, Confirm};
 use pharos_proto::agents::{
@@ -1708,6 +1709,28 @@ enum Ending {
     Lost,
 }
 
+/// A request held with its reply capability (#117): past the agent's
+/// rate, or paused while what it needs is taken (#383, tenants.md).
+struct Held {
+    msg: Vec<u8>,
+    cap: Handle,
+    /// The badge it came with, to try it again as it came.
+    badge: u32,
+    /// For a paused request: the pause, and the permission it is for.
+    pause: Option<(Pause, Option<Permission>)>,
+}
+
+/// A paused `GENERATE` the service answered `BUSY` or `OVER_LIMIT` (#383):
+/// its intent's sequence, its charge and when it was made, and the prompt
+/// as recorded, sent again on each try.
+struct OpenInfer {
+    seq: u64,
+    prompt: Vec<u8>,
+    tokens: u64,
+    prompt_charge: u64,
+    charged: u64,
+}
+
 /// A running agent process.
 struct Slot {
     /// The task's ID.
@@ -1744,9 +1767,12 @@ struct Slot {
     /// Where it is in its chain of messages and subtasks (#381).
     chain: Chain,
     /// Its requests over time, and the one held past its rate with its
-    /// reply capability (#117).
+    /// reply capability (#117), or paused (#383).
     bucket: Bucket,
-    held: Option<(Vec<u8>, Handle)>,
+    held: Option<Held>,
+    /// A paused `GENERATE` already charged and recorded (#383): it goes
+    /// on under the same intent when tried again.
+    open_infer: Option<OpenInfer>,
     /// Requests served this attempt (#119).
     requests: u32,
     /// Its one sensitive call waiting for the user (#128).
@@ -1814,6 +1840,12 @@ struct Runtime {
     floor: u64,
     /// Received while waiting to send to `trust` (#345).
     deferred: core::cell::RefCell<Deferred>,
+    /// Set by a request that would wait for what is taken (#383): why,
+    /// and the permission it is for; the request is then held, not
+    /// answered.
+    pausing: Option<(Reason, Option<Permission>)>,
+    /// A paused request is being tried again: not counted again.
+    retrying: bool,
 }
 
 /// The policy applied (#338): its version, its signed file, and the
@@ -2588,6 +2620,7 @@ impl Runtime {
             chain,
             bucket: Bucket::full(limits.entry.budget.rate, now),
             held: None,
+            open_infer: None,
             requests: 0,
             confirm: None,
             guest,
@@ -2704,7 +2737,11 @@ impl Runtime {
             if s.ending.is_some() {
                 continue;
             }
-            let (id, last, started) = (s.task, s.last, s.started);
+            // A paused agent waits on the runtime, not hung (#383): only
+            // the attempt's own time bounds it.
+            let paused = s.held.as_ref().is_some_and(|h| h.pause.is_some());
+            let last = if paused { now } else { s.last };
+            let (id, started) = (s.task, s.started);
             let Some(l) = self.task_limits(id) else {
                 continue;
             };
@@ -2747,6 +2784,9 @@ impl Runtime {
             return;
         }
         self.cancel_session(i);
+        // A paused request ends with its attempt (#383): a stop, the
+        // deadline, or a crash.
+        self.end_pause(i, pause::End::Ended);
         let Some(s) = self.slots[i].take() else {
             return;
         };
@@ -2793,8 +2833,8 @@ impl Runtime {
             };
             self.bind_event(s.task, action::UNBIND, outcome::OK, why);
         }
-        if let Some((_, cap)) = s.held {
-            let _ = delete(cap);
+        if let Some(h) = s.held {
+            let _ = delete(h.cap);
         }
         if let Some(b) = s.buffer {
             unmap(b);
@@ -2984,7 +3024,9 @@ impl Runtime {
             return Err(NO_SESSION);
         };
         s.last = now;
-        s.requests = s.requests.saturating_add(1);
+        if !self.retrying {
+            s.requests = s.requests.saturating_add(1);
+        }
         // The attempt's own, from its start (#338).
         let (id, session, limits) = (s.task, s.session, s.limits);
         let t = self.tasks.find(id).ok_or(NO_SESSION)?;
@@ -3110,69 +3152,118 @@ impl Runtime {
                 if prompt_len as usize > self.infer_buffer.len() {
                     return Err(status::TOO_LARGE);
                 }
-                if self.slots.iter().flatten().any(|s| s.session.is_some()) {
+                // The one session (#383): the agent's own is `BUSY` at once,
+                // as it cannot end while the agent waits; another agent's
+                // pauses the request until it ends.
+                if self.slots[i].as_ref().is_some_and(|s| s.session.is_some()) {
                     return Err(status::BUSY);
                 }
-                // Copied out of the agent's buffer before the service sees it.
-                let mut prompt = alloc::vec![0u8; prompt_len as usize];
-                if let Some(b) = buffer {
-                    b.read_bytes(0, &mut prompt);
+                let name = limits.entry.name;
+                let infer_permission = Some(Permission::Model(model));
+                if self.slots.iter().flatten().any(|s| s.session.is_some()) {
+                    self.pausing = Some((Reason::Session, infer_permission));
+                    return Err(status::BUSY);
                 }
-                self.infer_buffer.write_bytes(0, &prompt);
+                let remote = model >= pharos_programs::broker::FIRST_REMOTE;
+                // A paused `GENERATE` goes on under its intent and charge,
+                // with the prompt recorded then (#383).
+                let resumed = (self.slots[i].as_ref()).is_some_and(|s| s.open_infer.is_some());
+                // Copied out of the agent's buffer before the service sees it.
+                let fresh = (!resumed).then(|| {
+                    let mut prompt = alloc::vec![0u8; prompt_len as usize];
+                    if let Some(b) = buffer {
+                        b.read_bytes(0, &mut prompt);
+                    }
+                    prompt
+                });
+                let open = match fresh {
+                    None => (self.slots[i].as_mut())
+                        .and_then(|s| s.open_infer.take())
+                        .ok_or(status::INTERNAL)?,
+                    Some(prompt) => {
+                        // The prompt's bytes bound its tokens, with a remote
+                        // provider's framing; settled when the service or the
+                        // provider reports the real count (#118, #369).
+                        let prompt_charge = budgets::prompt_charge(remote, prompt_len);
+                        let tokens = prompt_charge + u64::from(max_new);
+                        let budget = limits.entry.budget;
+                        self.charge(i, &budget, infer_permission, |u, g| {
+                            u.tokens(&budget, g, now, tokens)
+                        })?;
+                        // The prompt's HMAC, never its text (#350, evidence.md).
+                        let hashed = (self.evidence_key.as_ref())
+                            .map(|k| pharos_programs::evidence::hashed(b'p', k, &prompt))
+                            .unwrap_or_default();
+                        let seq = match self.intent(
+                            name,
+                            id,
+                            action::INFER,
+                            infer_permission,
+                            b"infer",
+                            &hashed,
+                        ) {
+                            Ok(seq) => seq,
+                            Err(code) => {
+                                self.refund(i, now, tokens);
+                                return Err(code);
+                            }
+                        };
+                        OpenInfer {
+                            seq,
+                            prompt,
+                            tokens,
+                            prompt_charge,
+                            charged: now,
+                        }
+                    }
+                };
+                self.infer_buffer.write_bytes(0, &open.prompt);
                 let req = InferRequest::Generate {
                     model,
                     max_new,
-                    prompt_len,
+                    prompt_len: open.prompt.len() as u32,
                 };
-                let name = limits.entry.name;
-                let infer_permission = Some(Permission::Model(model));
-                // The prompt's bytes bound its tokens, with a remote
-                // provider's framing; settled when the service or the
-                // provider reports the real count (#118, #369).
-                let remote = model >= pharos_programs::broker::FIRST_REMOTE;
-                let prompt_charge = budgets::prompt_charge(remote, prompt_len);
-                let tokens = prompt_charge + u64::from(max_new);
-                let budget = limits.entry.budget;
-                self.charge(i, &budget, infer_permission, |u, g| {
-                    u.tokens(&budget, g, now, tokens)
-                })?;
-                // The prompt's HMAC, never its text (#350, evidence.md).
-                let hashed = (self.evidence_key.as_ref())
-                    .map(|k| pharos_programs::evidence::hashed(b'p', k, &prompt))
-                    .unwrap_or_default();
-                let seq =
-                    match self.intent(name, id, action::INFER, infer_permission, b"infer", &hashed)
-                    {
-                        Ok(seq) => seq,
-                        Err(code) => {
-                            self.refund(i, now, tokens);
-                            return Err(code);
-                        }
-                    };
                 let mut n = self.infer(&req, infer::GENERATE_US, out);
                 if n.is_some() && out[0] == status::NO_BUFFER && attach_prompt(&self.infer_buffer) {
                     n = self.infer(&req, infer::GENERATE_US, out);
                 }
                 let started = n.and_then(|n| Started::parse(&out[..n]));
+                let reply = n.filter(|&n| n > 0).map(|_| out[0]);
+                // The service's `BUSY` or tokens-a-minute `OVER_LIMIT` (#383):
+                // held, still charged and its intent open, and tried again.
+                let paused = started.is_none().then_some(reply).flatten();
+                if let Some(reason) = paused.and_then(pause::infer_reply) {
+                    if let Some(s) = self.slots[i].as_mut() {
+                        s.open_infer = Some(open);
+                    }
+                    self.pausing = Some((reason, infer_permission));
+                    return n.ok_or(status::INTERNAL);
+                }
+                let OpenInfer {
+                    seq,
+                    tokens,
+                    prompt_charge,
+                    charged,
+                    ..
+                } = open;
                 self.outcome(seq, name, id, action::INFER, started.is_some(), b"");
                 // The prompt's bytes were charged for its tokens (#118); a
                 // provider's count over that is charged anyway (#369), and
                 // is the `o` record's input count.
                 // A remote request that may have reached the provider keeps
                 // its whole charge (M6.9 review F2).
-                let reply = n.filter(|&n| n > 0).map(|_| out[0]);
                 match started.map(|st| budgets::settle(prompt_charge, st.prompt_tokens)) {
-                    Some(budgets::Settle::Refund(n)) => self.refund(i, now, n),
+                    Some(budgets::Settle::Refund(n)) => self.refund(i, charged, n),
                     Some(budgets::Settle::Extra(n)) => self.spend(i, now, n),
                     None if remote && budgets::remote_failure_keeps(reply) => {}
-                    None => self.refund(i, now, tokens),
+                    None => self.refund(i, charged, tokens),
                 }
                 let n = n.ok_or(status::INTERNAL)?;
                 if let (Some(started), Some(s)) = (started, &mut self.slots[i]) {
                     s.session = Some(started.session);
                     s.session_model = model;
                     s.session_new = max_new;
-                    s.session_charged = now;
+                    s.session_charged = charged;
                     s.session_seen = uptime();
                     s.session_out.clear();
                 }
@@ -3356,11 +3447,15 @@ impl Runtime {
                 if len as usize > buffer_len {
                     return Err(status::NO_BUFFER);
                 }
-                // A full channel refuses before anything is charged.
+                // A full channel pauses the sender before anything is
+                // charged (#383): held until the receiver acknowledges.
                 let agent = limits.entry.name;
                 match self.channels.has_room(&mut self.store, agent, to) {
                     Ok(true) => {}
-                    Ok(false) => return Err(status::BUSY),
+                    Ok(false) => {
+                        self.pausing = Some((Reason::Channel, Some(p)));
+                        return Err(status::BUSY);
+                    }
                     Err(_) => return Err(status::INTERNAL),
                 }
                 // Copied out first; never read by the runtime.
@@ -3535,7 +3630,12 @@ impl Runtime {
             Request::MessageAck { from, number } => {
                 let to = limits.entry.name;
                 match self.channels.ack(&mut self.store, from, to, number) {
-                    Ok(()) => Ok(done(out)),
+                    Ok(()) => {
+                        // A sender paused on a full channel tries again now
+                        // (#383).
+                        self.wake_channels();
+                        Ok(done(out))
+                    }
                     Err(channels::Error::Past) => Err(status::BAD_REQUEST),
                     Err(_) => Err(status::INTERNAL),
                 }
@@ -5358,27 +5458,50 @@ impl Runtime {
         }
         // It counts as progress when it arrives.
         s.last = now;
-        s.held = Some((msg.to_vec(), cap));
+        s.held = Some(Held {
+            msg: msg.to_vec(),
+            cap,
+            badge,
+            pause: None,
+        });
         false
     }
 
-    /// Serves held requests the agents' rates now allow; returns how long
-    /// until the next one may be served.
+    /// Serves held requests the agents' rates now allow, and tries paused
+    /// ones again (#383); returns how long until the next one may be
+    /// served or tried.
     fn serve_held(&mut self) -> u64 {
         let mut wait = u64::MAX;
         for i in 0..SLOTS {
             let Some(rate) = self.rate(i) else { continue };
             let now = uptime();
-            let Some(s) = self.slots[i].as_mut().filter(|s| s.held.is_some()) else {
+            let Some(s) = self.slots[i].as_mut().filter(|s| s.ending.is_none()) else {
                 continue;
             };
+            let Some(h) = &s.held else { continue };
+            if let Some(due) = h.pause.as_ref().map(|(p, _)| p.due(now)) {
+                if due {
+                    self.try_paused(i);
+                }
+                let paused = self.slots[i].as_ref().and_then(|s| s.held.as_ref());
+                if let Some((p, _)) = paused.and_then(|h| h.pause.as_ref()) {
+                    wait = wait.min(p.wait(uptime()));
+                }
+                continue;
+            }
             match s.bucket.take(rate, now) {
                 Ok(()) => {
-                    let Some((msg, cap)) = s.held.take() else {
+                    let Some(Held { msg, cap, .. }) = s.held.take() else {
                         continue;
                     };
                     let mut out = [0u8; 256];
-                    let n = self.handle(&msg, i as u32 + 1, &mut out);
+                    let badge = i as u32 + 1;
+                    let n = self.handle(&msg, badge, &mut out);
+                    // Served at its rate, and then paused (#383).
+                    if self.hold_paused(badge, &msg, cap) {
+                        wait = wait.min(pause::RETRY_US);
+                        continue;
+                    }
                     if cap != 0 {
                         let _ = try_send(cap, &out[..n]);
                         let _ = delete(cap);
@@ -5390,8 +5513,155 @@ impl Runtime {
         wait
     }
 
+    /// Holds the request just handled for `badge` if it set `pausing`
+    /// (#383): its start recorded, then tried again by
+    /// [`Runtime::serve_held`]. False to answer it now (no pause, or one
+    /// that cannot be held, its open `GENERATE` then ended).
+    fn hold_paused(&mut self, badge: u32, msg: &[u8], cap: Handle) -> bool {
+        let Some((reason, permission)) = self.pausing.take() else {
+            return false;
+        };
+        let Some(i) = self.slot_of(badge) else {
+            return false;
+        };
+        let now = uptime();
+        let ends = match self.slots[i].as_ref() {
+            Some(s) if s.held.is_none() && s.ending.is_none() => self
+                .task_limits(s.task)
+                .map_or(now, |l| s.started.saturating_add(l.task_us)),
+            _ => {
+                self.close_infer(i);
+                return false;
+            }
+        };
+        let p = Pause::new(reason, now, ends);
+        self.pause_event(i, &p, permission, None);
+        if let Some(s) = self.slots[i].as_mut() {
+            s.held = Some(Held {
+                msg: msg.to_vec(),
+                cap,
+                badge,
+                pause: Some((p, permission)),
+            });
+        }
+        true
+    }
+
+    /// Tries slot `i`'s paused request again (#383): held still if what it
+    /// waits for is still taken and its bound not reached; else answered,
+    /// with the status it would have had at once at the bound, and its end
+    /// recorded.
+    fn try_paused(&mut self, i: usize) {
+        let Some(h) = self.slots[i].as_mut().and_then(|s| s.held.take()) else {
+            return;
+        };
+        let Some((mut p, permission)) = h.pause else {
+            return;
+        };
+        let mut out = [0u8; 256];
+        self.retrying = true;
+        let n = self.handle(&h.msg, h.badge, &mut out);
+        self.retrying = false;
+        let again = self.pausing.take().is_some();
+        let now = uptime();
+        if again
+            && p.again(now)
+            && let Some(s) = self.slots[i].as_mut().filter(|s| s.held.is_none())
+        {
+            s.held = Some(Held {
+                pause: Some((p, permission)),
+                ..h
+            });
+            return;
+        }
+        let how = if again {
+            pause::End::TimedOut
+        } else {
+            pause::End::Served
+        };
+        self.close_infer(i);
+        self.pause_event(i, &p, permission, Some(how));
+        if h.cap != 0 {
+            let _ = try_send(h.cap, &out[..n]);
+            let _ = delete(h.cap);
+        }
+    }
+
+    /// Ends slot `i`'s paused request, if any, `how` (#383): its end
+    /// recorded and an open `GENERATE` ended. Its reply capability goes
+    /// with the slot.
+    fn end_pause(&mut self, i: usize, how: pause::End) {
+        let paused = (self.slots[i].as_ref())
+            .and_then(|s| s.held.as_ref())
+            .and_then(|h| h.pause);
+        if let Some((p, permission)) = paused {
+            self.close_infer(i);
+            self.pause_event(i, &p, permission, Some(how));
+        }
+    }
+
+    /// Ends slot `i`'s paused `GENERATE` that did not go on (#383): its
+    /// outcome failed, its charge given back, as for a `BUSY` at once.
+    fn close_infer(&mut self, i: usize) {
+        let Some(s) = self.slots[i].as_mut() else {
+            return;
+        };
+        let Some(open) = s.open_infer.take() else {
+            return;
+        };
+        let (name, task) = (s.limits.entry.name, s.task);
+        self.outcome(open.seq, name, task, action::INFER, false, b"");
+        self.refund(i, open.charged, open.tokens);
+    }
+
+    /// Records slot `i`'s pause `p` for `permission` (#383): its start, or
+    /// its end `how`, as an audit event and a console line.
+    fn pause_event(
+        &self,
+        i: usize,
+        p: &Pause,
+        permission: Option<Permission>,
+        how: Option<pause::End>,
+    ) {
+        let Some(s) = self.slots[i].as_ref() else {
+            return;
+        };
+        let (name, task) = (s.limits.entry.name, s.task);
+        let (detail, result) = match how {
+            None => (p.started(), outcome::NONE),
+            Some(pause::End::Served) => (p.ended(pause::End::Served, uptime()), outcome::OK),
+            Some(how) => (p.ended(how, uptime()), outcome::FAILED),
+        };
+        self.event(task, &detail, None);
+        self.audit(&Record {
+            kind: Kind::Event,
+            refers: 0,
+            actor: name,
+            task,
+            attempt: self.attempt(task),
+            action: action::PAUSE,
+            permission,
+            service: b"",
+            outcome: result,
+            detail: &detail,
+        });
+    }
+
+    /// Every request paused on a full channel is tried at once: a receiver
+    /// acknowledged (#383).
+    fn wake_channels(&mut self) {
+        for s in self.slots.iter_mut().flatten() {
+            if let Some((p, _)) = s.held.as_mut().and_then(|h| h.pause.as_mut())
+                && p.reason == Reason::Channel
+            {
+                p.wake();
+            }
+        }
+    }
+
     /// Handles one `call`; writes the reply (status first) into `out`.
     fn handle(&mut self, msg: &[u8], badge: u32, out: &mut [u8; 256]) -> usize {
+        self.pausing = None;
         let req = match parse(msg) {
             Ok(req) => req,
             Err(refused) => {
@@ -5772,6 +6042,8 @@ fn main(arg: u64) -> u64 {
         staged: None,
         floor,
         deferred: Default::default(),
+        pausing: None,
+        retrying: false,
     };
     match (&compiled_why, &r.in_force) {
         (Some(why), _) => {
@@ -5839,6 +6111,10 @@ fn main(arg: u64) -> u64 {
                 }
                 let mut out = [0u8; 256];
                 let n = r.handle(msg, badge, &mut out);
+                // Held while what it needs is taken (#383).
+                if r.hold_paused(badge, msg, cap) {
+                    continue;
+                }
                 // `BIND`'s capability goes with its reply; the slot keeps
                 // its own, to revoke. A reply not taken (the bridge
                 // stopped waiting) gives it to no one: the bind is undone

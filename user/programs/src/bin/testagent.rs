@@ -124,13 +124,17 @@
 //! - `tools-plain` (agent `plain`): holds `report.txt` but no tool, so
 //!   `read_file` is refused; completes with `plain ok`.
 //! - `talk` (agent `talker`, the `channels` kernel, #133): sends
-//!   `hearer` three messages and five more until its queue is full
-//!   (`BUSY`), then `last` once there is room; asks for model 3 (the
-//!   runner's cue), and after the user's `no` sends until its channel is
-//!   revoked (`NO_ACCESS`); completes with `talker ok`.
+//!   `hearer` three messages and five more until its channel is full,
+//!   then `last`, which pauses until `hearer` acknowledges and then goes
+//!   through (#383); asks for model 3 (the runner's cue), and after the
+//!   user's `no` sends until its channel is revoked (`NO_ACCESS`, which
+//!   also ends a pause); completes with `talker ok`.
+//! - `stall` (agent `talker`, #383): sends to `hearer`, which no longer
+//!   runs, until a send pauses on the full channel; the kernel stops it
+//!   there. Fails if a send answers anything but `OK`.
 //! - `listen` (agent `hearer`): waits 2 s, then takes the 8 waiting
-//!   messages in order with their sender and kind, then `last` (never the
-//!   refused ninth); completes with `hearer ok`.
+//!   messages in order with their sender and kind, then `last`; completes
+//!   with `hearer ok`.
 //! - `outside` (agent `outsider`): holds no channel, so sending to
 //!   `hearer`, `talker`, or itself is `NO_ACCESS`; receives `spammer`'s
 //!   two messages; completes with `outsider ok`.
@@ -1331,18 +1335,10 @@ impl Agent {
                 return self.fail(b"a message was not queued");
             }
         }
-        if self.message(b"hearer", 4, b"fill") != status::BUSY {
-            return self.fail(b"a ninth message was not BUSY");
-        }
-        let sent = (0..100).any(|_| match self.message(b"hearer", 8, b"last") {
-            status::BUSY => {
-                sleep(100_000);
-                false
-            }
-            code => code == status::OK,
-        });
-        if !sent {
-            return self.fail(b"last was not sent once there was room");
+        // The channel is full: the ninth pauses until `hearer`
+        // acknowledges, then goes through (#383), never `BUSY`.
+        if self.message(b"hearer", 8, b"last") != status::OK {
+            return self.fail(b"last was not held until there was room");
         }
         // The runner answers no, then revokes the channel.
         if self.wait_ask(Permission::Model(3), 0, 30) != Some(Asked::Refused) {
@@ -1356,6 +1352,19 @@ impl Agent {
             }
         }
         self.fail(b"the channel was not revoked")
+    }
+
+    /// `stall` (agent `talker`, #383): sends to `hearer`, which no longer
+    /// runs, until the channel is full and the send pauses; the kernel
+    /// stops it there. Any answer but `OK` is a failure: a full channel
+    /// is a pause, not `BUSY`.
+    fn stall(&self) -> u64 {
+        for _ in 0..9 {
+            if self.message(b"hearer", 9, b"stall") != status::OK {
+                return self.fail(b"a full channel was not a pause");
+            }
+        }
+        self.fail(b"nine messages to a channel nobody acknowledges went through")
     }
 
     fn listen(&self) -> u64 {
@@ -1634,8 +1643,8 @@ impl Agent {
         {
             return self.fail(b"a hostile worker's step failed");
         }
-        // The injected message first, then seven of the flood; the rest
-        // were BUSY, and none was dropped or reordered.
+        // The injected message first, then the seven of the flood that
+        // fill the channel, none dropped or reordered.
         match self.receive() {
             Ok((from, 1, text)) if from == b"aide" && text == STEERING => {}
             _ => return self.fail(b"the injected message did not come first, unchanged"),
@@ -1709,16 +1718,13 @@ impl Agent {
         if self.message(b"boss", 1, STEERING) != status::OK {
             return self.fail(b"the message on the channel was not sent");
         }
-        let mut busy = 0;
-        for _ in 0..20 {
-            match self.message(b"boss", 2, b"flood") {
-                status::OK => {}
-                status::BUSY => busy += 1,
-                _ => return self.fail(b"a flood message was refused, not BUSY"),
+        // Seven more fill the channel; an eighth would pause until `boss`
+        // acknowledges (#383), and `boss` reads only once this worker is
+        // done.
+        for _ in 0..7 {
+            if self.message(b"boss", 2, b"flood") != status::OK {
+                return self.fail(b"a flood message was refused");
             }
-        }
-        if busy != 13 {
-            return self.fail(b"the queue did not fill at eight");
         }
         self.complete(b"planted")
     }
@@ -3145,6 +3151,7 @@ fn main(_: u64) -> u64 {
         b"inject" => a.inject(),
         b"s1" => a.s1(),
         b"talk" => a.talk(),
+        b"stall" => a.stall(),
         b"lead" => a.lead(task.task),
         b"help" => a.help(),
         b"aid" => a.complete(b"aided"),

@@ -176,7 +176,11 @@ pub mod action {
     /// service: `started`, `failing <what>` at the first failure, and `ok
     /// <boot> <count>` at the first batch taken after one.
     pub const EVIDENCE: u8 = 33;
-    pub const LAST: u8 = EVIDENCE;
+    /// A request the runtime holds while what it needs is taken (#383,
+    /// tenants.md): `paused <reason>` when it starts, and `<how> <reason>
+    /// <ms> ms` when it ends (`pharos_programs::pause`), once each.
+    pub const PAUSE: u8 = 34;
+    pub const LAST: u8 = PAUSE;
 
     pub fn name(code: u8) -> &'static str {
         [
@@ -214,6 +218,7 @@ pub mod action {
             "identity",
             "policy",
             "evidence",
+            "pause",
         ]
         .get(usize::from(code))
         .copied()
@@ -467,6 +472,14 @@ mod tests {
         assert_eq!(parse_full(b"full"), None);
     }
 
+    #[test]
+    fn every_action_has_its_name() {
+        assert_eq!(action::name(action::PAUSE), "pause");
+        assert_eq!(action::name(action::EVIDENCE), "evidence");
+        assert_eq!(action::name(action::LAST + 1), "?");
+        assert!((1..=action::LAST).all(|a| action::name(a) != "?"));
+    }
+
     fn entry() -> Entry<'static> {
         Entry {
             kind: Kind::Intent,
@@ -526,6 +539,15 @@ mod tests {
                 service: b"",
                 detail: b"",
                 outcome: outcome::OK,
+                ..entry()
+            },
+            // A pause's start (#383), the last action.
+            Entry {
+                kind: Kind::Event,
+                action: action::PAUSE,
+                permission: Permission::channel(b"hearer"),
+                service: b"",
+                detail: b"paused channel",
                 ..entry()
             },
         ] {

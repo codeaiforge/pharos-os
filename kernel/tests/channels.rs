@@ -11,7 +11,13 @@
 //! Then (#381) `outsider`, at a `depth` budget of 1, is refused a message
 //! after receiving one from `spammer`; `cargo xtask` checks that every
 //! message record carries its correlation, causation, and depth, and that
-//! the refusal names the chain it cut.
+//! the refusal names the chain it cut. Backpressure (#383): `talker`'s
+//! `last` pauses on its full channel until `hearer` acknowledges, then
+//! goes through; at the end `talker`'s `stall` (task 10) sends to `hearer`,
+//! which no longer runs, until it pauses, and the kernel stops it there,
+//! as `trust`'s `stop` does: the runtime must end the paused request and
+//! the attempt within a second. `cargo xtask` checks each pause is
+//! recorded once at its start and once at its end.
 //! Runs under UEFI (D-009).
 
 #![no_std]
@@ -30,6 +36,9 @@ use pharos_kernel::testing::{self, TestRun};
 use pharos_kernel::{ipc, kprintln, mm, process, sched, storage, time};
 
 pharos_kernel::test_kernel!(run);
+
+/// The runtime's lines about `talker`'s `stall` task (#383).
+const STALL: &[u8] = b"agents: talker task 10 ";
 
 fn run(t: &mut TestRun) {
     gdt::init();
@@ -66,6 +75,14 @@ fn run(t: &mut TestRun) {
     let (client, steps) = common::client(t, &services, 10);
     let mut passed: Vec<Vec<u8>> = Vec::new();
     let mut replaced = None;
+    // The paused `stall` attempt (#383): when it was stopped, and when the
+    // runtime said its pause and its attempt ended.
+    let mut stalled: Option<Duration> = None;
+    let mut ended: Option<Duration> = None;
+    // Every line the runtimes said, kept here: the kernel's log holds only
+    // the newest 64, and the manifests come long before the end.
+    let mut heard: Vec<Vec<u8>> = Vec::new();
+    let mut seen = 0;
     let start = time::uptime();
     while time::uptime() - start < Duration::from_secs(180) {
         // `outsider` holds a message it did not acknowledge (#380):
@@ -80,6 +97,35 @@ fn run(t: &mut TestRun) {
                 runtimes.push(new);
             }
         }
+        let (now_seen, new) = process::debug_output_since(seen);
+        seen = now_seen;
+        let new = new.unwrap_or_else(process::debug_output);
+        heard.extend(
+            new.into_iter()
+                .filter(|(id, _)| runtimes.contains(id))
+                .map(|(_, l)| l),
+        );
+        // Whether the runtime said `STALL` followed by `what`.
+        let said = |what: &[u8]| {
+            let want = [STALL, what].concat();
+            (heard.iter()).any(|l| l.windows(want.len()).any(|w| w == want))
+        };
+        if stalled.is_none() && said(b"paused channel") {
+            // The runtime's running agent: `talker`'s `stall`, alone.
+            let current = runtimes.last().copied();
+            let agent = (process::ids().into_iter())
+                .filter(|&id| process::by_id(id).is_some_and(|p| p.parent == current))
+                .max();
+            if agent.is_some_and(process::stop) {
+                stalled = Some(time::uptime());
+            }
+        }
+        if let Some(at) = stalled.filter(|_| ended.is_none())
+            && said(b"stopped")
+            && said(b"ended channel")
+        {
+            ended = Some(time::uptime() - at);
+        }
         match ipc::poll(&steps, Duration::from_millis(100)) {
             Some(m) if m.bytes() == b"done" => break,
             Some(m) => {
@@ -93,6 +139,7 @@ fn run(t: &mut TestRun) {
         "agents talk only on granted channels, in order, within their budgets",
         "a message kept across a runtime restart is delivered again until acknowledged",
         "a chain past its depth budget is refused",
+        "a stop ends an agent paused on a full channel",
     ] {
         let want = alloc::format!("ok {step}");
         t.check(step, passed.iter().any(|l| l == want.as_bytes()));
@@ -100,6 +147,11 @@ fn run(t: &mut TestRun) {
     t.check(
         "the runtime was replaced while a message was delivered and not acknowledged",
         matches!(replaced, Some(Some(_))),
+    );
+    kprintln!("  the paused agent stopped, ended by the runtime after {ended:?}");
+    t.check(
+        "an agent paused on a full channel was stopped, and the runtime ended its pause within 1 s",
+        stalled.is_some() && ended.is_some_and(|d| d <= Duration::from_secs(1)),
     );
     let mut exit = None;
     for _ in 0..40 {
@@ -125,7 +177,7 @@ fn run(t: &mut TestRun) {
         let want = alloc::format!("agents: {name} manifest accepted");
         t.check(
             &alloc::format!("the runtime accepted {name}'s manifest"),
-            said.iter().any(|l| l == want.as_bytes()),
+            heard.iter().any(|l| l == want.as_bytes()),
         );
     }
     // Let the runner read the last answer before QEMU exits.
