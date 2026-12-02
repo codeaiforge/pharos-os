@@ -13,6 +13,11 @@
 //! hash = <64 hex digits>
 //! ```
 //!
+//! One more key may follow, `tenant = <1 to 3>` (#379, tenants.md): the
+//! tenant the person acts for. Without it the person is tenant 0's, so
+//! every record written before #379 still parses, and tenant 0's is
+//! written without it.
+//!
 //! `hash` is PBKDF2-HMAC-SHA256 of the passphrase with `salt` and
 //! `iterations` (`pharos_crypto::pbkdf2`). Roles are data only: nothing
 //! reads one to grant anything (D-018 item 2). A record is input from the
@@ -74,6 +79,10 @@ pub struct Person {
     pub salt: [u8; 32],
     pub iterations: u32,
     pub hash: [u8; 32],
+    /// The tenant the person belongs to, 0 to 3 (#379): only their
+    /// tenant's agents may name them owner, and they approve only those
+    /// agents' asks. Like roles, it grants nothing by itself.
+    pub tenant: u8,
 }
 
 /// Why a record was refused.
@@ -88,6 +97,8 @@ pub enum Refusal {
     Roles,
     Hex,
     Iterations,
+    /// `tenant` is not 1 to 3 (#379).
+    Tenant,
 }
 
 impl Person {
@@ -120,6 +131,7 @@ impl Person {
             salt,
             iterations,
             hash,
+            tenant: 0,
         };
         p.name[..name.len()].copy_from_slice(name);
         p.set_roles(roles).then_some(p)
@@ -165,6 +177,10 @@ impl Person {
         w.put(decimal(self.iterations, &mut d))?;
         w.put(b"\nhash = ")?;
         w.hex(&self.hash)?;
+        if self.tenant != 0 {
+            w.put(b"\ntenant = ")?;
+            w.put(decimal(self.tenant.into(), &mut d))?;
+        }
         w.put(b"\n")?;
         Some(w.at)
     }
@@ -228,13 +244,14 @@ fn trim(s: &[u8]) -> &[u8] {
     &s[start..end]
 }
 
-const KEYS: [&[u8]; 6] = [
+const KEYS: [&[u8]; 7] = [
     b"person",
     b"name",
     b"roles",
     b"salt",
     b"iterations",
     b"hash",
+    b"tenant",
 ];
 
 /// Parses a stored record.
@@ -242,7 +259,7 @@ pub fn parse(text: &[u8]) -> Result<Person, Refusal> {
     if text.len() > MAX_FILE {
         return Err(Refusal::TooLong);
     }
-    let mut values: [Option<&[u8]>; 6] = [None; 6];
+    let mut values: [Option<&[u8]>; 7] = [None; 7];
     for line in text.split(|b| *b == b'\n') {
         if line.is_empty() {
             continue;
@@ -261,6 +278,7 @@ pub fn parse(text: &[u8]) -> Result<Person, Refusal> {
         Some(salt),
         Some(iterations),
         Some(hash),
+        tenant,
     ] = values
     else {
         return Err(Refusal::Missing);
@@ -279,7 +297,16 @@ pub fn parse(text: &[u8]) -> Result<Person, Refusal> {
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|n| *n > 0)
         .ok_or(Refusal::Iterations)?;
-    Person::new(name, roles, salt, iterations, hash).ok_or(Refusal::Roles)
+    // Written only for tenants 1 to 3; tenant 0 has no line (one way to
+    // write each record).
+    let tenant = match tenant {
+        None => 0,
+        Some([t @ b'1'..=b'3']) => t - b'0',
+        Some(_) => return Err(Refusal::Tenant),
+    };
+    let mut p = Person::new(name, roles, salt, iterations, hash).ok_or(Refusal::Roles)?;
+    p.tenant = tenant;
+    Ok(p)
 }
 
 /// Whether `p` may be a passphrase: 8 to 64 printable bytes.
@@ -355,6 +382,31 @@ mod tests {
         assert!(n <= MAX_FILE);
         assert_eq!(parse(&out[..n]), Ok(most));
         assert_eq!(most.encode(&mut [0u8; 100]), None, "out too small");
+    }
+
+    #[test]
+    fn a_person_s_tenant_is_kept_and_tenant_0_is_written_as_before() {
+        // #379: a record without `tenant` (every record before) is tenant
+        // 0's, and tenant 0's is written without the line.
+        let mut out = [0u8; MAX_FILE];
+        let n = alice().encode(&mut out).unwrap();
+        assert!(!out[..n].windows(6).any(|w| w == b"tenant"));
+        assert_eq!(parse(&out[..n]).unwrap().tenant, 0);
+        for t in 1..=3 {
+            let mut p = alice();
+            p.tenant = t;
+            let n = p.encode(&mut out).unwrap();
+            assert!(out[..n].ends_with(&[b't', b' ', b'=', b' ', b'0' + t, b'\n']));
+            assert_eq!(parse(&out[..n]), Ok(p));
+        }
+        let n = alice().encode(&mut out).unwrap();
+        let good = std::str::from_utf8(&out[..n]).unwrap();
+        for bad in ["0", "4", "01", "1 2", "x", ""] {
+            let text = std::format!("{good}tenant = {bad}\n");
+            assert_eq!(parse(text.as_bytes()), Err(Refusal::Tenant), "{bad:?}");
+        }
+        let twice = std::format!("{good}tenant = 1\ntenant = 2\n");
+        assert_eq!(parse(twice.as_bytes()), Err(Refusal::Line));
     }
 
     #[test]

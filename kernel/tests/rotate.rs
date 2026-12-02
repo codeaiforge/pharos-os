@@ -148,12 +148,16 @@ fn run(t: &mut TestRun) {
     if start(t, &programs, b"bin/trust", caps, &report, pages).is_none() {
         return;
     }
-    // `trust`'s `RUNTIME` request (#170), answered as `init` does with no
-    // runtime, so later waits for `ready` do not take it.
-    if let Some(Object::Endpoint(reply)) = ipc::poll(&report, Duration::from_secs(2))
-        .and_then(|m| m.cap)
-        .map(|c| c.object().clone())
-    {
+    // `trust`'s `RUNTIME` requests (#170), one per tenant (#379), answered
+    // as `init` does with no runtime, so later waits for `ready` do not
+    // take one.
+    for _ in 0..pharos_services::MAX_TENANTS {
+        let Some(Object::Endpoint(reply)) = ipc::poll(&report, Duration::from_secs(2))
+            .and_then(|m| m.cap)
+            .map(|c| c.object().clone())
+        else {
+            break;
+        };
         let mut data = [0; pharos_kernel::syscall::MAX_MESSAGE];
         data[0] = 7; // status::NOT_FOUND
         let answer = ipc::Message {

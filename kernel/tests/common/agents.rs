@@ -102,13 +102,17 @@ pub fn endpoint(c: &Capability) -> Option<&Arc<Endpoint>> {
     }
 }
 
-/// Answers `trust`'s `RUNTIME` request (#170), sent right after its
-/// `ready`, as `init` does before the runtime runs: `NOT_FOUND`. So `trust`
-/// reads its console at once, and the next wait for a `ready` on `report`
-/// does not take it instead. The kernel then registers the runtime itself.
+/// Answers `trust`'s `RUNTIME` requests (#170), sent right after its
+/// `ready`, one per tenant (#379), as `init` does before any runtime runs:
+/// `NOT_FOUND`. So `trust` reads its console at once, and the next wait
+/// for a `ready` on `report` does not take one instead. The kernel then
+/// registers the runtime itself.
 fn answer_runtime(report: &Arc<Endpoint>) {
-    let reply = ipc::poll(report, Duration::from_secs(2)).and_then(|m| m.cap);
-    if let Some(Object::Endpoint(reply)) = reply.as_ref().map(|c| c.object()) {
+    for _ in 0..pharos_services::MAX_TENANTS {
+        let reply = ipc::poll(report, Duration::from_secs(2)).and_then(|m| m.cap);
+        let Some(Object::Endpoint(reply)) = reply.as_ref().map(|c| c.object()) else {
+            return;
+        };
         let mut data = [0; MAX_MESSAGE];
         data[0] = 7; // status::NOT_FOUND
         let answer = Message {

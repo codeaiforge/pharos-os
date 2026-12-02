@@ -1501,6 +1501,10 @@ fn check_owner(owner: &[u8], reply: Handle) -> Result<(), Vec<u8>> {
         Some(Received::Message { len: 1.., .. }) if out[0] == status::NOT_FOUND => {
             Err([&b"no owner "[..], owner].concat())
         }
+        // A person of another tenant (#379, tenants.md).
+        Some(Received::Message { len: 1.., .. }) if out[0] == status::NO_ACCESS => {
+            Err([&b"owner of another tenant "[..], owner].concat())
+        }
         _ => Err(b"owner not checked".to_vec()),
     }
 }

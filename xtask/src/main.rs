@@ -4370,7 +4370,7 @@ const IDENTITY_SCRIPT: &[console::Step] = &[
     ("trust: ready", "list\n"),
     (">log in first: login <name>", "help\n"),
     (
-        ">commands: login <name>, stop all, stop <agent>, stop group <group>, stop service <service>, help",
+        ">commands: login <name>, stop all, stop <agent>, stop group <group>, stop tenant <t>, stop service <service>, help",
         "stop nosuch\n",
     ),
     // A `login` that asks for no passphrase still takes the next line, and
@@ -4378,7 +4378,7 @@ const IDENTITY_SCRIPT: &[console::Step] = &[
     // login during the refusal's wait.
     (">no agent nosuch", "login Al!ce\n"),
     (
-        ">commands: login <name>, stop all, stop <agent>, stop group <group>, stop service <service>, help",
+        ">commands: login <name>, stop all, stop <agent>, stop group <group>, stop tenant <t>, stop service <service>, help",
         "unparsed-passphrase\n",
     ),
     (">login: not tried", "login admin\n"),

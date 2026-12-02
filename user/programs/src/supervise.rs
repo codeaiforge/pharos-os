@@ -70,7 +70,7 @@ pub fn cut_list(text: &[u8], max: usize) -> Vec<u8> {
 
 /// `init`'s `RUNTIME` to `trust` for tenant `t`'s runtime (#170, #378):
 /// `[version, op]`, then the tenant's byte for tenants 1 to 3, which
-/// `trust` refuses until it serves several runtimes (#379).
+/// `trust` registers as that tenant's runtime (#379).
 pub fn registration(t: u8) -> alloc::vec::Vec<u8> {
     let mut m = alloc::vec![
         pharos_proto::trust::VERSION,
@@ -135,9 +135,10 @@ mod tests {
             let ro = b.files | store::READ_ONLY;
             assert_eq!(store::namespace(ro), Some((files, true)), "{t}");
             assert_eq!(u32::from(audit::client::RUNTIMES[t]), b.audit, "{t}");
-            // `trust` takes only tenant 0's runtime until it serves the
-            // others (#379); the knowledge service only tenant 0's reads.
-            assert_eq!(b.trust == trust::RUNTIME, t == 0, "{t}");
+            // `trust` takes each tenant's runtime by its badge (#379); the
+            // knowledge service only tenant 0's reads.
+            assert_eq!(trust::RUNTIMES[t], b.trust, "{t}");
+            assert_eq!(trust::runtime_tenant(b.trust), Some(t as u8), "{t}");
             let get = knowledge::Request::Get {
                 scope: 0,
                 key: b"k",
@@ -167,13 +168,16 @@ mod tests {
                 usize::from(arg_running(runtime_arg(6, 3, running)))
             );
         }
-        // A runtime of tenant 1 to 3 registered with its tenant's byte is
-        // refused until `trust` serves several (#379), so it never takes
-        // tenant 0's place.
-        assert_eq!(trust::parse(&registration(0)), Ok(trust::Request::Runtime));
-        for t in 1..4 {
-            assert!(trust::parse(&registration(t)).is_err(), "{t}");
+        // Each tenant's runtime is registered as its own (#379), so none
+        // takes tenant 0's place.
+        for t in 0..4 {
+            assert_eq!(
+                trust::parse(&registration(t)),
+                Ok(trust::Request::Runtime { tenant: t }),
+                "{t}"
+            );
         }
+        assert_eq!(pharos_services::MAX_TENANTS, trust::TENANTS);
     }
 
     const RUNTIME_NAME: [[u8; 8]; 4] = [*b"agents-0", *b"agents-1", *b"agents-2", *b"agents-3"];

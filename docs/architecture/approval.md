@@ -122,6 +122,7 @@ ask #3: fetcher task 7 (owner admin) wants an HTTPS request on route issues, 2 a
   - the digits match the digest's first 8;
   - for `two`: the person is not the requester and has not already approved `<n>`.
 - **`no <n>`** needs only a login, and denies at once.
+- *Since #379 ([tenants.md](tenants.md)):* each runtime numbers its own requests, so tenants 1–3's are shown and typed `#<t>/<n>` (tenant 0's as before), and every answer, `yes`, `no`, or `yes <n> <hash>`, needs a person of the asking runtime's tenant; another's is refused, said, and recorded (outcome `refused`). An HTTPS approval is kept at the gateway for that tenant's gateway client (`TENANT_BADGES`), so only its runtime can use it.
 - **The requester** is the agent's owner. No person submits tasks today (tasks come from control clients and from agents), so no other person can be the requester. When a person can submit a task, that person becomes its requester.
 - **Two approvers** log in one after the other at the one console. A `yes` stays given after its approver logs out. Each `yes` is recorded when it is typed, and the console shows `ask #3: approved by bob, 1 more needed`.
 - **When enough people have approved:**

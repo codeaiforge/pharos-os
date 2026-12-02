@@ -18,8 +18,24 @@
 //! The user's commands are recorded there too (#108), as actor `user`:
 //! stops (after stopping: an emergency stop never waits for the trail),
 //! revocations, and answers. A record that fails is skipped. It receives
-//! process capabilities over [`pharos_proto::trust`]: the agent runtime's
-//! from `init`, each agent's from the runtime.
+//! process capabilities over [`pharos_proto::trust`]: each tenant's agent
+//! runtime's from `init`, each agent's from its runtime.
+//!
+//! Tenants (#379, tenants.md): `trust` keeps each tenant's runtime, channel,
+//! open requests, asks, ask buffer, and agents apart
+//! ([`pharos_programs::tenancy`]), and acts on a runtime's request only on
+//! the state of the tenant its badge names. A person belongs to one tenant
+//! (`tenant` in their record, 0 without it): an agent's owner must be of
+//! its tenant (`OWNER` answers `NO_ACCESS` otherwise), and only people of
+//! an agent's tenant answer its requests, revoke from it, or load its
+//! runtime's policy; a refusal is said and recorded. Tenant 0's agents,
+//! groups, and request numbers are written as before; tenant 1 to 3's as
+//! `<t>/<name>` and `<t>/<n>`, which is also how they are typed (a bare
+//! name stops that name in every tenant). `stop tenant <t>` stops one
+//! tenant's runtime and agents; `stop all` stops every runtime first.
+//! Only tenant 0's people start or restart services, choose the next boot,
+//! update, roll back, rotate the trail, verify knowledge, or set a
+//! person's tenant (`person tenant <name> <t>`).
 //!
 //! People (#310, identity.md): handle 6 is the store's `identity`
 //! namespace (`SEND`, read-write), which only `trust` holds. The console
@@ -40,7 +56,8 @@
 //! every guest's once the runtime is stopped: an ended attempt is not
 //! listed or stopped.
 //!
-//! Commands, one per line: `list`, `stop <agent>`, `stop group <group>` (#136), `stop all`, and
+//! Commands, one per line: `list`, `stop <agent>`, `stop group <group>` (#136),
+//! `stop tenant <t>` (#379), `stop all`, and
 //! `revoke <agent> <permission>` (#105), which `trust` passes to the
 //! runtime with a non-blocking send on the capability the runtime gave it
 //! (`CHANNEL`), so a hung runtime never holds `trust`; the runtime's
@@ -95,6 +112,9 @@ use pharos_programs::approval;
 use pharos_programs::identity::{self as people, Added, Removed, Session};
 use pharos_programs::output::{self, Limit};
 use pharos_programs::tasks::{Files, StoreFailed};
+use pharos_programs::tenancy::{
+    self, Agent, By, Name, POLICY_SLOT, Runtimes, TENANTS, shown, shown_number,
+};
 use pharos_programs::virtio_console::{Console, RX_BUFFER, Sizes, TX_BUFFER};
 use pharos_proto::identity::{self as identity, ITERATIONS, MAX_PASSPHRASE, Person};
 use pharos_proto::knowledge::{self, Author};
@@ -102,8 +122,8 @@ use pharos_proto::permission::Permission;
 use pharos_proto::service::{self as listing, Action, Managed, Reply, Settings, System};
 use pharos_proto::store::{self, Request as StoreRequest, Status as StoreStatus};
 use pharos_proto::trust::{
-    self, Command, Event, INIT, Line, Lines, MAX_NAME, MAX_NAMES, Names, Outcome, RUNTIME, Request,
-    SLOTS, parse,
+    self, Command, Event, INIT, Line, Lines, MAX_NAMES, Names, Num, Outcome, Request, parse,
+    runtime_tenant,
 };
 use pharos_proto::{agents, audit, status};
 use pharos_user::rights::{READ, WRITE};
@@ -136,57 +156,34 @@ const BASE: u64 = 0x1000_0000;
 /// Transmit buffers the runtime's lines never take (#228).
 const RESERVED: usize = 4;
 /// Logged out, only these answer (#310).
-const HELP_LOGIN: &[u8] =
-    b"commands: login <name>, stop all, stop <agent>, stop group <group>, stop service <service>, help";
+const HELP_LOGIN: &[u8] = b"commands: login <name>, stop all, stop <agent>, stop group <group>, \
+stop tenant <t>, stop service <service>, help";
 const HELP_PEOPLE: &[u8] = b"commands: logout, whoami, people, person add <name> [<roles>], \
-person roles <name> <roles>, person passphrase <name>, person remove <name>";
+person roles <name> <roles>, person passphrase <name>, person remove <name>, person tenant <name> <t>";
 /// Two lines: one console line holds at most 256 bytes.
-const HELP: &[u8] = b"commands: list, stop <agent>, stop group <group>, stop all, \
+const HELP: &[u8] = b"commands: list, stop <agent>, stop group <group>, stop tenant <t>, stop all, \
 revoke <agent> <permission>, yes <n>, no <n>, yes <n> <hash>, more <n>, show <n>, audit, audit rotate <code>, usage, \
 verify <scope> <key> <version> <hash>";
 const HELP_SYSTEM: &[u8] = b"commands: services, health, config, start <service>, \
 restart <service>, stop service <service>, system, safe, recovery, update, apply <n>, discard <n>, rollback, policy";
 
-/// A registered agent: its name, its group (#136), its process
-/// capability (`STOP`, `WAIT`; 0 for a guest), and the attempt (#304).
-#[derive(Clone, Copy)]
-struct Agent {
-    name: [u8; MAX_NAME],
-    len: usize,
-    group: [u8; MAX_NAME],
-    group_len: usize,
-    process: Handle,
-    task: u32,
-    attempt: u8,
-    /// Its policy entry's owner (#311).
-    owner: Name,
-}
-
-/// The slot of [`Trust::open`] kept for a policy load (the runtime
-/// stages one at a time).
-const POLICY_SLOT: usize = 4;
-
 struct Trust {
     console: Console,
-    runtime: Option<Handle>,
-    /// `SEND` on the runtime, badged as `trust` (`CHANNEL`).
-    channel: Option<Handle>,
-    /// Approval requests shown and not yet resolved; the last,
-    /// [`POLICY_SLOT`], is a policy load's only.
-    open: [u16; 5],
-    /// Which of them are asks (#324): their bytes, copied, and where
-    /// their display is.
+    /// Each tenant's runtime, channel, open requests, and agents (#379).
+    rt: Runtimes,
+    /// Which open requests are asks (#324), of every tenant: their bytes,
+    /// copied, and where their display is.
     asks: alloc::vec::Vec<Asked>,
     /// People whose passphrase someone else set since `trust` started
     /// (`person add`, or `person passphrase` of another): they approve no
     /// two-approver ask until they set their own (M6.4 review F1).
     not_theirs: alloc::vec::Vec<Name>,
-    /// The buffer the runtime writes an ask's bytes in (`BUFFER`), of
-    /// [`trust::MAX_PAYLOAD`] bytes.
-    ask_buffer: Option<Mapped>,
+    /// The buffer each tenant's runtime writes an ask's bytes in
+    /// (`BUFFER`), of [`trust::MAX_PAYLOAD`] bytes: tenant 0's mapped at
+    /// start, another's when its runtime first asks (#379).
+    ask_buffers: [Option<Mapped>; TENANTS],
     /// For `call`s to the audit service.
     reply: Option<Handle>,
-    agents: [Option<Agent>; SLOTS as usize],
     /// Each owner the runtime asked about (`OWNER`, #311): `person
     /// remove` refuses them. At most [`identity::MAX_PEOPLE`].
     owners: alloc::vec::Vec<Name>,
@@ -197,6 +194,8 @@ struct Trust {
     /// The `identity` namespace, if the store answered (#310).
     people: Option<IdStore>,
     session: Session,
+    /// The tenant of the person logged in (#379).
+    tenant: u8,
     /// What the next line is, if it is a passphrase.
     prompt: Prompt,
     /// Received while waiting to send to the runtime (#345).
@@ -223,6 +222,8 @@ const HASH_SLICE: u32 = 4096;
 /// An ask shown on the console (#324, approval.md): its bytes, copied
 /// from the buffer once, and their digest.
 struct Asked {
+    /// The tenant whose runtime asked (#379), and its number there.
+    tenant: u8,
     number: u16,
     kind: trust::Kind,
     bytes: alloc::vec::Vec<u8>,
@@ -258,31 +259,14 @@ enum Prompt {
     /// name that does not parse): the next line may be one anyway, so it is
     /// wiped and not read as a command (M6.5 review F6, #316).
     Discard,
-    /// A new passphrase for `name` (with `roles` for `person add`), once,
-    /// then again.
+    /// A new passphrase for `name` (with `roles` for `person add`, whose
+    /// person is of `tenant`, #379), once, then again.
     New {
         name: Name,
         roles: Option<Name64>,
         first: Option<Name64>,
+        tenant: u8,
     },
-}
-
-#[derive(Clone, Copy)]
-struct Name {
-    b: [u8; MAX_NAME],
-    len: usize,
-}
-
-impl Name {
-    fn new(s: &[u8]) -> Self {
-        let mut b = [0u8; MAX_NAME];
-        let len = s.len().min(MAX_NAME);
-        b[..len].copy_from_slice(&s[..len]);
-        Self { b, len }
-    }
-    fn get(&self) -> &[u8] {
-        &self.b[..self.len]
-    }
 }
 
 /// A console line's bytes (roles, or a passphrase), wiped when dropped,
@@ -546,12 +530,13 @@ impl Trust {
         }
     }
 
-    /// Stops agent `a` in `slot`: its process, or a guest's attempt
-    /// through the runtime, the runtime itself if that does not answer.
-    fn stop_agent(&mut self, slot: usize, a: &Agent) -> bool {
-        let label = &a.name[..a.len];
+    /// Stops tenant `t`'s agent `a` in `slot`: its process, or a guest's
+    /// attempt through its runtime, the runtime itself if that does not
+    /// answer.
+    fn stop_agent(&mut self, t: u8, slot: usize, a: &Agent) -> bool {
+        let label = shown(t, a.name.get());
         if a.process != 0 {
-            return self.stop(label, a.process);
+            return self.stop(&label, a.process);
         }
         let slot = slot as u8;
         let stop = agents::Request::StopGuest {
@@ -559,38 +544,52 @@ impl Trust {
             task: a.task,
             attempt: a.attempt,
         };
-        if self.tell_runtime(&stop) {
-            self.agents[usize::from(slot)] = None;
-            self.say(&[b"stopped ", label]);
+        if self.tell_runtime(t, &stop) {
+            self.rt.get_mut(t).agents[usize::from(slot)] = None;
+            self.say(&[b"stopped ", &label]);
             return true;
         }
         self.say(&[
             b"stopping ",
-            label,
+            &label,
             b": the runtime is not answering; stopping it",
         ]);
-        match self.runtime {
-            Some(runtime) => self.stop(b"runtime", runtime),
+        match self.rt.get(t).process {
+            Some(runtime) => self.stop(&runtime_label(t), runtime),
             None => false,
         }
     }
 
-    /// Forgets every guest's registration once the runtime is stopped: its
-    /// attempt ended with it (#304). (Not when `init` registers a new
-    /// runtime, whose own guest may already be registered.)
-    fn drop_guests(&mut self) {
-        for entry in &mut self.agents {
-            if entry.is_some_and(|a| a.process == 0) {
-                *entry = None;
+    /// Stops tenant `t`'s runtime, if `trust` holds it, then each of its
+    /// agents with a process (#379); how many are still running, and
+    /// whether the runtime was held. Its guests' registrations are
+    /// forgotten once it is stopped: their attempts ended with it (#304).
+    /// (Not when `init` registers a new runtime, whose own guest may
+    /// already be registered.)
+    fn stop_tenant(&mut self, t: u8) -> (bool, usize) {
+        let mut running = 0;
+        let held = self.rt.get(t).process;
+        if let Some(runtime) = held {
+            let stopped = self.stop(&runtime_label(t), runtime);
+            running += usize::from(!stopped);
+            if stopped {
+                self.rt.drop_guests(t);
             }
         }
+        // A guest's attempt ends with the runtime (#298).
+        let agents = self.rt.get(t).agents;
+        for a in agents.iter().flatten().filter(|a| a.process != 0) {
+            running += usize::from(!self.stop(&shown(t, a.name.get()), a.process));
+        }
+        (held.is_some(), running)
     }
 
-    /// Sends `req` on the channel without blocking, for at most 2 s: the
-    /// runtime may be busy or hung, and `stop` must keep working.
-    fn tell_runtime(&mut self, req: &agents::Request<'_>) -> bool {
+    /// Sends `req` on tenant `t`'s channel without blocking, for at most
+    /// 2 s: the runtime may be busy or hung, and `stop` must keep working.
+    fn tell_runtime(&mut self, t: u8, req: &agents::Request<'_>) -> bool {
         let mut msg = [0u8; 64];
-        let (Some(c), Some(n)) = (self.channel, agents::encode(req, &mut msg)) else {
+        let channel = self.rt.get(t).channel;
+        let (Some(c), Some(n)) = (channel, agents::encode(req, &mut msg)) else {
             return false;
         };
         // The runtime takes it only while it waits to receive, and it may
@@ -621,10 +620,13 @@ impl Trust {
             Ok(Received::Notification(_)) => self.deferred.get_mut().console = true,
             Ok(Received::Message { len, cap, badge }) => {
                 let msg = &buf[..len.min(buf.len())];
-                let ask_kept =
-                    self.deferred.get_mut().messages.iter().any(|(m, _, b)| {
-                        *b == RUNTIME && matches!(parse(m), Ok(Request::Ask { .. }))
-                    });
+                // An ask kept from the same runtime: its buffer is its own
+                // (#379).
+                let ask_kept = self.deferred.get_mut().messages.iter().any(|(m, _, b)| {
+                    *b == badge
+                        && runtime_tenant(badge).is_some()
+                        && matches!(parse(m), Ok(Request::Ask { .. }))
+                });
                 match trust::while_busy(msg, badge, cap != 0, ask_kept) {
                     trust::WhileBusy::Answer => {
                         let limited = self.limited;
@@ -676,15 +678,17 @@ impl Trust {
         receive_timeout(SERVICE, msg, wait)
     }
 
-    /// Sends the gateway `APPROVED` (#325) and waits up to
-    /// [`GATEWAY_US`] for its `OK`.
-    fn tell_gateway(&self, route: &[u8], approvers: u8, digest: [u8; 32]) -> Result<(), u8> {
+    /// Sends the gateway `APPROVED` (#325) for tenant `t`'s runtime and
+    /// waits up to [`GATEWAY_US`] for its `OK`.
+    fn tell_gateway(&self, t: u8, route: &[u8], approvers: u8, digest: [u8; 32]) -> Result<(), u8> {
         let mut msg = [0u8; 80];
-        // Every HTTPS ask is the runtime's, for a request it sends as
-        // its own gateway client: only it may use the approval (#331).
+        // Every HTTPS ask is a runtime's, for a request it sends as its
+        // own gateway client: only it may use the approval (#331), so
+        // another tenant's runtime cannot (#379).
+        let client = pharos_services::TENANT_BADGES[usize::from(t)].gateway as u8;
         let req = pharos_proto::gateway::Request::Approved {
             route,
-            client: pharos_services::GATEWAY_RUNTIME,
+            client,
             approvers,
             digest,
         };
@@ -831,6 +835,30 @@ export them first (cargo xtask store export)",
         }
     }
 
+    /// Whether the person logged in is of tenant `t` (#379), which an
+    /// answer, a revocation, or a policy load for its runtime needs; if
+    /// not, says so and records the refusal (`act` on `what`).
+    fn of_tenant(&mut self, t: u8, act: u8, what: &[u8]) -> bool {
+        if tenancy::may_answer(self.tenant, t) {
+            return true;
+        }
+        let person = Name::new(self.session.person().unwrap_or_default());
+        let mut d = [0u8; 20];
+        let tn = decimal(u64::from(t), &mut d);
+        self.say(&[
+            what,
+            b": ",
+            person.get(),
+            b" is not of tenant ",
+            tn,
+            b"; refused",
+        ]);
+        let detail = [what, b" other tenant ", tn].concat();
+        let detail = &detail[..detail.len().min(audit::MAX_DETAIL)];
+        self.record_as(act, None, audit::outcome::REFUSED, detail);
+        false
+    }
+
     /// A console line that is not a passphrase. A `login` that asks for
     /// none (its wait still running, or a name that does not parse) still
     /// takes the next line, which may be one (M6.5 review F6, #316).
@@ -851,6 +879,10 @@ export them first (cargo xtask store export)",
         if self.session.person().is_none() && !people::allowed_logged_out(&c) {
             return self.say(&[b"log in first: login <name>"]);
         }
+        // What acts on the whole system is tenant 0's people's (#379).
+        if self.session.person().is_some() && !tenancy::may_type(self.tenant, &c) {
+            return self.say(&[b"only a person of tenant 0 may do that"]);
+        }
         match c {
             Command::Login(name) => self.login(name),
             Command::Logout => self.logout(false),
@@ -860,136 +892,184 @@ export them first (cargo xtask store export)",
             Command::PersonRoles(name, roles) => self.person_roles(name, roles),
             Command::PersonPassphrase(name) => self.person_passphrase(name),
             Command::PersonRemove(name) => self.person_remove(name),
+            Command::PersonTenant(name, t) => self.person_tenant(name, t),
             Command::List => {
-                if let Some(runtime) = self.runtime {
-                    self.status(b"runtime", runtime, b"");
+                let rt: alloc::vec::Vec<(u8, Option<Handle>)> =
+                    self.rt.iter().map(|(t, r)| (t, r.process)).collect();
+                for (t, runtime) in rt {
+                    if let Some(runtime) = runtime {
+                        self.status(&runtime_label(t), runtime, b"");
+                    }
                 }
-                let agents = self.agents;
-                if agents.iter().all(Option::is_none) {
+                let agents: alloc::vec::Vec<(u8, Agent)> = (self.rt.iter())
+                    .flat_map(|(t, r)| r.agents.into_iter().flatten().map(move |a| (t, a)))
+                    .collect();
+                if agents.is_empty() {
                     self.say(&[b"no agents"]);
                 }
-                for a in agents.iter().flatten() {
+                for (t, a) in agents {
                     let owner = [&b"; owner "[..], a.owner.get()].concat();
+                    let name = shown(t, a.name.get());
                     if a.process == 0 {
-                        self.say(&[&a.name[..a.len], b" guest", &owner]);
+                        self.say(&[&name, b" guest", &owner]);
                     } else {
-                        self.status(&a.name[..a.len], a.process, &owner);
+                        self.status(&name, a.process, &owner);
                     }
                 }
             }
             // Every process registered under the name: one agent may run
-            // several tasks at once, one process each.
+            // several tasks at once, one process each; a bare name in
+            // every tenant, `<t>/<name>` in tenant `t` only (#379).
             Command::Stop(name) => {
-                let agents = self.agents;
-                let mut found = false;
-                for (slot, a) in agents.iter().enumerate() {
-                    let Some(a) = a.filter(|a| &a.name[..a.len] == name) else {
-                        continue;
-                    };
-                    self.stop_agent(slot, &a);
-                    found = true;
+                let found = self.rt.matching(name, By::Name);
+                for (t, slot, a) in &found {
+                    self.stop_agent(*t, *slot, a);
                 }
-                if found {
-                    self.record(audit::action::STOP, None, name);
-                } else {
+                if found.is_empty() {
                     self.say(&[b"no agent ", name]);
+                } else {
+                    self.record(audit::action::STOP, None, name);
                 }
             }
             // Without the runtime (#136): `trust` holds every agent's STOP.
             // The runtime cancels each stopped task, and a goal's end
             // cancels its subtasks not yet started.
             Command::StopGroup(group) => {
-                let agents = self.agents;
-                let mut found = false;
-                for (slot, a) in agents.iter().enumerate() {
-                    let Some(a) = a.filter(|a| &a.group[..a.group_len] == group) else {
-                        continue;
-                    };
-                    self.stop_agent(slot, &a);
-                    found = true;
+                let found = self.rt.matching(group, By::Group);
+                for (t, slot, a) in &found {
+                    self.stop_agent(*t, *slot, a);
                 }
-                if found {
+                if found.is_empty() {
+                    self.say(&[b"no group ", group]);
+                } else {
                     self.record(audit::action::STOP, None, &[&b"group "[..], group].concat());
                     self.say(&[b"stopped group ", group]);
-                } else {
-                    self.say(&[b"no group ", group]);
                 }
             }
-            // The runtime first: its agents end with it (children stop
-            // with their parent). Then each agent, in case one is not its.
-            // Without the runtime's capability (`init` did not answer a
-            // restarted `trust` in time), it is asked for once more, and
-            // the last line says what was not stopped (#227).
+            // Every runtime first: its agents end with it (children stop
+            // with their parent), and each is stopped before any is waited
+            // for, so several stop within the one bound (#379). Then each
+            // agent, in case one is not its. Without tenant 0's runtime
+            // capability (`init` did not answer a restarted `trust` in
+            // time), each is asked for once more, and the last line says
+            // what was not stopped (#227).
             Command::StopAll => {
-                if self.runtime.is_none() {
+                if self.rt.get(0).process.is_none() {
                     self.ask_runtime();
                 }
-                let mut running = 0;
-                if let Some(runtime) = self.runtime {
-                    let stopped = self.stop(b"runtime", runtime);
-                    running += usize::from(!stopped);
-                    if stopped {
-                        self.drop_guests();
+                for (_, r) in self.rt.iter() {
+                    if let Some(p) = r.process {
+                        let _ = process_stop(p);
                     }
                 }
-                // A guest's attempt ends with the runtime (#298).
-                let agents = self.agents;
-                for a in agents.iter().flatten().filter(|a| a.process != 0) {
-                    running += usize::from(!self.stop(&a.name[..a.len], a.process));
+                let mut running = 0;
+                for t in 0..TENANTS as u8 {
+                    running += self.stop_tenant(t).1;
                 }
-                let (start, n, end) = output::stop_all(self.runtime.is_some(), running);
+                let held = self.rt.get(0).process.is_some();
+                let (start, n, end) = output::stop_all(held, running);
                 let mut d = [0u8; 20];
                 let n = n.map_or(&b""[..], |n| decimal(n as u64, &mut d));
                 self.say(&[start, n, end]);
                 self.record(audit::action::STOP, None, b"all");
             }
+            // One tenant's runtime and its agents (#379), open to anyone
+            // as the other stops are.
+            Command::StopTenant(t) => {
+                if self.rt.get(t).process.is_none() {
+                    self.ask_runtime();
+                }
+                let (held, running) = self.stop_tenant(t);
+                let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
+                let tn = decimal(u64::from(t), &mut a);
+                let n = decimal(running as u64, &mut b);
+                match (held, running) {
+                    (true, 0) => self.say(&[b"stopped tenant ", tn]),
+                    (true, _) => self.say(&[b"stop tenant ", tn, b": ", n, b" still running"]),
+                    (false, _) => self.say(&[
+                        b"stop tenant ",
+                        tn,
+                        b": no runtime capability held; ",
+                        n,
+                        b" still running",
+                    ]),
+                }
+                self.record(audit::action::STOP, None, &[&b"tenant "[..], tn].concat());
+            }
             Command::Revoke(name, permission) => {
-                if self.tell_runtime(&agents::Request::Revoke { name, permission }) {
-                    self.record(audit::action::REVOKE, Some(permission), name);
+                let Ok(t) = self.rt.tenant_of(name) else {
+                    return self.say(&[
+                        b"revoke: ",
+                        name,
+                        b" is in more than one tenant; name it <t>/<agent>",
+                    ]);
+                };
+                if !self.of_tenant(t, audit::action::REVOKE, name) {
+                    return;
+                }
+                let bare = trust::agent_ref(name).map_or(name, |(_, n)| n);
+                let req = agents::Request::Revoke {
+                    name: bare,
+                    permission,
+                };
+                if self.tell_runtime(t, &req) {
+                    self.record(audit::action::REVOKE, Some(permission), &shown(t, bare));
                 } else {
                     self.say(&[b"revoke: the runtime is not answering; stop works"]);
                 }
             }
-            Command::Answer(number, true) if self.asks.iter().any(|a| a.number == number) => {
-                let mut d = [0u8; 20];
-                let n = decimal(u64::from(number), &mut d);
+            Command::Answer(Num { tenant, number }, true)
+                if self
+                    .asks
+                    .iter()
+                    .any(|a| a.tenant == tenant && a.number == number) =>
+            {
+                let n = shown_number(tenant, number);
                 self.say(&[
                     b"ask #",
-                    n,
+                    &n,
                     b": type yes ",
-                    n,
+                    &n,
                     b" and the 8 hex digits after its last page",
                 ]);
             }
-            Command::Approve(number, hash) => self.approve(number, hash),
-            Command::More(number) => self.page(number, false),
-            Command::Show(number) => self.page(number, true),
-            Command::Answer(number, yes) => {
-                let mut d = [0u8; 20];
-                let n = decimal(u64::from(number), &mut d);
-                if number == 0 || !self.open.contains(&number) {
-                    self.say(&[b"no request #", n]);
-                } else if self.tell_runtime(&agents::Request::Answer {
-                    number,
-                    yes,
-                    digest: None,
-                }) {
-                    let act = if yes {
-                        audit::action::APPROVE
-                    } else {
-                        audit::action::REFUSE
-                    };
+            Command::Approve(Num { tenant, number }, hash) => self.approve(tenant, number, hash),
+            Command::More(Num { tenant, number }) => self.page(tenant, number, false),
+            Command::Show(Num { tenant, number }) => self.page(tenant, number, true),
+            Command::Answer(Num { tenant: t, number }, yes) => {
+                let n = shown_number(t, number);
+                let act = if yes {
+                    audit::action::APPROVE
+                } else {
+                    audit::action::REFUSE
+                };
+                if !self.rt.is_open(t, number) {
+                    self.say(&[b"no request #", &n]);
+                } else if !self.of_tenant(t, act, &[&b"#"[..], &n].concat()) {
+                    // Said and recorded.
+                } else if self.tell_runtime(
+                    t,
+                    &agents::Request::Answer {
+                        number,
+                        yes,
+                        digest: None,
+                    },
+                ) {
                     // An ask's answer names its task and agent (#330).
-                    let ask = self.asks.iter().find(|a| a.number == number);
+                    let ask = self
+                        .asks
+                        .iter()
+                        .find(|a| a.tenant == t && a.number == number);
                     if let Some(a) = ask {
-                        let d = approval::answer_detail(number, None, a.agent.get(), b"");
+                        let agent = shown(t, a.agent.get());
+                        let d = approval::answer_detail(number, None, &agent, b"");
                         self.record_task(act, None, audit::outcome::OK, a.task, &d);
                     } else {
                         let mut detail = [0u8; 32];
-                        let k = join(&[b"#", n], &mut detail);
+                        let k = join(&[b"#", &n], &mut detail);
                         self.record(act, None, &detail[..k]);
                     }
-                    self.close_policy(number);
+                    self.close_policy(t, number);
                 } else {
                     self.say(&[b"answer: the runtime is not answering; stop works"]);
                 }
@@ -1004,26 +1084,37 @@ export them first (cargo xtask store export)",
             Command::Update => self.update(),
             Command::UpdateAnswer(number, apply) => self.update_answer(number, apply),
             Command::Rollback => self.rollback(),
-            // The runtime checks the staged bundle and answers with an ask
-            // or a `POLICY` line (#337, policy.md).
+            // The runtime of the person's tenant checks the staged bundle
+            // and answers with an ask or a `POLICY` line (#337, policy.md,
+            // #379).
             Command::Policy => {
-                if self.tell_runtime(&agents::Request::Policy) {
+                if self.tell_runtime(self.tenant, &agents::Request::Policy) {
                     self.say(&[b"policy: asked the runtime to check system/incoming/policy"]);
                 } else {
                     self.say(&[b"policy: the runtime is not answering; stop works"]);
                 }
             }
-            // The runtime's own from the kernel; each attempt's and group's
-            // from the runtime, which answers with numbers only (#119).
+            // Each runtime's own from the kernel; each attempt's and group's
+            // from its runtime, which answers with numbers only (#119).
             Command::Usage => {
-                if let Some(runtime) = self.runtime {
-                    let cpu = process_usage(runtime, Use::CpuMicros).unwrap_or(0) / 1000;
-                    let pages = process_usage(runtime, Use::Pages).unwrap_or(0);
-                    let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
-                    let (cpu, pages) = (decimal(cpu, &mut a), decimal(pages, &mut b));
-                    self.say(&[b"usage: runtime cpu ", cpu, b" ms, ", pages, b" pages"]);
+                let mut asked = false;
+                for t in 0..TENANTS as u8 {
+                    let r = *self.rt.get(t);
+                    if let Some(runtime) = r.process {
+                        let cpu = process_usage(runtime, Use::CpuMicros).unwrap_or(0) / 1000;
+                        let pages = process_usage(runtime, Use::Pages).unwrap_or(0);
+                        let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
+                        let (cpu, pages) = (decimal(cpu, &mut a), decimal(pages, &mut b));
+                        let label = runtime_label(t);
+                        self.say(&[
+                            b"usage: ", &label, b" cpu ", cpu, b" ms, ", pages, b" pages",
+                        ]);
+                    }
+                    if r.channel.is_some() || t == 0 {
+                        asked |= self.tell_runtime(t, &agents::Request::Usage);
+                    }
                 }
-                if !self.tell_runtime(&agents::Request::Usage) {
+                if !asked {
                     self.say(&[b"usage: the runtime is not answering; stop works"]);
                 }
             }
@@ -1076,6 +1167,7 @@ export them first (cargo xtask store export)",
         let n = join(detail, &mut d);
         self.record(audit::action::LOGOUT, None, &d[..n]);
         self.session.end();
+        self.tenant = 0;
         self.asks
             .iter_mut()
             .for_each(|a| (a.seen, a.next) = (false, 0));
@@ -1093,6 +1185,7 @@ export them first (cargo xtask store export)",
     #[allow(clippy::too_many_arguments)]
     fn ask(
         &mut self,
+        t: u8,
         number: u16,
         name: &[u8],
         task: u32,
@@ -1102,16 +1195,19 @@ export them first (cargo xtask store export)",
         wait_ms: u32,
     ) {
         let mut bytes = alloc::vec![0u8; length];
-        let copied = self.ask_buffer.as_ref().is_some_and(|b| {
+        let copied = self.ask_buffers[usize::from(t)].as_ref().is_some_and(|b| {
             b.len() >= length && {
                 b.read_bytes(0, &mut bytes);
                 b.write_bytes(0, &alloc::vec![0u8; length]);
                 true
             }
         });
-        let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
-        let n = decimal(u64::from(number), &mut a);
+        let mut b = [0u8; 20];
+        let n = &shown_number(t, number);
         let id = decimal(u64::from(task), &mut b);
+        let raw = name;
+        let shown_name = shown(t, raw);
+        let name = &shown_name[..];
         let parts = approval::parts(kind, &bytes).filter(|_| copied);
         let Some((head, _, _)) = parts else {
             self.say(&[
@@ -1123,35 +1219,31 @@ export them first (cargo xtask store export)",
                 id,
                 b" sent an ask that cannot be shown; refused",
             ]);
-            let _ = self.tell_runtime(&agents::Request::Answer {
-                number,
-                yes: false,
-                digest: None,
-            });
+            let _ = self.tell_runtime(
+                t,
+                &agents::Request::Answer {
+                    number,
+                    yes: false,
+                    digest: None,
+                },
+            );
             return;
         };
         // A policy load has a slot of its own, so agents' asks cannot fill
-        // them all and refuse it in the person's name (M6.6 review F5).
-        let slots = if kind == trust::Kind::Policy {
-            &mut self.open[POLICY_SLOT..]
-        } else {
-            &mut self.open[..POLICY_SLOT]
-        };
-        let Some(free) = slots.iter_mut().find(|n| **n == 0) else {
-            let _ = self.tell_runtime(&agents::Request::Answer {
-                number,
-                yes: false,
-                digest: None,
-            });
+        // them all and refuse it in the person's name (M6.6 review F5);
+        // each tenant's are its own (#379).
+        if !self.rt.open(t, number, kind == trust::Kind::Policy) {
+            let _ = self.tell_runtime(
+                t,
+                &agents::Request::Answer {
+                    number,
+                    yes: false,
+                    digest: None,
+                },
+            );
             return;
-        };
-        *free = number;
-        let owner = self
-            .agents
-            .iter()
-            .flatten()
-            .find(|g| &g.name[..g.len] == name)
-            .map(|g| g.owner);
+        }
+        let owner = self.rt.owner(t, raw);
         let what: &[u8] = match kind {
             trust::Kind::Send => b" wants to send to ",
             trust::Kind::Https => b" wants an HTTPS request on route ",
@@ -1189,6 +1281,7 @@ export them first (cargo xtask store export)",
         let header = alloc::vec::Vec::from(&line[..k]);
         let digest = approval::digest(&bytes);
         self.asks.push(Asked {
+            tenant: t,
             number,
             kind,
             bytes,
@@ -1202,30 +1295,23 @@ export them first (cargo xtask store export)",
             until: uptime().saturating_add(u64::from(wait_ms) * 1000),
             answered: false,
             task,
-            agent: Name::new(name),
+            agent: Name::new(raw),
         });
-        self.page(number, true);
+        self.page(t, number, true);
     }
 
     /// Ends each ask past its deadline (review F3), as the runtime does,
     /// whether or not its `RESOLVED` comes; how long until the next one.
     fn expire_asks(&mut self) -> u64 {
         let now = uptime();
-        let due: alloc::vec::Vec<u16> = (self.asks.iter())
+        let due: alloc::vec::Vec<(u8, u16)> = (self.asks.iter())
             .filter(|a| a.until <= now)
-            .map(|a| a.number)
+            .map(|a| (a.tenant, a.number))
             .collect();
-        for number in due {
-            self.asks.retain(|a| a.number != number);
-            for open in self.open.iter_mut().filter(|n| **n == number) {
-                *open = 0;
-            }
-            let mut a = [0u8; 20];
-            self.say(&[
-                b"ask #",
-                decimal(u64::from(number), &mut a),
-                b": no answer; refused",
-            ]);
+        for (t, number) in due {
+            self.asks.retain(|a| (a.tenant, a.number) != (t, number));
+            self.rt.close(t, number);
+            self.say(&[b"ask #", &shown_number(t, number), b": no answer; refused"]);
         }
         (self.asks.iter())
             .map(|a| a.until.saturating_sub(now).max(1))
@@ -1236,10 +1322,9 @@ export them first (cargo xtask store export)",
     /// Shows ask `number`'s next page (`more`), or its first (`show`),
     /// every line written by `trust` from its copy; after the last page,
     /// the hash line, which marks it seen by the person logged in.
-    fn page(&mut self, number: u16, first: bool) {
-        let mut a = [0u8; 20];
-        let n = decimal(u64::from(number), &mut a);
-        let Some(i) = self.asks.iter().position(|a| a.number == number) else {
+    fn page(&mut self, t: u8, number: u16, first: bool) {
+        let n = &shown_number(t, number);
+        let Some(i) = (self.asks.iter()).position(|a| a.tenant == t && a.number == number) else {
             return self.say(&[b"no ask #", n]);
         };
         let pages = approval::pages(self.asks[i].bytes.len());
@@ -1301,10 +1386,16 @@ export them first (cargo xtask store export)",
     /// `yes <n> <hash>` (#324): approved only by a person shown the hash
     /// line since their login, with its digits; the runtime gets the
     /// digest of the bytes shown, and checks it against its own copy.
-    fn approve(&mut self, number: u16, hash: [u8; 4]) {
-        let mut a = [0u8; 20];
-        let n = decimal(u64::from(number), &mut a);
-        let Some(ask) = self.asks.iter().find(|a| a.number == number) else {
+    fn approve(&mut self, t: u8, number: u16, hash: [u8; 4]) {
+        let n = &shown_number(t, number);
+        let this = |a: &&Asked| a.tenant == t && a.number == number;
+        // Only a person of the agent's tenant (#379).
+        if self.asks.iter().any(|a| this(&a))
+            && !self.of_tenant(t, audit::action::APPROVE, &[&b"ask #"[..], n].concat())
+        {
+            return;
+        }
+        let Some(ask) = self.asks.iter().find(this) else {
             return self.say(&[b"no ask #", n]);
         };
         // Approved and told to the runtime: one decision gives one use
@@ -1314,7 +1405,7 @@ export them first (cargo xtask store export)",
         }
         // A restarted `trust` cannot tell the runtime (review F9): it
         // gives the gateway nothing either.
-        if self.channel.is_none() {
+        if self.rt.get(t).channel.is_none() {
             return self.say(&[
                 b"ask #",
                 n,
@@ -1322,7 +1413,7 @@ export them first (cargo xtask store export)",
             ]);
         }
         let digest = ask.digest;
-        let (task, agent) = (ask.task, ask.agent);
+        let (task, agent) = (ask.task, Name::new(&shown(t, ask.agent.get())));
         let route = match ask.kind {
             trust::Kind::Https => {
                 approval::parts(ask.kind, &ask.bytes).map(|(r, _, _)| Name::new(r))
@@ -1380,7 +1471,7 @@ export them first (cargo xtask store export)",
         };
         let detail = approval::answer_detail(number, Some(&hex), agent.get(), of);
         let ok = audit::outcome::OK;
-        if let Some(ask) = self.asks.iter_mut().find(|a| a.number == number) {
+        if let Some(ask) = (self.asks.iter_mut()).find(|a| a.tenant == t && a.number == number) {
             ask.by.push(person);
         }
         if usize::from(needed) > before + 1 {
@@ -1395,8 +1486,8 @@ export them first (cargo xtask store export)",
         }
         // The gateway keeps the approval first (#325): without it the
         // request would be refused there, so nothing is approved.
-        if let Some(Err(code)) = route.map(|r| self.tell_gateway(r.get(), needed, digest)) {
-            self.forget_approver(number, &person);
+        if let Some(Err(code)) = route.map(|r| self.tell_gateway(t, r.get(), needed, digest)) {
+            self.forget_approver(t, number, &person);
             let mut c = [0u8; 20];
             return self.say(&[
                 b"ask #",
@@ -1406,35 +1497,37 @@ export them first (cargo xtask store export)",
                 b"); nothing approved",
             ]);
         }
-        if !self.tell_runtime(&agents::Request::Answer {
+        let answer = agents::Request::Answer {
             number,
             yes: true,
             digest: Some(digest),
-        }) {
-            self.forget_approver(number, &person);
+        };
+        if !self.tell_runtime(t, &answer) {
+            self.forget_approver(t, number, &person);
             return self.say(&[b"answer: the runtime is not answering; stop works"]);
         }
-        if let Some(ask) = self.asks.iter_mut().find(|a| a.number == number) {
+        if let Some(ask) = (self.asks.iter_mut()).find(|a| a.tenant == t && a.number == number) {
             ask.answered = true;
         }
         self.record_task(audit::action::APPROVE, None, ok, task, &detail);
-        self.close_policy(number);
+        self.close_policy(t, number);
     }
 
     /// Frees a policy load's slot once the runtime has its answer, which
     /// ends the load: its `RESOLVED` may be lost while `trust` is busy,
     /// and the next load must not find the slot taken (M6.6 review F5).
-    fn close_policy(&mut self, number: u16) {
-        let policy = |a: &Asked| a.number == number && a.kind == trust::Kind::Policy;
+    fn close_policy(&mut self, t: u8, number: u16) {
+        let policy =
+            |a: &Asked| a.tenant == t && a.number == number && a.kind == trust::Kind::Policy;
         if self.asks.iter().any(policy) {
             self.asks.retain(|a| !policy(a));
-            self.open[POLICY_SLOT] = 0;
+            self.rt.get_mut(t).open[POLICY_SLOT] = 0;
         }
     }
 
     /// Takes back a yes that did not reach the gateway or the runtime.
-    fn forget_approver(&mut self, number: u16, person: &Name) {
-        if let Some(ask) = self.asks.iter_mut().find(|a| a.number == number) {
+    fn forget_approver(&mut self, t: u8, number: u16, person: &Name) {
+        if let Some(ask) = (self.asks.iter_mut()).find(|a| a.tenant == t && a.number == number) {
             ask.by.retain(|b| b.get() != person.get());
         }
     }
@@ -1449,10 +1542,12 @@ export them first (cargo xtask store export)",
             .and_then(|f| people::read(f, name.get()).ok().flatten());
         let mut roles = [0u8; 264];
         let n = p.map_or(0, |p| roles_text(&p, &mut roles));
+        let mut d = [0u8; 20];
         self.say(&[
             name.get(),
             b" roles ",
             if n == 0 { b"none" } else { &roles[..n] },
+            tenant_text(p.map_or(0, |p| p.tenant), &mut d),
         ]);
     }
 
@@ -1473,11 +1568,13 @@ export them first (cargo xtask store export)",
                 .and_then(|f| people::read(f, &name).ok().flatten());
             let mut roles = [0u8; 264];
             let n = p.map_or(0, |p| roles_text(&p, &mut roles));
+            let mut d = [0u8; 20];
             self.say(&[
                 b"person ",
                 &name,
                 b" roles ",
                 if n == 0 { b"none" } else { &roles[..n] },
+                tenant_text(p.map_or(0, |p| p.tenant), &mut d),
             ]);
         }
     }
@@ -1506,10 +1603,13 @@ export them first (cargo xtask store export)",
             Ok(_) => {}
             Err(_) => return self.say(&[b"person add: the store is not answering"]),
         }
+        // Of the tenant of whoever adds them (#379); tenant 0's people
+        // move them with `person tenant`.
         self.prompt = Prompt::New {
             name: Name::new(name),
             roles: Some(Name64::new(roles)),
             first: None,
+            tenant: self.tenant,
         };
         self.say(&[b"new passphrase for ", name, b":"]);
     }
@@ -1521,9 +1621,15 @@ export them first (cargo xtask store export)",
         let Ok(Some(mut p)) = people::read(f, name) else {
             return self.say(&[b"person roles: no person ", name]);
         };
+        if !self.manages(p.tenant, b"person roles", name) {
+            return;
+        }
         if !p.set_roles(roles) {
             return self.say(&[b"person roles: roles are up to 8 names, comma-separated"]);
         }
+        let Some(f) = self.people.as_mut() else {
+            return self.say(&[b"person roles: the store is not answering"]);
+        };
         if people::write(f, &p).is_err() {
             return self.say(&[b"person roles: the store refused"]);
         }
@@ -1534,17 +1640,18 @@ export them first (cargo xtask store export)",
     }
 
     fn person_passphrase(&mut self, name: &[u8]) {
-        let exists = self
-            .people
-            .as_mut()
-            .is_some_and(|f| matches!(people::read(f, name), Ok(Some(_))));
-        if !exists {
+        let found = (self.people.as_mut()).and_then(|f| people::read(f, name).ok().flatten());
+        let Some(p) = found else {
             return self.say(&[b"person passphrase: no person ", name]);
+        };
+        if !self.manages(p.tenant, b"person passphrase", name) {
+            return;
         }
         self.prompt = Prompt::New {
             name: Name::new(name),
             roles: None,
             first: None,
+            tenant: p.tenant,
         };
         self.say(&[b"new passphrase for ", name, b":"]);
     }
@@ -1563,6 +1670,15 @@ export them first (cargo xtask store export)",
         let Some(f) = self.people.as_mut() else {
             return self.say(&[b"person remove: the store is not answering"]);
         };
+        // Another tenant's person stays (#379).
+        if let Ok(Some(p)) = people::read(f, name)
+            && !self.manages(p.tenant, b"person remove", name)
+        {
+            return;
+        }
+        let Some(f) = self.people.as_mut() else {
+            return self.say(&[b"person remove: the store is not answering"]);
+        };
         match people::remove(f, name) {
             Ok(Removed::Done) => {
                 let mut d = [0u8; 64];
@@ -1576,6 +1692,48 @@ export them first (cargo xtask store export)",
             Ok(Removed::NotFound) => self.say(&[b"person remove: no person ", name]),
             Ok(Removed::Last) => self.say(&[b"person remove: ", name, b" is the last person"]),
             Err(_) => self.say(&[b"person remove: the store refused"]),
+        }
+    }
+
+    /// Whether the person logged in may change a person of tenant
+    /// `tenant` (#379): if not, says so and records the refusal.
+    fn manages(&mut self, tenant: u8, word: &[u8], name: &[u8]) -> bool {
+        if tenancy::may_manage(self.tenant, tenant) {
+            return true;
+        }
+        self.say(&[word, b": ", name, b" is of another tenant"]);
+        let detail = [word, b" ", name, b" other tenant"].concat();
+        let detail = &detail[..detail.len().min(audit::MAX_DETAIL)];
+        self.record_as(
+            audit::action::IDENTITY,
+            None,
+            audit::outcome::REFUSED,
+            detail,
+        );
+        false
+    }
+
+    /// `person tenant <name> <t>` (#379): the tenant a person acts for,
+    /// set by tenant 0's people only ([`tenancy::may_type`]). An agent
+    /// they own in another tenant fails its next start (`OWNER`).
+    fn person_tenant(&mut self, name: &[u8], t: u8) {
+        let Some(f) = self.people.as_mut() else {
+            return self.say(&[b"person tenant: the store is not answering"]);
+        };
+        let Ok(Some(mut p)) = people::read(f, name) else {
+            return self.say(&[b"person tenant: no person ", name]);
+        };
+        p.tenant = t;
+        if people::write(f, &p).is_err() {
+            return self.say(&[b"person tenant: the store refused"]);
+        }
+        let mut d = [0u8; 20];
+        let tn = decimal(u64::from(t), &mut d);
+        let detail = [&b"person tenant "[..], name, b" ", tn].concat();
+        self.record(audit::action::IDENTITY, None, &detail);
+        self.say(&[b"person ", name, b" tenant ", tn]);
+        if self.session.person() == Some(name) {
+            self.tenant = t;
         }
     }
 
@@ -1599,6 +1757,8 @@ export them first (cargo xtask store export)",
                     people::check_with(found.as_ref(), line, |p, salt, n| self.hash(p, salt, n));
                 if checked {
                     self.session.start(name.get(), uptime());
+                    // Checked, so a record was found (#379).
+                    self.tenant = found.map_or(0, |p| p.tenant);
                     self.asks
                         .iter_mut()
                         .for_each(|a| (a.seen, a.next) = (false, 0));
@@ -1618,6 +1778,7 @@ export them first (cargo xtask store export)",
                 name,
                 roles,
                 first: None,
+                tenant,
             } => {
                 if !identity::valid_passphrase(line) {
                     return self
@@ -1627,6 +1788,7 @@ export them first (cargo xtask store export)",
                     name,
                     roles,
                     first: Some(Name64::new(line)),
+                    tenant,
                 };
                 self.say(&[b"again:"]);
             }
@@ -1634,20 +1796,22 @@ export them first (cargo xtask store export)",
                 name,
                 roles,
                 first: Some(mut first),
+                tenant,
             } => {
                 let same = first.get() == line;
                 first.wipe();
                 if !same {
                     return self.say(&[b"the passphrases differ; not changed"]);
                 }
-                self.set_passphrase(name.get(), roles.as_ref().map(Name64::get), line);
+                let roles = roles.as_ref().map(Name64::get);
+                self.set_passphrase(name.get(), roles, tenant, line);
             }
         }
     }
 
     /// Writes `name`'s record with a new passphrase: a new person when
     /// `roles` is given (`person add`), else the same roles.
-    fn set_passphrase(&mut self, name: &[u8], roles: Option<&[u8]>, passphrase: &[u8]) {
+    fn set_passphrase(&mut self, name: &[u8], roles: Option<&[u8]>, tenant: u8, passphrase: &[u8]) {
         if self.people.is_none() {
             return self.say(&[b"person: the store is not answering"]);
         }
@@ -1663,7 +1827,10 @@ export them first (cargo xtask store export)",
         };
         let (word, done): (&[u8], Result<bool, StoreFailed>) = match roles {
             Some(roles) => match Person::new(name, roles, salt, ITERATIONS, hash) {
-                Some(p) => (b"person add ", people::add(f, &p).map(|a| a == Added::Done)),
+                Some(mut p) => {
+                    p.tenant = tenant;
+                    (b"person add ", people::add(f, &p).map(|a| a == Added::Done))
+                }
                 None => (b"person add ", Ok(false)),
             },
             None => match people::read(f, name) {
@@ -1746,21 +1913,28 @@ export them first (cargo xtask store export)",
     /// from `init`, before any typed command, so `stop all` works at once.
     /// At boot the runtime does not run yet; it is registered when it
     /// starts (`RUNTIME` from `init`).
+    ///
+    /// Each tenant's in turn (#379); if `init` does not answer for one, it
+    /// is not asked for the rest, so a stop waits at most [`INIT_US`] here.
     fn ask_runtime(&mut self) {
-        let (Some(reply), mut out, mut msg) = (self.reply, [0u8; 8], [0u8; 8]) else {
+        let Some(reply) = self.reply else {
             return;
         };
-        let Some(n) = listing::encode(&listing::Request::Runtime, &mut msg) else {
-            return;
-        };
-        if let Ok(Received::Message { cap, len, .. }) =
-            call_timeout(REPORT, &msg[..n], reply, &mut out, INIT_US)
-        {
+        for tenant in 0..TENANTS as u8 {
+            let (mut out, mut msg) = ([0u8; 8], [0u8; 8]);
+            let Some(n) = listing::encode(&listing::Request::Runtime { tenant }, &mut msg) else {
+                return;
+            };
+            let Ok(Received::Message { cap, len, .. }) =
+                call_timeout(REPORT, &msg[..n], reply, &mut out, INIT_US)
+            else {
+                return;
+            };
             if out[..len.min(8)] == [status::OK] && cap != 0 && process_status(cap).is_ok() {
-                if let Some(old) = self.runtime.replace(cap) {
+                if let Some(old) = self.rt.get_mut(tenant).process.replace(cap) {
                     let _ = delete(old);
                 }
-                self.say(&[b"registered runtime"]);
+                self.say(&[b"registered ", &runtime_label(tenant)]);
             } else if cap != 0 {
                 let _ = delete(cap);
             }
@@ -2032,12 +2206,14 @@ export them first (cargo xtask store export)",
     fn services(&mut self, health: bool) {
         if health {
             self.services_page(true);
-            if let Some(runtime) = self.runtime {
-                self.agent_health(b"runtime", runtime);
-            }
-            let agents = self.agents;
-            for a in agents.iter().flatten() {
-                self.agent_health(&a.name[..a.len], a.process);
+            for t in 0..TENANTS as u8 {
+                let r = *self.rt.get(t);
+                if let Some(runtime) = r.process {
+                    self.agent_health(&runtime_label(t), runtime);
+                }
+                for a in r.agents.iter().flatten() {
+                    self.agent_health(&shown(t, a.name.get()), a.process);
+                }
             }
         } else {
             self.services_page(false);
@@ -2154,13 +2330,14 @@ export them first (cargo xtask store export)",
     /// A message on the endpoint; what the runtime's makes `trust` say is
     /// limited (#228).
     fn message(&mut self, msg: &[u8], cap: Handle, badge: u32) {
-        self.limited = badge == RUNTIME;
+        self.limited = runtime_tenant(badge).is_some();
         self.handle(msg, cap, badge);
         self.limited = false;
     }
 
     /// Keeps the capability only for a valid request from the badge
-    /// allowed to send it.
+    /// allowed to send it. A runtime's request reads and changes only its
+    /// own tenant's state, the tenant its badge names (#379).
     fn handle(&mut self, msg: &[u8], cap: Handle, badge: u32) {
         // `init`'s health check (M4.5): any answer counts.
         if badge == INIT && cap != 0 && msg == [trust::VERSION, pharos_proto::op::INFO] {
@@ -2169,29 +2346,26 @@ export them first (cargo xtask store export)",
             return;
         }
         let valid = cap != 0 && process_status(cap).is_ok();
+        // The runtime's tenant, if a runtime sent it; `t` is used only
+        // then.
+        let runtime = runtime_tenant(badge);
+        let t = runtime.unwrap_or(0);
+        let runtime = runtime.is_some();
         match parse(msg) {
             // A runtime sends this once at start, before any request: what
             // an earlier one left open can no longer be answered, and its
             // numbers start again at 1 (#206).
-            Ok(Request::Channel) if badge == RUNTIME && cap != 0 && !valid => {
-                if let Some(old) = self.channel.replace(cap) {
+            Ok(Request::Channel) if runtime && cap != 0 && !valid => {
+                let (old, closed) = self.rt.channel(t, cap);
+                if let Some(old) = old {
                     let _ = delete(old);
                 }
-                for i in 0..self.open.len() {
-                    let number = core::mem::take(&mut self.open[i]);
-                    if number == 0 {
-                        continue;
-                    }
-                    let asked = self.asks.iter().any(|a| a.number == number);
+                for number in closed {
+                    let asked = (self.asks.iter()).any(|a| a.tenant == t && a.number == number);
                     let label: &[u8] = if asked { b"ask #" } else { b"approve #" };
-                    let mut a = [0u8; 20];
-                    self.say(&[
-                        label,
-                        decimal(u64::from(number), &mut a),
-                        b": the runtime ended",
-                    ]);
+                    self.say(&[label, &shown_number(t, number), b": the runtime ended"]);
                 }
-                self.asks.clear();
+                self.asks.retain(|a| a.tenant != t);
             }
             Ok(Request::Approve {
                 number,
@@ -2199,15 +2373,14 @@ export them first (cargo xtask store export)",
                 task,
                 permission,
                 for_ms,
-            }) if badge == RUNTIME && number != 0 => {
-                if let Some(free) = self.open[..POLICY_SLOT].iter_mut().find(|n| **n == 0) {
-                    *free = number;
-                }
-                let (mut a, mut b, mut c) = ([0u8; 20], [0u8; 20], [0u8; 20]);
-                let n = decimal(u64::from(number), &mut a);
+            }) if runtime && number != 0 => {
+                self.rt.open(t, number, false);
+                let (mut b, mut c) = ([0u8; 20], [0u8; 20]);
+                let n = &shown_number(t, number);
+                let name = &shown(t, name);
                 let id = decimal(u64::from(task), &mut b);
-                let mut t = [0u8; pharos_proto::permission::TEXT];
-                let p = permission.text(&mut t);
+                let mut text = [0u8; pharos_proto::permission::TEXT];
+                let p = permission.text(&mut text);
                 let mut how = [0u8; 40];
                 let how: &[u8] = if for_ms == 0 {
                     b"for this task"
@@ -2241,11 +2414,11 @@ export them first (cargo xtask store export)",
                 }
             }
             // What came of `policy` (#337): printable, checked by the codec.
-            Ok(Request::Policy { line }) if badge == RUNTIME => {
+            Ok(Request::Policy { line }) if runtime => {
                 if cap != 0 {
                     let _ = delete(cap);
                 }
-                self.say(&[b"policy: ", line]);
+                self.say(&[b"policy", &tenant_note(t), b": ", line]);
             }
             Ok(Request::Ask {
                 number,
@@ -2255,25 +2428,24 @@ export them first (cargo xtask store export)",
                 approvers,
                 length,
                 wait_ms,
-            }) if badge == RUNTIME && number != 0 => {
+            }) if runtime && number != 0 => {
                 if cap != 0 {
                     let _ = delete(cap);
                 }
                 let len = usize::from(length);
-                self.ask(number, name, task, kind, approvers, len, wait_ms);
+                self.ask(t, number, name, task, kind, approvers, len, wait_ms);
             }
             // Only for an approval it showed and has open (#193): any other
             // number would put a line on the trusted console the runtime made up.
+            // Its own tenant's only (#379).
             Ok(Request::Resolved { number, resolution })
-                if badge == RUNTIME && number != 0 && self.open.contains(&number) =>
+                if runtime && self.rt.is_open(t, number) =>
             {
-                for open in self.open.iter_mut().filter(|n| **n == number) {
-                    *open = 0;
-                }
-                let asked = self.asks.iter().any(|a| a.number == number);
-                self.asks.retain(|a| a.number != number);
-                let mut a = [0u8; 20];
-                let n = decimal(u64::from(number), &mut a);
+                self.rt.close(t, number);
+                let this = |a: &Asked| a.tenant == t && a.number == number;
+                let asked = self.asks.iter().any(this);
+                self.asks.retain(|a| !this(a));
+                let n = &shown_number(t, number);
                 let what: &[u8] = match resolution {
                     trust::Resolution::Granted if asked => b"approved",
                     trust::Resolution::Granted => b"granted",
@@ -2291,9 +2463,10 @@ export them first (cargo xtask store export)",
                 outcome,
                 name,
                 permission,
-            }) if badge == RUNTIME => {
-                let mut t = [0u8; pharos_proto::permission::TEXT];
-                let p = permission.text(&mut t);
+            }) if runtime => {
+                let mut text = [0u8; pharos_proto::permission::TEXT];
+                let p = permission.text(&mut text);
+                let name = &shown(t, name);
                 match outcome {
                     Outcome::Revoked => self.say(&[b"revoked ", p, b" from ", name]),
                     Outcome::NotHeld => self.say(&[name, b" does not hold ", p]),
@@ -2303,14 +2476,14 @@ export them first (cargo xtask store export)",
                     let _ = delete(cap);
                 }
             }
-            Ok(Request::Used { name, task, used }) if badge == RUNTIME => {
+            Ok(Request::Used { name, task, used }) if runtime => {
                 let mut d = [[0u8; 20]; 7];
-                let [t, c, p, k, s, b, r] = &mut d;
+                let [i, c, p, k, s, b, r] = &mut d;
                 self.say(&[
                     b"usage: ",
-                    name,
+                    &shown(t, name),
                     b" task ",
-                    decimal(u64::from(task), t),
+                    decimal(u64::from(task), i),
                     b": cpu ",
                     decimal(u64::from(used.cpu_ms), c),
                     b" ms, ",
@@ -2335,12 +2508,12 @@ export them first (cargo xtask store export)",
                 pages,
                 tokens,
                 bytes,
-            }) if badge == RUNTIME => {
+            }) if runtime => {
                 let mut d = [[0u8; 20]; 4];
                 let [a, p, k, b] = &mut d;
                 self.say(&[
                     b"usage: group ",
-                    name,
+                    &shown(t, name),
                     b": ",
                     decimal(u64::from(running), a),
                     b" running, ",
@@ -2372,11 +2545,11 @@ export them first (cargo xtask store export)",
                     let _ = delete(cap);
                 }
             }
-            Ok(Request::Runtime) if badge == INIT && valid => {
-                if let Some(old) = self.runtime.replace(cap) {
+            Ok(Request::Runtime { tenant }) if badge == INIT && valid => {
+                if let Some(old) = self.rt.get_mut(tenant).process.replace(cap) {
                     let _ = delete(old);
                 }
-                self.say(&[b"registered runtime"]);
+                self.say(&[b"registered ", &runtime_label(tenant)]);
             }
             // A guest agent's has no process (#298).
             Ok(Request::Register {
@@ -2386,28 +2559,28 @@ export them first (cargo xtask store export)",
                 task,
                 attempt,
                 owner,
-            }) if badge == RUNTIME && (valid || cap == 0) => {
-                let mut a = Agent {
+            }) if runtime && (valid || cap == 0) => {
+                let a = Agent {
                     owner: Name::new(owner),
-                    name: [0; MAX_NAME],
-                    len: name.len(),
-                    group: [0; MAX_NAME],
-                    group_len: group.len(),
+                    name: Name::new(name),
+                    group: Name::new(group),
                     process: cap,
                     task,
                     attempt,
                 };
-                a.name[..name.len()].copy_from_slice(name);
-                a.group[..group.len()].copy_from_slice(group);
-                if let Some(old) = self.agents[usize::from(slot)].replace(a) {
+                if let Some(old) = self.rt.register(t, slot, a) {
                     let _ = delete(old.process);
                 }
-                self.say(&[b"registered ", name]);
+                self.say(&[b"registered ", &shown(t, name)]);
             }
             // Answered on the reply capability the runtime's `call` passed
             // (#326): `WRITE` on the ask buffer, which it writes next.
-            Ok(Request::Buffer) if badge == RUNTIME && cap != 0 => {
-                if let Some(memory) = self.ask_buffer.as_ref().and_then(|b| mem_share(b).ok()) {
+            Ok(Request::Buffer) if runtime && cap != 0 => {
+                let buffer = &mut self.ask_buffers[usize::from(t)];
+                if buffer.is_none() {
+                    *buffer = mem_map(trust::MAX_PAYLOAD as u64).ok();
+                }
+                if let Some(memory) = buffer.as_ref().and_then(|b| mem_share(b).ok()) {
                     let _ = try_send_cap(cap, &[status::OK], memory, READ | WRITE, 0);
                     let _ = delete(memory);
                 } else {
@@ -2416,11 +2589,11 @@ export them first (cargo xtask store export)",
                 let _ = delete(cap);
             }
             // The one request answered (#311): on the reply capability the
-            // runtime's `call` passed. `BUSY` if no one could be checked.
-            Ok(Request::Owner { name }) if badge == RUNTIME && cap != 0 => {
+            // runtime's `call` passed. `BUSY` if no one could be checked;
+            // `NO_ACCESS` for a person of another tenant (#379).
+            Ok(Request::Owner { name }) if runtime && cap != 0 => {
                 let answer = match self.people.as_mut().map(|f| people::read(f, name)) {
-                    Some(Ok(Some(_))) => status::OK,
-                    Some(Ok(None)) => status::NOT_FOUND,
+                    Some(Ok(found)) => tenancy::owner_status(found.as_ref(), t),
                     _ => status::BUSY,
                 };
                 let _ = try_send(cap, &[answer]);
@@ -2437,11 +2610,8 @@ export them first (cargo xtask store export)",
                 slot,
                 task,
                 attempt,
-            }) if badge == RUNTIME => {
-                let entry = &mut self.agents[usize::from(slot)];
-                if entry.is_some_and(|a| a.process == 0 && a.task == task && a.attempt == attempt) {
-                    *entry = None;
-                }
+            }) if runtime => {
+                self.rt.ended(t, slot, task, attempt);
                 if cap != 0 {
                     let _ = delete(cap);
                 }
@@ -2608,20 +2778,18 @@ fn main(arg: u64) -> u64 {
     };
     let mut t = Trust {
         console,
-        runtime: None,
-        channel: None,
-        open: [0; 5],
+        rt: Runtimes::new(),
         asks: alloc::vec::Vec::new(),
-        ask_buffer: mem_map(trust::MAX_PAYLOAD as u64).ok(),
+        ask_buffers: [mem_map(trust::MAX_PAYLOAD as u64).ok(), None, None, None],
         not_theirs: alloc::vec::Vec::new(),
         reply: endpoint_create().ok(),
-        agents: [None; SLOTS as usize],
         owners: alloc::vec::Vec::new(),
         limit: Limit::new(),
         limited: false,
         people: None,
         // Argument: the idle limit in seconds, 0 for 15 minutes (#313).
         session: Session::with_idle(arg),
+        tenant: 0,
         prompt: Prompt::None,
         deferred: Default::default(),
     };
@@ -2785,6 +2953,35 @@ fn roles_text(p: &Person, out: &mut [u8; 264]) -> usize {
         n += r.len();
     }
     n
+}
+
+/// How the console names tenant `t`'s runtime: `runtime` for tenant 0, as
+/// before, `runtime <t>` for the others (#379).
+fn runtime_label(t: u8) -> alloc::vec::Vec<u8> {
+    if t == 0 {
+        return b"runtime".to_vec();
+    }
+    alloc::vec![b'r', b'u', b'n', b't', b'i', b'm', b'e', b' ', b'0' + t]
+}
+
+/// ` (tenant <t>)` after a line of tenant 1 to 3's runtime; nothing for
+/// tenant 0's (#379).
+fn tenant_note(t: u8) -> alloc::vec::Vec<u8> {
+    if t == 0 {
+        return alloc::vec::Vec::new();
+    }
+    [&b" (tenant "[..], &[b'0' + t], b")"].concat()
+}
+
+/// ` tenant <t>` after a person of tenant 1 to 3; nothing for tenant 0's
+/// (#379).
+fn tenant_text(t: u8, out: &mut [u8; 20]) -> &[u8] {
+    if t == 0 {
+        return b"";
+    }
+    out[..8].copy_from_slice(b" tenant ");
+    out[8] = b'0' + t;
+    &out[..9]
 }
 
 /// `bytes` in lowercase hex.

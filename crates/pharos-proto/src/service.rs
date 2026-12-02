@@ -52,6 +52,8 @@
 //!   capability (`STOP`, `WAIT`), so a restarted `trust` holds the
 //!   emergency stop before it reads the console; `[NOT_FOUND]` if the
 //!   runtime does not run (at boot it registers when it starts).
+//!   `[version, op, tenant]` asks for tenant 1 to 3's runtime the same way
+//!   (#379, tenants.md).
 //!
 //! Names are `init`'s table names ([`crate::trust::valid_name`]), never
 //! text from a service.
@@ -192,7 +194,10 @@ pub enum Request<'a> {
         apply: bool,
     },
     Rollback,
-    Runtime,
+    /// A tenant's runtime, 0 to 3 (#379).
+    Runtime {
+        tenant: u8,
+    },
     Config,
     /// A table name ([`valid_name`]).
     Manage {
@@ -212,7 +217,8 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
             apply: *apply == 1,
         }),
         (op::ROLLBACK, []) => Ok(Request::Rollback),
-        (op::RUNTIME, []) => Ok(Request::Runtime),
+        (op::RUNTIME, []) => Ok(Request::Runtime { tenant: 0 }),
+        (op::RUNTIME, [t @ 1..=3]) => Ok(Request::Runtime { tenant: *t }),
         (op::CONFIG, []) => Ok(Request::Config),
         (o @ (op::START | op::STOP | op::RESTART), [len, name @ ..])
             if usize::from(*len) == name.len() && valid_name(name) =>
@@ -241,7 +247,9 @@ pub fn encode(req: &Request, out: &mut [u8]) -> Option<usize> {
             w.bytes(&[u8::from(apply)])?
         }
         Request::Rollback => w.bytes(&[VERSION, op::ROLLBACK])?,
-        Request::Runtime => w.bytes(&[VERSION, op::RUNTIME])?,
+        Request::Runtime { tenant: 0 } => w.bytes(&[VERSION, op::RUNTIME])?,
+        Request::Runtime { tenant: t @ 1..=3 } => w.bytes(&[VERSION, op::RUNTIME, t])?,
+        Request::Runtime { .. } => return None,
         Request::Config => w.bytes(&[VERSION, op::CONFIG])?,
         Request::Manage { action, name } => {
             if !valid_name(name) {
@@ -608,7 +616,9 @@ mod tests {
             Request::Next { mode: 2 },
             Request::Update,
             Request::Rollback,
-            Request::Runtime,
+            Request::Runtime { tenant: 0 },
+            Request::Runtime { tenant: 1 },
+            Request::Runtime { tenant: 3 },
             Request::Answer {
                 number: 1,
                 apply: true,
@@ -623,6 +633,11 @@ mod tests {
             assert_eq!(parse(&buf[..n]), Ok(req));
         }
         assert_eq!(parse(&[VERSION, op::SYSTEM, 0]), Err(Refused::Bad));
+        // A tenant past 3, or tenant 0 spelled with a byte (#379).
+        for t in [0, 4, 255] {
+            assert_eq!(parse(&[VERSION, op::RUNTIME, t]), Err(Refused::Bad), "{t}");
+        }
+        assert_eq!(encode(&Request::Runtime { tenant: 4 }, &mut [0; 8]), None);
         for mode in [0, 3, 255] {
             assert_eq!(
                 parse(&[VERSION, op::NEXT, mode]),

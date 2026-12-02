@@ -785,7 +785,7 @@ Rules for every planned milestone below: nothing moves into the kernel (each com
 
 ### M6.10 — Scale, isolation, and performance
 
-- **Objective and scope:** One runtime per tenant, so a compromised runtime reaches only its own cell; more than 4 concurrent agents; inter-agent messages that survive a runtime restart; a written latency and throughput budget for the broker, met on the reference platform; SMP decided (adopt or defer, with reasons). Absorbs M5.3 (boot time, memory use, stability). **Status: Current** (since 2026-12-01): D-042 accepted (#376); the [design](../architecture/tenants.md) accepted (#377); the tenant table, per-tenant runtime entries, and their `check` rules (#378); the rest #379–#386.
+- **Objective and scope:** One runtime per tenant, so a compromised runtime reaches only its own cell; more than 4 concurrent agents; inter-agent messages that survive a runtime restart; a written latency and throughput budget for the broker, met on the reference platform; SMP decided (adopt or defer, with reasons). Absorbs M5.3 (boot time, memory use, stability). **Status: Current** (since 2026-12-01): D-042 accepted (#376); the [design](../architecture/tenants.md) accepted (#377); the tenant table, per-tenant runtime entries, and their `check` rules (#378); `trust` serving every tenant's runtime, people's tenants, and `stop tenant` (#379); the rest #380–#386.
 - **Deliverables:** Per-tenant runtimes; durable channels; the performance budget and benchmark tracking; the SMP decision in D-042.
 - **Prerequisites:** D-042 accepted; M6.5, M6.9.
 - **Acceptance criteria:** Test kernel `tenants`: a hostile runtime in one tenant reaches nothing of another's; the budget met; regressions beyond thresholds fail benchmark tracking.

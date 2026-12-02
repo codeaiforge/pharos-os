@@ -3,7 +3,9 @@
 //!
 //! Messages carry a process capability (`STOP` and `WAIT`) and nothing
 //! else is asked of the service:
-//! - `RUNTIME` `[version, op]`, from `init` only: the agent runtime;
+//! - `RUNTIME` `[version, op]`, from `init` only: the agent runtime, of
+//!   tenant 0; `[version, op, tenant]` for tenant 1 to 3's (#379,
+//!   tenants.md);
 //! - `REGISTER` `[version, op, slot, name length, name, group length,
 //!   group, task (4), attempt, owner length, owner]`, from the runtime
 //!   only: an agent and its policy entry's group (empty for none; #136),
@@ -46,7 +48,9 @@
 //! - `OWNER` `[version, op, name length, name]` (#311, identity.md): is
 //!   `name` a current person? Sent with `call`, the one request `trust`
 //!   answers: one byte, [`crate::status::OK`], [`crate::status::NOT_FOUND`],
-//!   or [`crate::status::BUSY`] when it cannot read its people. `trust`
+//!   [`crate::status::NO_ACCESS`] for a person of another tenant than the
+//!   runtime's (#379), or [`crate::status::BUSY`] when it cannot read its
+//!   people. `trust`
 //!   then refuses `person remove` of each owner it was asked about.
 //!
 //! And from `init` only:
@@ -58,7 +62,9 @@
 //!   0 when it was never offered), with the image running and its version;
 //!   `trust` writes the prompt from these fields.
 //!
-//! The badge says who sends: [`INIT`] or [`RUNTIME`]. Except to `OWNER`
+//! The badge says who sends: [`INIT`] or a runtime, one badge per tenant
+//! ([`RUNTIMES`], #379), which names the tenant whose state the request
+//! reads and changes. Except to `OWNER`
 //! and `BUFFER`, there is no reply:
 //! the sender's blocking `send` returns once the service has the message,
 //! and the service never refuses a valid one (it replaces a slot's entry).
@@ -394,8 +400,20 @@ pub enum Outcome {
 /// re-badged. (A process cannot badge its own copy: sending it to itself
 /// would block.)
 pub const INIT: u32 = 0;
-/// The badge the agent runtime sends with.
+/// The badge tenant 0's agent runtime sends with.
 pub const RUNTIME: u32 = 2;
+/// Most tenants, each with one runtime (tenants.md; `pharos_services`'
+/// `MAX_TENANTS`).
+pub const TENANTS: usize = 4;
+/// The badge each tenant's runtime sends with, by tenant (#379;
+/// `pharos_services::TENANT_BADGES`' `trust`).
+pub const RUNTIMES: [u32; TENANTS] = [RUNTIME, 3, 4, 5];
+
+/// The tenant whose runtime sends with `badge`, or `None` for any other
+/// sender (#379, tenants.md: `trust::runtime_tenant(badge)`).
+pub fn runtime_tenant(badge: u32) -> Option<u8> {
+    RUNTIMES.iter().position(|b| *b == badge).map(|t| t as u8)
+}
 /// Agent slots (the runtime's, agents.md).
 pub const SLOTS: u8 = 16;
 /// Longest agent name.
@@ -412,6 +430,7 @@ pub fn is_stop(c: &Command<'_>) -> bool {
         Command::StopAll
             | Command::Stop(_)
             | Command::StopGroup(_)
+            | Command::StopTenant(_)
             | Command::Manage(Action::Stop, _)
     )
 }
@@ -433,7 +452,8 @@ pub enum WhileBusy {
 }
 
 /// [`WhileBusy`] for `msg`, sent with `badge`, with a reply capability if
-/// `reply`; `ask_kept` if an `ASK` is among the messages kept.
+/// `reply`; `ask_kept` if an `ASK` from the same runtime is among the
+/// messages kept.
 pub fn while_busy(msg: &[u8], badge: u32, reply: bool, ask_kept: bool) -> WhileBusy {
     if !reply {
         return WhileBusy::Keep;
@@ -441,10 +461,11 @@ pub fn while_busy(msg: &[u8], badge: u32, reply: bool, ask_kept: bool) -> WhileB
     if badge == INIT && msg == [VERSION, crate::op::INFO] {
         return WhileBusy::Answer;
     }
+    let runtime = runtime_tenant(badge).is_some();
     match parse(msg) {
-        Ok(Request::Owner { .. }) if badge == RUNTIME => WhileBusy::Answer,
-        Ok(Request::Buffer) if badge == RUNTIME && ask_kept => WhileBusy::Refuse,
-        Ok(Request::Buffer) if badge == RUNTIME => WhileBusy::Answer,
+        Ok(Request::Owner { .. }) if runtime => WhileBusy::Answer,
+        Ok(Request::Buffer) if runtime && ask_kept => WhileBusy::Refuse,
+        Ok(Request::Buffer) if runtime => WhileBusy::Answer,
         _ => WhileBusy::Keep,
     }
 }
@@ -467,7 +488,10 @@ pub const fn valid_name(name: &[u8]) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request<'a> {
-    Runtime,
+    /// A tenant's runtime (0 to 3, #379).
+    Runtime {
+        tenant: u8,
+    },
     Register {
         slot: u8,
         name: &'a [u8],
@@ -586,7 +610,12 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
     let (code, body) = split(msg, VERSION)?;
     let mut r = Reader::new(body);
     let req = match code {
-        op::RUNTIME => Some(Request::Runtime),
+        // Tenant 0's carries no byte, as before #379; a byte of 0 is not
+        // another way to say it.
+        op::RUNTIME if r.is_empty() => Some(Request::Runtime { tenant: 0 }),
+        op::RUNTIME => (r.u8())
+            .filter(|t| (1..TENANTS).contains(&usize::from(*t)))
+            .map(|tenant| Request::Runtime { tenant }),
         op::REGISTER => (|| {
             let slot = r.u8().filter(|s| *s < SLOTS)?;
             let len = usize::from(r.u8()?);
@@ -760,7 +789,11 @@ fn policy_line(line: &[u8]) -> bool {
 pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
     let mut w = Writer::new(out);
     match *req {
-        Request::Runtime => w.bytes(&[VERSION, op::RUNTIME])?,
+        Request::Runtime { tenant: 0 } => w.bytes(&[VERSION, op::RUNTIME])?,
+        Request::Runtime { tenant } if usize::from(tenant) < TENANTS => {
+            w.bytes(&[VERSION, op::RUNTIME, tenant])?
+        }
+        Request::Runtime { .. } => return None,
         Request::Register {
             slot,
             name,
@@ -943,32 +976,63 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
     Some(w.len())
 }
 
+/// An approval request's number as typed (#379): `<n>` for tenant 0's
+/// runtime, `<t>/<n>` for tenant `t`'s, since each runtime numbers its own
+/// from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Num {
+    pub tenant: u8,
+    pub number: u16,
+}
+
+impl Num {
+    /// Tenant 0's request `number`.
+    pub const fn of(number: u16) -> Self {
+        Self { tenant: 0, number }
+    }
+}
+
+/// An agent or group as typed (#379): `<name>`, in whichever tenant has
+/// it, or `<t>/<name>`, tenant `t`'s only. `None` if it is neither.
+pub fn agent_ref(text: &[u8]) -> Option<(Option<u8>, &[u8])> {
+    match text {
+        [t @ b'0'..=b'9', b'/', name @ ..] if usize::from(t - b'0') < TENANTS => {
+            valid_name(name).then_some((Some(t - b'0'), name))
+        }
+        name => valid_name(name).then_some((None, name)),
+    }
+}
+
 /// A command typed on the trusted path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command<'a> {
     /// `list`: the registered agents and whether each runs.
     List,
-    /// `stop <agent>`.
+    /// `stop <agent>`, the agent as [`agent_ref`] reads it.
     Stop(&'a [u8]),
-    /// `stop all`: the runtime, so every agent (the emergency stop).
+    /// `stop all`: every runtime, so every agent (the emergency stop).
     StopAll,
-    /// `stop group <name>`: every agent registered in that group (#136).
+    /// `stop group <name>`: every agent registered in that group (#136),
+    /// the group as [`agent_ref`] reads it.
     StopGroup(&'a [u8]),
+    /// `stop tenant <t>`: tenant `t`'s runtime and its agents (#379).
+    StopTenant(u8),
     /// `start <service>`, `restart <service>`, and `stop service
     /// <service>` (#170): `init`'s table names.
     Manage(Action, &'a [u8]),
-    /// `revoke <agent> <permission>` (#105).
+    /// `revoke <agent> <permission>` (#105), the agent as [`agent_ref`]
+    /// reads it.
     Revoke(&'a [u8], Permission),
     /// `yes <n>` or `no <n>`: the answer to approval request `n` (#106).
-    Answer(u16, bool),
+    Answer(Num, bool),
     /// `yes <n> <hash>`: approves ask `n` (#324, approval.md); `hash` is
     /// the first 8 hexadecimal digits of the SHA-256 of its bytes, as 4
     /// bytes, from the line after its last page.
-    Approve(u16, [u8; 4]),
+    Approve(Num, [u8; 4]),
     /// `more <n>`: the next page of ask `n` (#324).
-    More(u16),
+    More(Num),
     /// `show <n>`: ask `n` again from its first page (#324).
-    Show(u16),
+    Show(Num),
     /// `audit`: the audit trail's boot, record count, and chain head (#107).
     Audit,
     /// `audit rotate <code>`: free the earlier streams once exported
@@ -1021,6 +1085,8 @@ pub enum Command<'a> {
     PersonRoles(&'a [u8], &'a [u8]),
     PersonPassphrase(&'a [u8]),
     PersonRemove(&'a [u8]),
+    /// `person tenant <name> <t>` (#379): the tenant a person acts for.
+    PersonTenant(&'a [u8], u8),
     /// Anything else: the service answers with the commands it knows.
     Help,
 }
@@ -1065,12 +1131,15 @@ pub fn command(line: &[u8]) -> Command<'_> {
             return Command::PersonPassphrase(name);
         }
         [b"person", b"remove", name] if valid_name(name) => return Command::PersonRemove(name),
+        [b"person", b"tenant", name, t] if valid_name(name) => {
+            return tenant_number(t).map_or(Command::Help, |t| Command::PersonTenant(name, t));
+        }
         [b"person", ..] => return Command::Help,
         _ => {}
     }
     if let [b"revoke", name, rest @ ..] = &all[..count] {
         return match Permission::parse(rest) {
-            Some(p) if valid_name(name) => Command::Revoke(name, p),
+            Some(p) if agent_ref(name).is_some() => Command::Revoke(name, p),
             _ => Command::Help,
         };
     }
@@ -1102,6 +1171,9 @@ pub fn command(line: &[u8]) -> Command<'_> {
             None => Command::Help,
         },
         (Some(b"stop"), Some(b"all"), None) => Command::StopAll,
+        (Some(b"stop"), Some(b"tenant"), Some(t)) if words.next().is_none() => {
+            tenant_number(t).map_or(Command::Help, Command::StopTenant)
+        }
         (Some(b"stop"), Some(b"service"), Some(name))
             if valid_name(name) && words.next().is_none() =>
         {
@@ -1114,27 +1186,46 @@ pub fn command(line: &[u8]) -> Command<'_> {
             Command::Manage(Action::Restart, name)
         }
         (Some(b"stop"), Some(b"group"), Some(name))
-            if valid_name(name) && words.next().is_none() =>
+            if agent_ref(name).is_some() && words.next().is_none() =>
         {
             Command::StopGroup(name)
         }
-        (Some(b"stop"), Some(name), None) if valid_name(name) => Command::Stop(name),
-        (Some(word @ (b"yes" | b"no")), Some(n), None) => match request_number(n) {
+        (Some(b"stop"), Some(name), None) if agent_ref(name).is_some() => Command::Stop(name),
+        (Some(word @ (b"yes" | b"no")), Some(n), None) => match request_ref(n) {
             Some(n) => Command::Answer(n, word == b"yes"),
             None => Command::Help,
         },
         (Some(b"yes"), Some(n), Some(hash)) if words.next().is_none() => {
-            match (request_number(n), hex_bytes::<4>(hash)) {
+            match (request_ref(n), hex_bytes::<4>(hash)) {
                 (Some(n), Some(hash)) => Command::Approve(n, hash),
                 _ => Command::Help,
             }
         }
-        (Some(word @ (b"more" | b"show")), Some(n), None) => match request_number(n) {
+        (Some(word @ (b"more" | b"show")), Some(n), None) => match request_ref(n) {
             Some(n) if word == b"more" => Command::More(n),
             Some(n) => Command::Show(n),
             None => Command::Help,
         },
         _ => Command::Help,
+    }
+}
+
+/// An approval request's number as typed: `<n>` or `<t>/<n>` ([`Num`]).
+fn request_ref(v: &[u8]) -> Option<Num> {
+    match v {
+        [t @ b'0'..=b'9', b'/', n @ ..] if usize::from(t - b'0') < TENANTS => Some(Num {
+            tenant: t - b'0',
+            number: request_number(n)?,
+        }),
+        n => request_number(n).map(Num::of),
+    }
+}
+
+/// A tenant's index: one digit, 0 to 3.
+fn tenant_number(v: &[u8]) -> Option<u8> {
+    match v {
+        [t @ b'0'..=b'9'] if usize::from(t - b'0') < TENANTS => Some(t - b'0'),
+        _ => None,
     }
 }
 
@@ -1276,7 +1367,9 @@ mod tests {
     fn requests_round_trip() {
         let long = [b'a'; MAX_NAME];
         for req in [
-            Request::Runtime,
+            // Tenant 1 to 3's, cut by its byte, is tenant 0's: each is
+            // tested in `each_tenant_s_runtime_has_its_badge_and_registration`.
+            Request::Runtime { tenant: 0 },
             Request::Register {
                 slot: 0,
                 name: b"summarize",
@@ -1757,11 +1850,11 @@ mod tests {
         assert_eq!(command(b"  list "), Command::List);
         assert_eq!(
             command(b"yes 3 ada84318"),
-            Command::Approve(3, [0xad, 0xa8, 0x43, 0x18])
+            Command::Approve(Num::of(3), [0xad, 0xa8, 0x43, 0x18])
         );
         assert_eq!(
             command(b"yes 3 ADA84318"),
-            Command::Approve(3, [0xad, 0xa8, 0x43, 0x18])
+            Command::Approve(Num::of(3), [0xad, 0xa8, 0x43, 0x18])
         );
         for bad in [
             &b"yes 3 ada8431"[..],
@@ -1776,8 +1869,8 @@ mod tests {
         ] {
             assert_eq!(command(bad), Command::Help, "{bad:?}");
         }
-        assert_eq!(command(b"more 3"), Command::More(3));
-        assert_eq!(command(b"show 65535"), Command::Show(65_535));
+        assert_eq!(command(b"more 3"), Command::More(Num::of(3)));
+        assert_eq!(command(b"show 65535"), Command::Show(Num::of(65_535)));
         assert_eq!(command(b"stop all"), Command::StopAll);
         assert_eq!(command(b"stop\tworker-1"), Command::Stop(b"worker-1"));
         assert_eq!(command(b"stop group crew"), Command::StopGroup(b"crew"));
@@ -1816,7 +1909,7 @@ mod tests {
             assert_eq!(command(bad), Command::Help, "{bad:?}");
         }
         assert_eq!(command(b"stop group a;b"), Command::Help);
-        assert_eq!(command(b"yes 3"), Command::Answer(3, true));
+        assert_eq!(command(b"yes 3"), Command::Answer(Num::of(3), true));
         assert_eq!(command(b"audit"), Command::Audit);
         assert_eq!(
             command(b"audit rotate 0123456789abcDEF"),
@@ -1863,7 +1956,10 @@ mod tests {
         }
         assert_eq!(command(b"stop safe"), Command::Stop(b"safe"));
         assert_eq!(command(b"audit x"), Command::Help);
-        assert_eq!(command(b" no  65535"), Command::Answer(65_535, false));
+        assert_eq!(
+            command(b" no  65535"),
+            Command::Answer(Num::of(65_535), false)
+        );
         assert_eq!(
             command(b"revoke worker model 2"),
             Command::Revoke(b"worker", Permission::Model(2))
@@ -1975,6 +2071,108 @@ mod tests {
         assert_eq!(while_busy(&buffer, INIT, true, false), WhileBusy::Keep);
         assert_eq!(while_busy(&info, RUNTIME, true, false), WhileBusy::Keep);
         assert_eq!(while_busy(&channel, RUNTIME, true, false), WhileBusy::Keep);
+    }
+
+    #[test]
+    fn each_tenant_s_runtime_has_its_badge_and_registration() {
+        // #379, tenants.md: badges 2 to 5, one per tenant, none other.
+        for (t, b) in RUNTIMES.iter().enumerate() {
+            assert_eq!(runtime_tenant(*b), Some(t as u8));
+        }
+        for b in [INIT, 1, 6, crate::agents::CONTROL, u32::MAX] {
+            assert_eq!(runtime_tenant(b), None, "{b}");
+        }
+        // Tenant 0's registration is the one before #379.
+        assert_eq!(
+            parse(&[VERSION, op::RUNTIME]),
+            Ok(Request::Runtime { tenant: 0 })
+        );
+        for t in 1..TENANTS as u8 {
+            assert_eq!(
+                parse(&[VERSION, op::RUNTIME, t]),
+                Ok(Request::Runtime { tenant: t })
+            );
+        }
+        for bad in [&[0u8][..], &[4], &[255], &[1, 1]] {
+            let msg = [&[VERSION, op::RUNTIME][..], bad].concat();
+            assert_eq!(parse(&msg), Err(Refused::Bad), "{bad:?}");
+        }
+        assert_eq!(encode(&Request::Runtime { tenant: 4 }, &mut [0; 8]), None);
+    }
+
+    #[test]
+    fn tenant_s_runtimes_are_answered_while_trust_is_busy() {
+        // #379: every runtime's `OWNER` and `BUFFER` are calls it waits on.
+        let mut buf = [0u8; 64];
+        let n = encode(&Request::Owner { name: b"bob" }, &mut buf).unwrap();
+        for b in RUNTIMES {
+            assert_eq!(while_busy(&buf[..n], b, true, false), WhileBusy::Answer);
+        }
+        assert_eq!(while_busy(&buf[..n], 6, true, false), WhileBusy::Keep);
+    }
+
+    #[test]
+    fn commands_name_a_tenant_s_agents_numbers_and_runtime() {
+        // #379: `<t>/<name>`, `<t>/<n>`, and `stop tenant <t>`.
+        assert_eq!(agent_ref(b"worker"), Some((None, &b"worker"[..])));
+        assert_eq!(agent_ref(b"1/worker"), Some((Some(1), &b"worker"[..])));
+        assert_eq!(agent_ref(b"0/worker"), Some((Some(0), &b"worker"[..])));
+        for bad in [
+            &b"4/worker"[..],
+            b"1/",
+            b"/worker",
+            b"1/a/b",
+            b"12/w",
+            b"a/w",
+        ] {
+            assert_eq!(agent_ref(bad), None, "{bad:?}");
+        }
+        assert_eq!(command(b"stop 2/worker"), Command::Stop(b"2/worker"));
+        assert_eq!(command(b"stop group 3/crew"), Command::StopGroup(b"3/crew"));
+        assert_eq!(command(b"stop 4/worker"), Command::Help);
+        assert_eq!(
+            command(b"revoke 1/w model 2"),
+            Command::Revoke(b"1/w", Permission::Model(2))
+        );
+        assert_eq!(command(b"stop tenant 2"), Command::StopTenant(2));
+        assert_eq!(command(b" stop  tenant 0 "), Command::StopTenant(0));
+        for bad in [&b"stop tenant 4"[..], b"stop tenant x", b"stop tenant 1 2"] {
+            assert_eq!(command(bad), Command::Help, "{bad:?}");
+        }
+        assert_eq!(command(b"stop tenant"), Command::Stop(b"tenant"));
+        assert!(is_stop(&command(b"stop tenant 1")));
+        let one = Num {
+            tenant: 1,
+            number: 7,
+        };
+        assert_eq!(command(b"yes 1/7"), Command::Answer(one, true));
+        assert_eq!(command(b"no 1/7"), Command::Answer(one, false));
+        assert_eq!(
+            command(b"yes 1/7 ada84318"),
+            Command::Approve(one, [0xad, 0xa8, 0x43, 0x18])
+        );
+        assert_eq!(command(b"more 1/7"), Command::More(one));
+        assert_eq!(command(b"show 0/7"), Command::Show(Num::of(7)));
+        for bad in [
+            &b"yes 4/7"[..],
+            b"yes 1/0",
+            b"yes 1/",
+            b"more /7",
+            b"no 1/07",
+        ] {
+            assert_eq!(command(bad), Command::Help, "{bad:?}");
+        }
+        assert_eq!(
+            command(b"person tenant bob 1"),
+            Command::PersonTenant(b"bob", 1)
+        );
+        for bad in [
+            &b"person tenant bob 4"[..],
+            b"person tenant bob",
+            b"person tenant b@ 1",
+        ] {
+            assert_eq!(command(bad), Command::Help, "{bad:?}");
+        }
     }
 
     #[test]

@@ -947,13 +947,13 @@ impl Init {
         }
     }
 
-    /// `trust`'s `RUNTIME` (#170): the running runtime's `STOP` and
-    /// `WAIT` in the reply, so a restarted `trust` holds the emergency
-    /// stop; at boot the runtime is registered when it starts. Tenant 0's
-    /// only, until `trust` serves several (#379).
-    fn give_runtime(&self, reply: Handle) {
+    /// `trust`'s `RUNTIME` (#170): tenant `tenant`'s running runtime's
+    /// `STOP` and `WAIT` in the reply, so a restarted `trust` holds the
+    /// emergency stop of each (#379); at boot a runtime is registered when
+    /// it starts.
+    fn give_runtime(&self, tenant: u8, reply: Handle) {
         let runtime = (self.table.iter().zip(&self.state))
-            .find(|(s, _)| s.runtime_tenant() == Some(0))
+            .find(|(s, _)| s.runtime_tenant() == Some(tenant))
             .and_then(|(_, st)| match st {
                 State::Running(p) | State::Ok(p) => Some(*p),
                 _ => None,
@@ -1438,7 +1438,7 @@ impl Init {
                             self.answer(number, apply, cap)
                         }
                         listing::Request::Rollback => self.roll_back(cap),
-                        listing::Request::Runtime => self.give_runtime(cap),
+                        listing::Request::Runtime { tenant } => self.give_runtime(tenant, cap),
                         listing::Request::Config => self.show_config(cap),
                         listing::Request::Manage { action, name } => {
                             let name = name.to_vec();

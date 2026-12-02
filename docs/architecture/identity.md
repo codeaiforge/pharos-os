@@ -114,6 +114,7 @@ Who may type them is whoever is logged in, as for every other trusted-path comma
 
 - **Roles are data only.** They are shown (`people`, `whoami`) and recorded, and no code reads a role to decide anything. A later decision may use a role to narrow what a person may do (who may approve a marked action, D-037), never to grant a capability.
 - **One tenant per runtime,** named in the image. Several tenants are M6.10's.
+- *Since #379 ([tenants.md](tenants.md)), **implemented**:* a person belongs to one tenant: an optional `tenant = <1–3>` line in their record, none meaning tenant 0, so every record before is tenant 0's and is written unchanged. Like a role, it grants nothing by itself: `OWNER` answers `NO_ACCESS` for a person of another tenant than the asking runtime's (the attempt fails `owner of another tenant <name>`), and a person answers, revokes, and loads policy only for their own tenant's runtime. `person tenant <name> <t>` sets it, typed by a person of tenant 0 only; people of tenants 1–3 add people to their own tenant and change only its people; `people` and `whoami` add ` tenant <t>` for tenants 1–3.
 
 ### Audit
 
