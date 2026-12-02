@@ -30,7 +30,12 @@
 //! bytes of the agent's buffer (at most [`MAX_MESSAGE`]) with a kind byte
 //! to a named agent it holds `channel` for; `MESSAGE_RECEIVE` copies the
 //! oldest message waiting for it into its buffer ([`Message`]), or answers
-//! `NOT_FOUND` at once. A message carries data only.
+//! `NOT_FOUND` at once. A message carries data only. Since #380
+//! (tenants.md) messages are durable: `MESSAGE_RECEIVE` does not remove
+//! the message and its reply names its record number in the channel;
+//! `MESSAGE_ACK` acknowledges every message from one sender up to a
+//! number, and an unacknowledged one is delivered again after a runtime
+//! restart or the receiver's next attempt (at least once).
 //!
 //! Knowledge (#144, knowledge.md): a scope is named by its number in
 //! [`crate::knowledge::SCOPES`]. `KNOWLEDGE_PUT` takes a
@@ -123,6 +128,8 @@ pub mod op {
     pub const STOP_GUEST: u8 = 36;
     /// `trust`: the user's `policy`, check the staged bundle (#337).
     pub const POLICY: u8 = 37;
+    /// Agent: acknowledges messages from one sender (#380, tenants.md).
+    pub const MESSAGE_ACK: u8 = 38;
 }
 
 /// The `ASK` reply's outcome, after `OK` (#106).
@@ -221,12 +228,15 @@ impl Delegated {
 pub const MAX_MESSAGE: u32 = 1024;
 
 /// The `MESSAGE_RECEIVE` reply: `[OK, sender name length, sender, kind,
-/// length u32]`; the bytes are at the start of the agent's buffer.
+/// length u32, number u64]`; the bytes are at the start of the agent's
+/// buffer. `number` is the message's record number in its channel (#380):
+/// the same each time it is delivered, and what `MESSAGE_ACK` names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Message<'a> {
     pub from: &'a [u8],
     pub kind: u8,
     pub len: u32,
+    pub number: u64,
 }
 
 impl<'a> Message<'a> {
@@ -236,6 +246,7 @@ impl<'a> Message<'a> {
         write_name(&mut w, self.from)?;
         w.bytes(&[self.kind])?;
         w.u32(self.len)?;
+        w.u64(self.number)?;
         Some(w.len())
     }
     pub fn parse(reply: &'a [u8]) -> Option<Self> {
@@ -245,6 +256,7 @@ impl<'a> Message<'a> {
             from: name(&mut r)?,
             kind: r.u8()?,
             len: r.u32()?,
+            number: r.u64()?,
         };
         (ok && r.is_empty() && m.len <= MAX_MESSAGE).then_some(m)
     }
@@ -475,8 +487,15 @@ pub enum Request<'a> {
         kind: u8,
         len: u32,
     },
-    /// Agent: the oldest message waiting for it, into its buffer.
+    /// Agent: the oldest message not yet delivered to it, into its buffer
+    /// (kept until acknowledged, #380).
     MessageReceive,
+    /// Agent: acknowledges its messages from `from` up to record `number`
+    /// (#380); the reply is `[OK]`, `BAD_REQUEST` past the last delivered.
+    MessageAck {
+        from: &'a [u8],
+        number: u64,
+    },
     /// Supervisor: a subtask for worker `worker`, its input the first
     /// `input_len` bytes of the buffer, with up to 4 of the supervisor's
     /// permissions delegated (#134, #135); the reply is as `SUBMIT`'s.
@@ -686,6 +705,10 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
                 len: r.u32().filter(|n| *n <= MAX_MESSAGE)?,
             },
             op::MESSAGE_RECEIVE => Request::MessageReceive,
+            op::MESSAGE_ACK => Request::MessageAck {
+                from: name(&mut r)?,
+                number: r.u64()?,
+            },
             op::SUBTASK => {
                 let worker = name(&mut r)?;
                 let input_len = r.u32().filter(|n| *n <= MAX_INPUT)?;
@@ -882,6 +905,11 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
             w.u32(len)?;
         }
         Request::MessageReceive => head(&mut w, op::MESSAGE_RECEIVE)?,
+        Request::MessageAck { from, number } => {
+            head(&mut w, op::MESSAGE_ACK)?;
+            write_name(&mut w, from)?;
+            w.u64(number)?;
+        }
         Request::Subtask {
             worker,
             input_len,
@@ -1297,6 +1325,10 @@ mod tests {
                 len: MAX_MESSAGE,
             },
             Request::MessageReceive,
+            Request::MessageAck {
+                from: &[b't'; 32],
+                number: u64::MAX,
+            },
             Request::Subtask {
                 worker: b"helper",
                 input_len: MAX_INPUT,
@@ -1443,16 +1475,23 @@ mod tests {
             Err(Refused::Bad),
             "a bad name"
         );
+        assert_eq!(
+            parse(&[VERSION, op::MESSAGE_ACK, 1, b'.', 0, 0, 0, 0, 0, 0, 0, 0]),
+            Err(Refused::Bad),
+            "an acknowledgement from a bad name"
+        );
         let m = Message {
             from: b"talker",
             kind: 3,
             len: MAX_MESSAGE,
+            number: 70,
         };
         let mut out = [0u8; 64];
         let n = m.encode(&mut out).unwrap();
+        assert_eq!(n, 1 + 1 + 6 + 1 + 4 + 8, "the record number last (#380)");
         assert_eq!(Message::parse(&out[..n]), Some(m));
         assert_eq!(Message::parse(&out[..n - 1]), None);
-        out[n - 2] = 0x10;
+        out[n - 10] = 0x10;
         assert_eq!(Message::parse(&out[..n]), None, "over 1 KiB");
         assert_eq!(
             parse(&[VERSION, op::TASK, 0]),

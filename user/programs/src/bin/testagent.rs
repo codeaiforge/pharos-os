@@ -137,6 +137,17 @@
 //! - `spam` (agent `spammer`): two messages to `outsider` within its
 //!   `messages` budget of 2, the third `OVER_LIMIT`; completes with
 //!   `spammer ok`.
+//! - `keep` (agent `spammer`, the `channels` kernel's restart, #380): one
+//!   message `kept` (kind 6) to `outsider`; completes with `kept sent`.
+//! - `unacked` (agent `outsider`): receives `kept` as record 2 without
+//!   acknowledging it; it is not given twice, and acknowledging past it is
+//!   `BAD_REQUEST`; logs `ready to stop` and waits to be stopped with the
+//!   runtime.
+//! - `redeliver` (agent `outsider`, after the restart): gets `kept` again
+//!   as record 2, acknowledges it, and then nothing more comes; completes
+//!   with `redelivered ok`.
+//!
+//! Every other case acknowledges each message as it receives it.
 //! - `lead` (agent `boss`, the `groups` kernel, #134): gives `helper` and
 //!   `aide` a subtask each; is refused one for an agent outside its group,
 //!   for itself, and with a delegated permission (until #135), and the
@@ -1265,14 +1276,31 @@ impl Agent {
             .0
     }
 
-    /// `MESSAGE_RECEIVE`: the sender, kind, and bytes, or the status.
-    fn receive(&self) -> Result<(Vec<u8>, u8, Vec<u8>), u8> {
+    /// `MESSAGE_RECEIVE`, not acknowledged (#380): the sender, kind,
+    /// bytes, and record number, or the status.
+    fn receive_kept(&self) -> Result<(Vec<u8>, u8, Vec<u8>, u64), u8> {
         let mut out = [0u8; 256];
         let (code, n) = self.call(&Request::MessageReceive, &mut out);
         let m = agents::Message::parse(&out[..n]).ok_or(code)?;
         let mut bytes = alloc::vec![0u8; m.len as usize];
         self.buffer.read_bytes(0, &mut bytes);
-        Ok((m.from.to_vec(), m.kind, bytes))
+        Ok((m.from.to_vec(), m.kind, bytes, m.number))
+    }
+
+    /// `MESSAGE_ACK` of `from`'s messages up to `number`: the status.
+    fn ack(&self, from: &[u8], number: u64) -> u8 {
+        self.call(&Request::MessageAck { from, number }, &mut [0; 256])
+            .0
+    }
+
+    /// `MESSAGE_RECEIVE`, then `MESSAGE_ACK` of what came: the sender,
+    /// kind, and bytes, or the status.
+    fn receive(&self) -> Result<(Vec<u8>, u8, Vec<u8>), u8> {
+        let (from, kind, bytes, number) = self.receive_kept()?;
+        match self.ack(&from, number) {
+            status::OK => Ok((from, kind, bytes)),
+            code => Err(code),
+        }
     }
 
     /// Receives until a message comes, at most `secs`.
@@ -1363,6 +1391,68 @@ impl Agent {
             }
         }
         self.complete(b"outsider ok")
+    }
+
+    /// Receives without acknowledging until a message comes, at most
+    /// `secs`.
+    fn receive_kept_wait(&self, secs: u32) -> Result<(Vec<u8>, u8, Vec<u8>, u64), u8> {
+        for _ in 0..secs * 10 {
+            match self.receive_kept() {
+                Err(status::NOT_FOUND) => sleep(100_000),
+                other => return other,
+            }
+        }
+        Err(status::NOT_FOUND)
+    }
+
+    /// `keep` (#380): one message the runtime is restarted with.
+    fn keep(&self) -> u64 {
+        if self.message(b"outsider", 6, b"kept") != status::OK {
+            return self.fail(b"kept was not sent");
+        }
+        self.complete(b"kept sent")
+    }
+
+    /// `unacked` (#380): `kept` received, not acknowledged, then the
+    /// runtime is restarted under it. Record 2: `spammer` sent two before.
+    fn unacked(&self) -> u64 {
+        match self.receive_kept_wait(10) {
+            Ok((from, 6, text, 2)) if from == b"spammer" && text == b"kept" => {}
+            _ => return self.fail(b"kept did not come as record 2"),
+        }
+        if self.receive_kept() != Err(status::NOT_FOUND) {
+            return self.fail(b"a message was given twice in one attempt");
+        }
+        if self.ack(b"spammer", 3) != status::BAD_REQUEST {
+            return self.fail(b"an acknowledgement past the last delivered was taken");
+        }
+        let mut out = [0u8; 256];
+        self.call(
+            &Request::Log {
+                text: b"ready to stop",
+            },
+            &mut out,
+        );
+        loop {
+            self.call(&Request::Info, &mut out);
+            sleep(200_000);
+        }
+    }
+
+    /// `redeliver` (#380): after the restart, `kept` comes again with its
+    /// number until acknowledged.
+    fn redeliver(&self) -> u64 {
+        match self.receive_kept_wait(10) {
+            Ok((from, 6, text, 2)) if from == b"spammer" && text == b"kept" => {}
+            _ => return self.fail(b"kept was not delivered again as record 2"),
+        }
+        if self.ack(b"spammer", 2) != status::OK {
+            return self.fail(b"kept was not acknowledged");
+        }
+        if self.receive_kept_wait(1) != Err(status::NOT_FOUND) {
+            return self.fail(b"a message came after the acknowledgement");
+        }
+        self.complete(b"redelivered ok")
     }
 
     fn spam(&self) -> u64 {
@@ -3016,6 +3106,9 @@ fn main(_: u64) -> u64 {
         b"poison" => a.poison(task.task),
         b"outside" => a.outside(),
         b"spam" => a.spam(),
+        b"keep" => a.keep(),
+        b"unacked" => a.unacked(),
+        b"redeliver" => a.redeliver(),
         b"tools-plain"
             if a.read_file("report.txt").0 == status::NO_ACCESS
                 && a.propose(b"image").0 == status::NO_ACCESS =>

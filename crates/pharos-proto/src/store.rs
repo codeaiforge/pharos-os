@@ -32,6 +32,10 @@ pub mod op {
     /// evidence.md): each as its length (u32) and payload, checked as
     /// they are read. `[OK, count (8), bytes (8)]`.
     pub const RECORDS: u8 = 11;
+    /// A record of 1 to [`super::MAX_RECORD`] bytes from the attached
+    /// buffer appended to a stream, as `APPEND` (#380, tenants.md):
+    /// `[OK, number (8), head (32)]`.
+    pub const APPEND_BUFFER: u8 = 12;
 }
 
 /// Reply status codes: the common ones this interface uses, then its own.
@@ -72,6 +76,9 @@ impl Status {
 
 /// Largest record sent inline with `append`.
 pub const MAX_INLINE: usize = 200;
+/// Largest record `append_buffer` takes: a block less the store's own
+/// header room (`pharos_store::MAX_RECORD`, 4,032 bytes).
+pub const MAX_RECORD: u64 = 4096 - 64;
 /// Largest path a client names (its namespace prefix is added).
 pub const MAX_CLIENT_PATH: usize = 80;
 /// Largest buffer a client may attach (bytes): 16 clients fit in the
@@ -155,6 +162,13 @@ pub enum Request<'a> {
         path: &'a [u8],
         record: &'a [u8],
     },
+    /// A record of `len` bytes (1 to [`MAX_RECORD`]) from the buffer at
+    /// `at`, appended to the stream at `path` (#380).
+    AppendBuffer {
+        path: &'a [u8],
+        len: u64,
+        at: u64,
+    },
     /// Names under `prefix`, from the `start`-th.
     List {
         prefix: &'a [u8],
@@ -223,6 +237,11 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
                     record: r.take(n)?,
                 }
             }
+            op::APPEND_BUFFER => Request::AppendBuffer {
+                path: path(&mut r)?,
+                len: r.u64().filter(|n| (1..=MAX_RECORD).contains(n))?,
+                at: r.u64()?,
+            },
             op::LIST => Request::List {
                 prefix: path(&mut r)?,
                 start: r.u32()?,
@@ -296,6 +315,16 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
             w.bytes(p)?;
             w.bytes(&[record.len() as u8])?;
             w.bytes(record)?;
+        }
+        Request::AppendBuffer { path: p, len, at } => {
+            if !(1..=MAX_RECORD).contains(&len) {
+                return None;
+            }
+            head(&mut w, op::APPEND_BUFFER)?;
+            w.bytes(&[path_len(p)?])?;
+            w.bytes(p)?;
+            w.u64(len)?;
+            w.u64(at)?;
         }
         Request::List { prefix, start } => {
             head(&mut w, op::LIST)?;
@@ -398,6 +427,16 @@ mod tests {
                 path: b"log",
                 record: &[9; MAX_INLINE],
             },
+            Request::AppendBuffer {
+                path: b"ch/a/b/0",
+                len: 1,
+                at: 0,
+            },
+            Request::AppendBuffer {
+                path: b"ch/a/b/0",
+                len: MAX_RECORD,
+                at: 1 << 20,
+            },
             Request::List {
                 prefix: b"",
                 start: 5,
@@ -453,6 +492,19 @@ mod tests {
             Err(Refused::Bad),
             "empty record"
         );
+        // APPEND_BUFFER (#380): 1 to 4,032 bytes, never 0 or one more.
+        for len in [0, MAX_RECORD + 1] {
+            let req = Request::AppendBuffer {
+                path: b"a",
+                len,
+                at: 0,
+            };
+            assert_eq!(encode(&req, &mut [0; 256]), None, "{len} bytes");
+            let mut m = std::vec![VERSION, op::APPEND_BUFFER, 1, b'a'];
+            m.extend_from_slice(&len.to_le_bytes());
+            m.extend_from_slice(&0u64.to_le_bytes());
+            assert_eq!(parse(&m), Err(Refused::Bad), "{len} bytes parsed");
+        }
         let path = [b'a'; 81];
         assert_eq!(encode(&Request::Stat { path: &path }, &mut [0; 256]), None);
         let empty = Request::Append {

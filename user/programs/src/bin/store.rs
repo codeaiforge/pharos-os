@@ -19,7 +19,7 @@
 
 use pharos_programs::virtio::{Blk, SECTOR};
 use pharos_proto::store::{
-    MAX_BUFFER, NAME, Request, Status, VERSION, full_path, list_reply, namespace, parse,
+    MAX_BUFFER, MAX_RECORD, NAME, Request, Status, VERSION, full_path, list_reply, namespace, parse,
 };
 use pharos_proto::{Info, Refused, refusal};
 use pharos_store::{BLOCK, Block, Device, Error, IoError, Kind, Store};
@@ -40,6 +40,8 @@ pub const CRASH_STEPS: u64 = 100;
 /// Most clients with an attached buffer.
 const MAX_CLIENTS: usize = 16;
 const SECTORS: u64 = (BLOCK / SECTOR) as u64;
+// The interface's largest buffered record is the format's (#380).
+const _: () = assert!(MAX_RECORD as usize == pharos_store::MAX_RECORD);
 
 /// The writable disk as a store device: one 4 KiB block per request.
 struct Disk {
@@ -212,7 +214,10 @@ impl Service {
             |p: &[u8], path: &mut [u8; 104]| full_path(prefix, p, path).ok_or(Status::BadRequest);
         let writing = matches!(
             req,
-            Request::Write { .. } | Request::Append { .. } | Request::Delete { .. }
+            Request::Write { .. }
+                | Request::Append { .. }
+                | Request::AppendBuffer { .. }
+                | Request::Delete { .. }
         );
         if writing && read_only {
             return Err(Status::ReadOnly);
@@ -280,6 +285,30 @@ impl Service {
                 if !audit && !self.store.leaves_reserve(&path[..n], record.len() as u64) {
                     return Err(Status::NoSpace);
                 }
+                match self.store.append(&path[..n], record) {
+                    Ok((number, head)) => {
+                        out[1..9].copy_from_slice(&number.to_le_bytes());
+                        out[9..41].copy_from_slice(&head);
+                        return Ok(41);
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            // A record from the buffer (#380, tenants.md): as `append`, for
+            // records over the inline limit, such as an agent's message.
+            // Copied out first, so the client cannot change it while it
+            // is checked and written.
+            Request::AppendBuffer { path: p, len, at } => {
+                let n = full(p, &mut path)?;
+                if !audit && !self.store.leaves_reserve(&path[..n], len) {
+                    return Err(Status::NoSpace);
+                }
+                let buffer = buffer
+                    .filter(|b| range_ok(b, at, len))
+                    .ok_or(Status::NoBuffer)?;
+                let mut record = [0u8; MAX_RECORD as usize];
+                let record = &mut record[..len as usize];
+                buffer.read_bytes(at as usize, record);
                 match self.store.append(&path[..n], record) {
                     Ok((number, head)) => {
                         out[1..9].copy_from_slice(&number.to_le_bytes());

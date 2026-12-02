@@ -4,8 +4,11 @@
 //! `talker` (a channel to `hearer`), `outsider` (no channel), and
 //! `spammer` (a channel to `outsider`, 2 messages) at once. The runner
 //! refuses `talker`'s request for model 3 on the trusted console, then
-//! revokes its channel, and afterwards checks the audit trail. Runs under
-//! UEFI (D-009).
+//! revokes its channel, and afterwards checks the audit trail. Then
+//! (#380) `outsider` receives a message from `spammer` without
+//! acknowledging it, and the kernel replaces the runtime under it: the new
+//! runtime delivers it again, with its record number, until acknowledged.
+//! Runs under UEFI (D-009).
 
 #![no_std]
 #![no_main]
@@ -55,10 +58,24 @@ fn run(t: &mut TestRun) {
     let Some(runtime) = common::start_runtime(t, &services) else {
         return;
     };
+    let mut runtimes = alloc::vec![runtime];
     let (client, steps) = common::client(t, &services, 10);
     let mut passed: Vec<Vec<u8>> = Vec::new();
+    let mut replaced = None;
     let start = time::uptime();
-    while time::uptime() - start < Duration::from_secs(90) {
+    while time::uptime() - start < Duration::from_secs(180) {
+        // `outsider` holds a message it did not acknowledge (#380):
+        // replace the runtime under it.
+        let ready = replaced.is_none()
+            && process::debug_output().into_iter().any(|(id, l)| {
+                runtimes.contains(&id) && l.ends_with(b"agents: outsider: ready to stop")
+            });
+        if ready {
+            replaced = Some(common::replace_runtime(t, &services, runtime));
+            if let Some(Some(new)) = replaced {
+                runtimes.push(new);
+            }
+        }
         match ipc::poll(&steps, Duration::from_millis(100)) {
             Some(m) if m.bytes() == b"done" => break,
             Some(m) => {
@@ -68,9 +85,17 @@ fn run(t: &mut TestRun) {
             None => {}
         }
     }
-    let step = "agents talk only on granted channels, in order, within their budgets";
-    let want = alloc::format!("ok {step}");
-    t.check(step, passed.iter().any(|l| l == want.as_bytes()));
+    for step in [
+        "agents talk only on granted channels, in order, within their budgets",
+        "a message kept across a runtime restart is delivered again until acknowledged",
+    ] {
+        let want = alloc::format!("ok {step}");
+        t.check(step, passed.iter().any(|l| l == want.as_bytes()));
+    }
+    t.check(
+        "the runtime was replaced while a message was delivered and not acknowledged",
+        matches!(replaced, Some(Some(_))),
+    );
     let mut exit = None;
     for _ in 0..40 {
         exit = process::exits().into_iter().find(|e| e.task == client);
@@ -85,7 +110,7 @@ fn run(t: &mut TestRun) {
     );
     let said: Vec<Vec<u8>> = process::debug_output()
         .into_iter()
-        .filter(|(id, _)| *id == runtime)
+        .filter(|(id, _)| runtimes.contains(id))
         .map(|(_, l)| l)
         .collect();
     for line in &said {

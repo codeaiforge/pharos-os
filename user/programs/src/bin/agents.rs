@@ -154,9 +154,9 @@ use alloc::vec::Vec;
 
 use pharos_programs::approval;
 use pharos_programs::budgets::{self, Bucket, GroupUse, Over, Usage};
+use pharos_programs::channels::{self, Channels, Streams};
 use pharos_programs::grants::{self, Grants, Kept};
 use pharos_programs::groups;
-use pharos_programs::mailbox::{self, Mailboxes};
 use pharos_programs::tasks::{self, Begin, Files, StoreFailed, Tasks};
 use pharos_programs::tools::{self, Confirm};
 use pharos_proto::agents::{
@@ -1625,6 +1625,57 @@ impl Files for Store {
     }
 }
 
+/// Channel segments (#380): records through the buffer with
+/// `APPEND_BUFFER`, read back with `RECORDS`.
+impl Streams for Store {
+    fn append(&mut self, path: &[u8], record: &[u8]) -> Result<u64, StoreFailed> {
+        if record.len() > self.buffer.len() {
+            return Err(StoreFailed);
+        }
+        self.buffer.write_bytes(0, record);
+        let len = record.len() as u64;
+        let req = StoreRequest::AppendBuffer { path, len, at: 0 };
+        let mut out = [0u8; 256];
+        match self.call_buffered(&req, &mut out)? {
+            StoreStatus::Ok => Ok(u64_at(&out, 1)),
+            _ => Err(StoreFailed),
+        }
+    }
+
+    fn records(&mut self, path: &[u8], from: u64) -> Result<Vec<Vec<u8>>, StoreFailed> {
+        let mut all = Vec::new();
+        loop {
+            let mut out = [0u8; 256];
+            let req = StoreRequest::Records {
+                path,
+                from: from + all.len() as u64,
+                len: self.buffer.len() as u64,
+                at: 0,
+            };
+            match self.call_buffered(&req, &mut out)? {
+                StoreStatus::Ok => {}
+                StoreStatus::NotFound => return Ok(all),
+                _ => return Err(StoreFailed),
+            }
+            let (count, used) = (u64_at(&out, 1), u64_at(&out, 9));
+            if count == 0 || used > self.buffer.len() as u64 {
+                return Ok(all);
+            }
+            let mut bytes = alloc::vec![0u8; used as usize];
+            self.buffer.read_bytes(0, &mut bytes);
+            let mut at = 0;
+            for _ in 0..count {
+                let n = bytes
+                    .get(at..at + 4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+                    .ok_or(StoreFailed)?;
+                all.push(bytes.get(at + 4..at + 4 + n).ok_or(StoreFailed)?.to_vec());
+                at += 4 + n;
+            }
+        }
+    }
+}
+
 /// Why the runtime itself ended an agent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ending {
@@ -1700,8 +1751,9 @@ struct Runtime {
     incoming: Option<Store>,
     /// The egress gateway (#282), if `init` gave it as handle 12.
     https: Option<Https>,
-    /// Messages waiting for agents, by name (#133).
-    mailboxes: Mailboxes,
+    /// Durable channels between agents (#133, #380): what is not yet
+    /// acknowledged, and how far each is delivered.
+    channels: Channels,
     slots: [Option<Slot>; SLOTS],
     controls: [Option<(u32, Mapped)>; MAX_CONTROLS],
     infer_buffer: Mapped,
@@ -2667,6 +2719,9 @@ impl Runtime {
         let Some(s) = self.slots[i].take() else {
             return;
         };
+        // What it was given and did not acknowledge comes again to its
+        // agent's next attempt (#380): at least once.
+        self.channels.rewind(s.limits.entry.name);
         // `trust` lists and stops a guest's attempt only while it runs (#304).
         if s.guest {
             self.tell_trust(&trust::Request::Ended {
@@ -3270,9 +3325,12 @@ impl Runtime {
                 if len as usize > buffer_len {
                     return Err(status::NO_BUFFER);
                 }
-                // A full queue refuses before anything is charged.
-                if !self.mailboxes.has_room(to) {
-                    return Err(status::BUSY);
+                // A full channel refuses before anything is charged.
+                let agent = limits.entry.name;
+                match self.channels.has_room(&mut self.store, agent, to) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(status::BUSY),
+                    Err(_) => return Err(status::INTERNAL),
                 }
                 // Copied out first; never read by the runtime.
                 let mut bytes = alloc::vec![0u8; len as usize];
@@ -3281,7 +3339,6 @@ impl Runtime {
                 }
                 let budget = limits.entry.budget;
                 self.charge(i, &budget, Some(p), |u, _| u.message(&budget))?;
-                let agent = limits.entry.name;
                 // Kind and length only: the content is never recorded.
                 let mut d = [[0u8; 20]; 2];
                 let [k, l] = &mut d;
@@ -3293,19 +3350,15 @@ impl Runtime {
                 ]
                 .concat();
                 let seq = self.intent(agent, id, action::MESSAGE, Some(p), NAME, &detail)?;
-                let queued = self.mailboxes.put(
-                    to,
-                    mailbox::Message {
-                        from: agent.to_vec(),
-                        kind,
-                        bytes,
-                    },
-                );
-                self.outcome(seq, agent, id, action::MESSAGE, queued, &detail);
-                if !queued {
-                    return Err(status::BUSY);
+                // One store commit: the record number is the message's
+                // identity (#380).
+                let sent = self.channels.send(&mut self.store, agent, to, kind, &bytes);
+                self.outcome(seq, agent, id, action::MESSAGE, sent.is_ok(), &detail);
+                match sent {
+                    Ok(_) => Ok(done(out)),
+                    Err(channels::Error::Full) => Err(status::BUSY),
+                    Err(_) => Err(status::INTERNAL),
                 }
-                Ok(done(out))
             }
             Request::Subtask {
                 worker,
@@ -3392,9 +3445,10 @@ impl Runtime {
                 if buffer_len < agents::MAX_MESSAGE as usize {
                     return Err(status::NO_BUFFER);
                 }
+                // Kept until acknowledged (#380).
                 let m = self
-                    .mailboxes
-                    .take(limits.entry.name)
+                    .channels
+                    .receive(limits.entry.name)
                     .ok_or(status::NOT_FOUND)?;
                 if let Some(b) = self.slots[i].as_ref().and_then(|s| s.buffer.as_ref()) {
                     b.write_bytes(0, &m.bytes);
@@ -3403,9 +3457,20 @@ impl Runtime {
                     from: &m.from,
                     kind: m.kind,
                     len: m.bytes.len() as u32,
+                    number: m.number,
                 }
                 .encode(out)
                 .ok_or(status::INTERNAL)
+            }
+            // Its own channels only, so no permission (#380); no audit
+            // record: the `ack` file is the state (tenants.md, question 5).
+            Request::MessageAck { from, number } => {
+                let to = limits.entry.name;
+                match self.channels.ack(&mut self.store, from, to, number) {
+                    Ok(()) => Ok(done(out)),
+                    Err(channels::Error::Past) => Err(status::BAD_REQUEST),
+                    Err(_) => Err(status::INTERNAL),
+                }
             }
             Request::Tool {
                 call_at,
@@ -5520,6 +5585,11 @@ fn main(arg: u64) -> u64 {
         decimal(found.unreadable as u64, c),
         b" unreadable",
     ]);
+    // The channels, with every message not yet acknowledged (#380).
+    let Ok(channels) = Channels::load(&mut store) else {
+        say(&[b"agents: cannot read the channels"]);
+        return 8;
+    };
     // Kept in each task's record (#207).
     let (revoked, refused) = (closed(&tasks, false), closed(&tasks, true));
     let mut r = Runtime {
@@ -5530,7 +5600,7 @@ fn main(arg: u64) -> u64 {
         knowledge,
         incoming,
         https,
-        mailboxes: Mailboxes::default(),
+        channels,
         slots: Default::default(),
         controls: Default::default(),
         infer_buffer,

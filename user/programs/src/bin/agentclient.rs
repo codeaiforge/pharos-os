@@ -20,7 +20,10 @@
 //! kernel (#120). Argument 8: the `tools` kernel (#126, #127): a `reader`
 //! task, then a `plain` task. Argument 9: the `injection` kernel (#129):
 //! an `injected` task. Argument 10: the `channels` kernel (#133):
-//! `hearer`, `talker`, `outsider`, and `spammer` tasks at once. Argument
+//! `hearer`, `talker`, `outsider`, and `spammer` tasks at once; then
+//! (#380) `spammer` `keep`, `outsider` `unacked` (the kernel replaces the
+//! runtime once it logs `ready to stop`), and after it `outsider`
+//! `redeliver`. Argument
 //! 11: the `groups` kernel (#134): a `boss` task. Argument 12: the
 //! `deputy` kernel (#138): three `boss` goals, one after the other.
 //! Argument 13: the `knowledge_agents` kernel (#144): a `scribe` task,
@@ -410,6 +413,36 @@ fn main(arg: u64) -> u64 {
         c.step(
             "agents talk only on granted channels, in order, within their budgets",
             ended,
+        );
+        // Durable channels (#380): a message received and not acknowledged
+        // when the runtime is replaced comes again after it, with its
+        // record number, until acknowledged.
+        let kept = c
+            .submit(b"spammer", b"keep")
+            .ok()
+            .and_then(|t| c.wait(t, 60))
+            .is_some_and(|(s, r)| s.state == State::Done && r == b"kept sent");
+        let stopped = kept
+            && c.submit(b"outsider", b"unacked")
+                .ok()
+                .and_then(|t| c.wait(t, 120))
+                .is_some_and(|(s, _)| s.state == State::Failed);
+        let _ = c.attach();
+        let again = stopped
+            && c.submit(b"outsider", b"redeliver")
+                .ok()
+                .and_then(|t| c.wait(t, 60))
+                .is_some_and(|(s, r)| {
+                    if r != b"redelivered ok" {
+                        let mut line = Vec::from(&b"channels kernel result: "[..]);
+                        line.extend_from_slice(&r[..r.len().min(200)]);
+                        let _ = debug_write(CONSOLE, &line);
+                    }
+                    s.state == State::Done && r == b"redelivered ok"
+                });
+        c.step(
+            "a message kept across a runtime restart is delivered again until acknowledged",
+            again,
         );
         let _ = send(REPORT, b"done", 0, 0, 0);
         return c.failed;

@@ -5927,7 +5927,9 @@ fn injection_audit(image: &Path) -> Result<()> {
 
 /// After the `channels` test kernel (#133): each message an intent and an
 /// outcome with its kind and length and never its content; each refusal
-/// once; the revocation recorded.
+/// once; the revocation recorded. The message kept across the runtime's
+/// restart (#380) recorded once, as it was sent, and its acknowledgement
+/// not at all; its channel's `ack` file holds the count acknowledged.
 fn channels_audit(image: &Path) -> Result<()> {
     let streams = store_image::audit(image)?;
     let [(_, lines)] = streams.as_slice() else {
@@ -5955,6 +5957,10 @@ fn channels_audit(image: &Path) -> Result<()> {
             "client 3 Intent message spammer task 4/1 channel outsider agents outcome 0 kind 5 len 4",
             2,
         ),
+        (
+            "client 3 Intent message spammer task 5/1 channel outsider agents outcome 0 kind 6 len 4",
+            1,
+        ),
         ("client 3 Event grant talker task 2/1 channel hearer", 1),
         (
             "client 3 Event refuse outsider task 3/1 channel hearer  outcome 2 no grant",
@@ -5980,12 +5986,27 @@ fn channels_audit(image: &Path) -> Result<()> {
             ));
         }
     }
-    for content in ["three", "fill", "let me in", "spam "] {
+    for content in ["three", "fill", "let me in", "spam ", "kept"] {
         if count(content) != 0 {
             return Err(format!(
                 "a message's content {content:?} is in the audit trail"
             ));
         }
+    }
+    // Acknowledgements write no audit record (#380): every message record
+    // is talker's or spammer's sending, never outsider's or hearer's.
+    let receivers = lines
+        .iter()
+        .filter(|l| l.contains(" message outsider ") || l.contains(" message hearer "))
+        .count();
+    if receivers != 0 {
+        return Err(format!("{receivers} message records by a receiver"));
+    }
+    let ack = store_image::read(image, b"agents/ch/spammer/outsider/ack")?;
+    if ack.as_deref() != Some(&b"PACK\x01\x03\0\0\0\0\0\0\0"[..]) {
+        return Err(format!(
+            "spammer's channel to outsider acknowledged {ack:?}, expected 3"
+        ));
     }
     let outcomes = lines
         .iter()

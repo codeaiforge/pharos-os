@@ -768,3 +768,44 @@ fn an_evidence_tick_reads_the_same_however_long_the_trail() {
     assert!(costs.windows(2).all(|w| w[1].0 > 3 * w[0].0), "{costs:?}");
     assert!(costs[2].0 > 20 * costs[2].1, "{costs:?}");
 }
+
+#[test]
+fn a_channel_segment_takes_records_of_1_to_4032_bytes_and_goes_whole() {
+    // #380: the records `APPEND_BUFFER` appends, at both ends, durable at
+    // every write.
+    check_crashes("append a 1-byte record", |s| {
+        s.append(b"agents/ch/a/b/0", &[7]).map(|_| ())
+    });
+    check_crashes("append a 4,032-byte record", |s| {
+        s.append(b"agents/ch/a/b/0", &bytes(MAX_RECORD, 6))
+            .map(|_| ())
+    });
+    assert_eq!(MAX_RECORD, 4032);
+    let mut s = Store::format(Mem::new(200)).unwrap();
+    let free = s.free_blocks();
+    // A whole segment: 64 records, alternately the smallest and largest.
+    let all: Vec<Vec<u8>> = (0..64u8)
+        .map(|i| bytes(if i % 2 == 0 { 1 } else { MAX_RECORD }, i))
+        .collect();
+    for (n, r) in all.iter().enumerate() {
+        assert_eq!(s.append(b"agents/ch/a/b/0", r).unwrap().0, n as u64);
+    }
+    s.write(b"agents/ch/a/b/ack", &[1; 13]).unwrap();
+    let mut s = Store::mount(s.into_device()).unwrap();
+    assert_eq!(read_from(&mut s, b"agents/ch/a/b/0", 0, 64).unwrap(), all);
+    assert_eq!(
+        read_from(&mut s, b"agents/ch/a/b/0", 63, 64).unwrap(),
+        [all[63].clone()]
+    );
+    // Deleted once acknowledged: its blocks come back, and a segment of
+    // the same name would number from 0 again.
+    let full = s.free_blocks();
+    assert!(free - full >= 32, "{free} free, then {full}");
+    s.delete(b"agents/ch/a/b/0").unwrap();
+    s.delete(b"agents/ch/a/b/ack").unwrap();
+    let mut s = Store::mount(s.into_device()).unwrap();
+    // Within the index blocks the newest generations keep.
+    assert!(free - s.free_blocks() <= 2, "{} free", s.free_blocks());
+    assert_eq!(s.stat(b"agents/ch/a/b/0").err(), Some(Error::NotFound));
+    assert_eq!(s.append(b"agents/ch/a/b/0", &[1]).unwrap().0, 0);
+}
