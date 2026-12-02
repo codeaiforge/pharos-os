@@ -137,6 +137,8 @@ pub struct Script {
     steps: &'static [Step],
     /// The step a looping script goes back to ([`advance_looping`]).
     again: Option<usize>,
+    /// Steps the script was given before its own: [`LOGIN`]'s, or none.
+    prelude: usize,
 }
 
 fn open_pair(base: &Path) -> Result<(std::fs::File, std::fs::File), String> {
@@ -266,14 +268,17 @@ impl Script {
             state,
             steps,
             again,
+            prelude: prelude.len(),
         })
     }
 
-    /// How long step `step + 1` took to be reached after step `step`, so
-    /// after what `step` typed (#120); `None` if either was not reached.
+    /// How long the caller's step `step + 1` took to be reached after its
+    /// step `step`, so after what `step` typed (#120); `None` if either was
+    /// not reached. Steps are counted in the script the caller gave, not
+    /// after the login prelude (#385: since #310 it shifted every step).
     pub fn took(&self, step: usize) -> Option<Duration> {
         let s = self.state.lock().ok()?;
-        Some(s.3.get(step + 1)?.duration_since(*s.3.get(step)?))
+        took_at(&s.3, self.prelude + step)
     }
 
     /// `Ok(output)` if every step was reached and nothing in `refused`
@@ -298,6 +303,11 @@ impl Script {
         }
         Ok(output)
     }
+}
+
+/// How long step `at + 1` was reached after step `at`, in `reached`.
+fn took_at(reached: &[Instant], at: usize) -> Option<Duration> {
+    Some(reached.get(at + 1)?.duration_since(*reached.get(at)?))
 }
 
 /// The first of `refused` that `trust` itself said in `output`: an ask's
@@ -340,6 +350,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn took_counts_the_caller_s_steps_after_the_login() {
+        // #385: the login prelude's three steps came first since #310, so
+        // `took(5)` measured the login's step 5, not the caller's.
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Login steps at 0, 1, 2 ms; the caller's at 10, 20, 50, 60 ms.
+        let reached = [at(0), at(1), at(2), at(10), at(20), at(50), at(60)];
+        let state = Arc::new(Mutex::new((7, 0, String::new(), reached.to_vec())));
+        let script = Script {
+            state,
+            steps: &[],
+            again: None,
+            prelude: LOGIN.len(),
+        };
+        assert_eq!(script.took(1), Some(Duration::from_millis(30)));
+        assert_eq!(script.took(3), None);
+        assert_eq!(took_at(&reached, 1), Some(Duration::from_millis(1)));
+    }
 
     fn advance(
         steps: &[Step],
