@@ -1247,6 +1247,11 @@ export them first (cargo xtask store export)",
         let what: &[u8] = match kind {
             trust::Kind::Send => b" wants to send to ",
             trust::Kind::Https => b" wants an HTTPS request on route ",
+            // #382: the same request went before, and no one knows whether
+            // the server acted on it.
+            trust::Kind::Retry => {
+                b" wants to retry an HTTPS request whose outcome is unknown, on route "
+            }
             trust::Kind::Policy => b"",
         };
         let mut line = [0u8; TX_BUFFER];
@@ -1415,7 +1420,7 @@ export them first (cargo xtask store export)",
         let digest = ask.digest;
         let (task, agent) = (ask.task, Name::new(&shown(t, ask.agent.get())));
         let route = match ask.kind {
-            trust::Kind::Https => {
+            trust::Kind::Https | trust::Kind::Retry => {
                 approval::parts(ask.kind, &ask.bytes).map(|(r, _, _)| Name::new(r))
             }
             trust::Kind::Send | trust::Kind::Policy => None,

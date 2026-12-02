@@ -191,6 +191,14 @@ pub struct Route {
     /// D-040, #348). Only for the `evidence` service's route: client 2
     /// alone, no approval mark, and a TLS destination no other route uses.
     pub quiet: bool,
+    /// The runtime keeps an idempotency key for each request on it, as it
+    /// does for every marked route (tenants.md, #382): a request whose
+    /// outcome is unknown is not sent again without a person's yes.
+    pub keyed: bool,
+    /// A header through which the gateway passes the runtime's key, in
+    /// hex, to a server that deduplicates (such as `Idempotency-Key`);
+    /// only on a keyed or marked route (#382).
+    pub key_header: Option<&'static str>,
 }
 
 /// A route's mark (D-037): who approves its requests' bytes.
@@ -553,6 +561,11 @@ pub enum BrokenRoute {
     /// or a TLS destination another route uses: its successes would hide
     /// requests that are not the evidence stream's (evidence.md).
     Quiet,
+    /// A key header on a route with no key (neither keyed nor marked), one
+    /// that is not a token, one only the gateway writes, the secret's, or
+    /// a fixed header's; or a key on a quiet route or the broker's, whose
+    /// requests never come from the runtime that keeps keys (#382).
+    Key,
 }
 
 /// Largest body or answer on a route.
@@ -665,8 +678,13 @@ pub fn check_routes(routes: &[Route], dests: Option<usize>) -> Result<(), (usize
         if r.clients.contains(&GATEWAY_BROKER) && !remote_shape(r) {
             return fail(BrokenRoute::Broker);
         }
-        if r.approve != Approve::None && longest_request(r) > MAX_APPROVABLE {
+        // A keyed route's retry is approved as a marked route's request is
+        // (#382), so it must be readable whole too.
+        if (r.approve != Approve::None || r.keyed) && longest_request(r) > MAX_APPROVABLE {
             return fail(BrokenRoute::Approvable);
+        }
+        if !key_ok(r) {
+            return fail(BrokenRoute::Key);
         }
         let shared = routes
             .iter()
@@ -677,6 +695,19 @@ pub fn check_routes(routes: &[Route], dests: Option<usize>) -> Result<(), (usize
         }
     }
     Ok(())
+}
+
+/// Whether `r`'s key and key header keep [`BrokenRoute::Key`]'s rule.
+fn key_ok(r: &Route) -> bool {
+    let has_key = r.keyed || r.approve != Approve::None;
+    if (r.keyed || r.key_header.is_some()) && (r.quiet || r.clients.contains(&GATEWAY_BROKER)) {
+        return false;
+    }
+    r.key_header.is_none_or(|n| {
+        let secret = r.secret.is_some() && r.header.0.eq_ignore_ascii_case(n);
+        let fixed = r.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(n));
+        has_key && token(n) && !reserved_header(n) && !secret && !fixed
+    })
 }
 
 /// Whether `r` has a remote model's route's shape: the broker alone,
@@ -1116,6 +1147,8 @@ mod tests {
             clients: &[GATEWAY_BROKER],
             approve: Approve::None,
             quiet: false,
+            keyed: false,
+            key_header: None,
         };
         const OTHER: Route = Route {
             name: "issues",
@@ -1260,8 +1293,8 @@ mod tests {
             );
         }
         assert_eq!(routes(10).len(), 3);
-        assert_eq!(routes(11).len(), 7);
-        assert_eq!(routes(12).len(), 7);
+        assert_eq!(routes(11).len(), 8);
+        assert_eq!(routes(12).len(), 8);
         // The `broker` kernel's mock provider (#370): three routes for the
         // broker alone, four remote models, one falling back to model 2.
         assert_eq!(routes(15).len(), 3);
@@ -1276,13 +1309,93 @@ mod tests {
         assert_eq!(gateway_dests(BROKER), Some(1));
         assert_eq!(gateway_dests(BRIDGE), Some(1));
         assert_eq!(gateway_dests(VAULT), Some(1));
-        // A table with a marked route lets its `trust` approve (#325).
+        // A table with a marked route lets its `trust` approve (#325), and
+        // one with a keyed route too: a retry of an unknown outcome is
+        // approved as a marked request is (#382).
         for arg in 0..=15 {
-            if routes(arg).iter().any(|r| r.approve != Approve::None) {
+            if routes(arg)
+                .iter()
+                .any(|r| r.approve != Approve::None || r.keyed)
+            {
                 assert!(trust_approves(table(arg)), "table {arg}");
             }
         }
         assert!(routes(11).iter().any(|r| r.approve == Approve::One));
+        assert!(routes(13).iter().any(|r| r.keyed && r.key_header.is_some()));
+    }
+
+    #[test]
+    fn a_key_and_its_header_keep_their_rules() {
+        // #382: a keyed route, a marked one, and a header passing the key.
+        let good = Route {
+            keyed: true,
+            key_header: Some("Idempotency-Key"),
+            ..routes(13)[2]
+        };
+        assert_eq!(good.name, "post");
+        assert_eq!(check_routes(&[good], None), Ok(()));
+        let marked = Route {
+            keyed: false,
+            approve: Approve::One,
+            ..good
+        };
+        assert_eq!(check_routes(&[marked], None), Ok(()));
+        let broken = [
+            // A header with no key to pass.
+            Route {
+                keyed: false,
+                ..good
+            },
+            Route {
+                key_header: Some("Bad Name"),
+                ..good
+            },
+            Route {
+                key_header: Some("content-length"),
+                ..good
+            },
+            Route {
+                key_header: Some("authorization"),
+                ..good
+            },
+            Route {
+                key_header: Some("content-type"),
+                ..good
+            },
+            // Never the runtime's requests: no key to keep.
+            Route {
+                clients: &[GATEWAY_BROKER],
+                key_header: None,
+                ..good
+            },
+        ];
+        for r in broken {
+            assert_eq!(
+                check_routes(&[r], None),
+                Err((0, BrokenRoute::Key)),
+                "{r:?}"
+            );
+        }
+        // A keyed route's retry is read whole, as a marked route's is.
+        let long = Route {
+            key_header: None,
+            max_body: 3900,
+            ..good
+        };
+        assert_eq!(
+            check_routes(&[long], None),
+            Err((0, BrokenRoute::Approvable))
+        );
+        assert_eq!(
+            check_routes(
+                &[Route {
+                    keyed: false,
+                    ..long
+                }],
+                None
+            ),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1301,6 +1414,8 @@ mod tests {
             clients: &[1],
             approve,
             quiet: false,
+            keyed: false,
+            key_header: None,
         };
         // 6 + 2 + 256 + 3832 = 4096.
         assert_eq!(check_routes(&[r(3832, false, Approve::One)], None), Ok(()));
@@ -1335,6 +1450,8 @@ mod tests {
             clients: &[2],
             approve: Approve::None,
             quiet: true,
+            keyed: false,
+            key_header: None,
         };
         let other = Route {
             name: "other",

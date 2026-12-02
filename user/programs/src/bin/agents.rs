@@ -386,9 +386,10 @@ const SPEND: Budget = Budget {
     group: b"spend",
 };
 
-/// The `vault` kernel's policy table (#284): `fetcher`, granted six of
+/// The `vault` kernel's policy table (#284): `fetcher`, granted seven of
 /// the table's gateway routes, never `other`; `approved` and `two` are
-/// marked for one and two approvers (#325, #326).
+/// marked for one and two approvers (#325, #326), and `once` is keyed
+/// (#382).
 const HTTPS_TABLE: &[Entry] = &[Entry {
     name: b"fetcher",
     program: b"bin/testagent",
@@ -410,7 +411,15 @@ const HTTPS_TABLE: &[Entry] = &[Entry {
     knowledge_write: &[],
     ask_knowledge: &[],
     propose: false,
-    https: &[b"items", b"echo", b"post", b"missing", b"approved", b"two"],
+    https: &[
+        b"items",
+        b"echo",
+        b"post",
+        b"missing",
+        b"approved",
+        b"two",
+        b"once",
+    ],
     guest: false,
     owner: TEST_OWNER,
     channels: &[],
@@ -1782,6 +1791,9 @@ struct Runtime {
     short_approvals: bool,
     /// Most agents running at once: its tenant's `running` (#378).
     max_running: usize,
+    /// Its tenant's number (#378), part of each gateway request's
+    /// idempotency key (#382).
+    tenant: u8,
     /// The policy table's groups, and what each has used this minute.
     groups: &'static [Group],
     group_use: Vec<GroupUse>,
@@ -3953,24 +3965,63 @@ impl Runtime {
         let raise = (limits.https[..limits.https_count].iter())
             .position(|n| *n == route)
             .map_or(0, |k| limits.https_approve[k]);
-        let need = self.route_mark(route, &bytes, path_len)?.max(raise);
-        if need > 0 {
-            let (target, body) = bytes.split_at(usize::from(path_len));
-            let approved = pharos_programs::gateway::approved_bytes(route, target, body);
-            self.approved_call(i, id, limits, p, trust::Kind::Https, need, approved)?;
+        let (mark, keyed) = self.route_mark(route, &bytes, path_len)?;
+        let need = mark.max(raise);
+        let (target, body) = bytes.split_at(usize::from(path_len));
+        let approved = pharos_programs::gateway::approved_bytes(route, target, body);
+        // Its idempotency key (#382, tenants.md), on a marked or keyed
+        // route: begun in the task file before it is sent, so a request
+        // whose outcome is unknown is not sent again unless a person
+        // approves the retry, one at least even on an unmarked route.
+        let key =
+            (need > 0 || keyed).then(|| pharos_programs::gateway::key(self.tenant, id, &approved));
+        let t = self.tasks.find(id).ok_or(status::INTERNAL)?;
+        let retry = key.is_some_and(|k| self.tasks.runtime_begun(t, &k));
+        match pharos_programs::gateway::ask_first(need, keyed, retry) {
+            // Asked, or still waiting: not sent, and the agent learns why
+            // by repeating it.
+            Some((kind @ trust::Kind::Retry, n)) => {
+                let asked = self.approved_call(i, id, limits, p, kind, n, approved);
+                pharos_programs::gateway::retry_answer(asked)?;
+            }
+            Some((kind, n)) => self.approved_call(i, id, limits, p, kind, n, approved)?,
+            None => {}
         }
+        if let Some(k) = key.filter(|_| !retry) {
+            match self.tasks.begin_runtime(&mut self.store, t, k) {
+                Ok(()) => {}
+                Err(tasks::Error::TooLarge) => return Err(status::OVER_LIMIT),
+                Err(e) => return Err(store_error(e)),
+            }
+        }
+        // Not sent after all: a key begun for it ends (a retry's stays, as
+        // the earlier request's outcome is still unknown).
+        let unsent = |rt: &mut Self, e: u8| {
+            if let Some(k) = key.filter(|_| !retry) {
+                let _ = rt.tasks.end_runtime(&mut rt.store, t, &k);
+            }
+            e
+        };
         let agent = limits.entry.name;
         let budget = limits.entry.budget;
-        self.charge(i, &budget, Some(p), |u, g| {
+        let charged = self.charge(i, &budget, Some(p), |u, g| {
             u.send(&budget, g, now, len as u64)
-        })?;
-        let seq = self.intent(agent, id, action::HTTPS, Some(p), gateway::NAME, route)?;
+        });
+        if let Err(e) = charged {
+            return Err(unsent(self, e));
+        }
+        let detail = pharos_programs::gateway::runtime_intent_detail(route, key.as_ref());
+        let seq = match self.intent(agent, id, action::HTTPS, Some(p), gateway::NAME, &detail) {
+            Ok(seq) => seq,
+            Err(e) => return Err(unsent(self, e)),
+        };
         let gw = self.https.as_ref().ok_or(status::INTERNAL)?;
         gw.buffer.write_bytes(0, &bytes);
         let req = GatewayRequest::Request {
             route,
             path_len,
             body_len,
+            key,
         };
         let mut msg = [0u8; 64];
         let n = gateway::encode(&req, &mut msg).ok_or(status::INTERNAL)?;
@@ -3998,10 +4049,19 @@ impl Runtime {
         let fits = a.status == gateway::OK && back <= agent_len && back <= room;
         let mut answer = alloc::vec![0u8; if fits { back } else { 0 }];
         gw.buffer.read_bytes(0, &mut answer);
-        // `status <s> [sent]`: a request the server may have acted on is
-        // marked, its answer failed or not (#293, M6.2 review R-11).
+        // `status <s> [sent][ unknown]`: a request the server may have
+        // acted on is marked, its answer failed or not (#293, M6.2 review
+        // R-11), and one with no answer from the server is unknown (#382).
         let detail = pharos_programs::gateway::runtime_outcome_detail(&a);
         self.outcome(seq, agent, id, action::HTTPS, fits, &detail);
+        // An answer from the server ends its key; an unknown outcome keeps
+        // it begun (#382). A store that does not take the removal leaves
+        // it begun: a later repeat asks a person, never sends unasked.
+        if let Some(k) = key
+            && !pharos_programs::gateway::keeps(&a, retry)
+        {
+            let _ = self.tasks.end_runtime(&mut self.store, t, &k);
+        }
         if a.status == gateway::OK && !fits {
             return Err(status::NO_BUFFER);
         }
@@ -4015,11 +4075,10 @@ impl Runtime {
         Ok(Answered::LEN)
     }
 
-    /// How many people approve a request on `route` (#326): the gateway's
-    /// `MARK`, 0 for a route it does not have (its `REQUEST` refuses it).
-    /// No answer in [`MARK_US`] is `BUSY`: the request would not be served
-    /// either.
-    fn route_mark(&self, route: &[u8], bytes: &[u8], path_len: u16) -> Result<u8, u8> {
+    /// How many people approve a request on `route` (#326), and whether
+    /// its requests are keyed (#382): the gateway's `MARK`. No answer in
+    /// [`MARK_US`] is `BUSY`: the request would not be served either.
+    fn route_mark(&self, route: &[u8], bytes: &[u8], path_len: u16) -> Result<(u8, bool), u8> {
         let gw = self.https.as_ref().ok_or(status::INTERNAL)?;
         // The request goes in our buffer first: the gateway checks it as
         // `REQUEST` would, so no one approves one it refuses (#332).
@@ -4037,8 +4096,8 @@ impl Runtime {
                 .health
                 .call(GATEWAY, &msg[..n], gw.reply, &mut reply, MARK_US)
             {
-                Ok(Received::Message { len: 2, .. }) if reply[0] == gateway::OK => {
-                    Ok(reply[1].min(trust::MAX_APPROVERS))
+                Ok(Received::Message { len: 3, .. }) if reply[0] == gateway::OK => {
+                    Ok((reply[1].min(trust::MAX_APPROVERS), reply[2] != 0))
                 }
                 Ok(Received::Message { len: 1, .. }) => Err(reply[0]),
                 _ => Err(status::BUSY),
@@ -5698,6 +5757,7 @@ fn main(arg: u64) -> u64 {
         next_request: 0,
         short_approvals: matches!(arg.policy, 1 | 5 | 6),
         max_running: arg.running,
+        tenant: arg.tenant,
         groups,
         group_use: alloc::vec![GroupUse::default(); groups.len()],
         infer_health: Health {

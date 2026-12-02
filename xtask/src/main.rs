@@ -4098,8 +4098,9 @@ const APPROVAL_TEST: &str = "approval";
 const APPROVERS: [&str; 2] = ["bob", "carol"];
 /// The bodies, in ask order, with their approved bytes' digests: `a` one
 /// approver; `b` two; `c` two, unanswered; `d` shown logged out; `e`
-/// approved and never sent by the agent; `f` the change, refused; `g`
-/// after `trust` restarted.
+/// approved and never sent by the agent; `f` the change, refused; `k` the
+/// retry of `once`'s request, whose outcome is unknown (#382); `g` after
+/// `trust` restarted.
 const APPROVAL_SCRIPT: &[console::Step] = &[
     ("trust: ready", ""),
     (
@@ -4204,29 +4205,40 @@ const APPROVAL_SCRIPT: &[console::Step] = &[
         "no 6\n",
     ),
     (">ask #6: refused", ""),
+    // #382: `once`'s request, dropped by the server, asked again as a
+    // retry of an unknown outcome on an unmarked route: one approver.
+    (
+        ">ask #7: fetcher task 2 (owner admin) wants to retry an HTTPS request whose outcome is unknown, on route once, 1 approver",
+        "",
+    ),
+    (
+        ">#7: 18 bytes, sha256 26397295; yes 7 26397295 / no 7",
+        "yes 7 26397295\n",
+    ),
+    (">ask #7: approved", ""),
     // `trust` killed and restarted: a new session, and an approval it
     // cannot give the runtime.
     (">trust: ready", "login admin\n"),
     (">passphrase:", "pharos-test-passphrase\n"),
     (">logged in as admin", ""),
     (
-        ">#7: 23 bytes, sha256 7c1d9f9b; yes 7 7c1d9f9b / no 7",
-        "show 7\n",
+        ">#8: 23 bytes, sha256 7c1d9f9b; yes 8 7c1d9f9b / no 8",
+        "show 8\n",
     ),
     (
-        ">#7: 23 bytes, sha256 7c1d9f9b; yes 7 7c1d9f9b / no 7",
-        "yes 7 7c1d9f9b\n",
+        ">#8: 23 bytes, sha256 7c1d9f9b; yes 8 7c1d9f9b / no 8",
+        "yes 8 7c1d9f9b\n",
     ),
     // M6.4 review F9: refused at once, and nothing goes to the gateway;
     // F3: the restarted `trust` ends the ask at its deadline itself.
     (
-        ">ask #7: trust restarted and cannot tell the runtime; nothing approved",
+        ">ask #8: trust restarted and cannot tell the runtime; nothing approved",
         "",
     ),
-    (">ask #7: no answer; refused", ""),
+    (">ask #8: no answer; refused", ""),
 ];
-/// No ask past the seventh, and never the test secret.
-const APPROVAL_REFUSED: &[&str] = &["ask #8", "pharos-test-secret"];
+/// No ask past the eighth, and never the test secret.
+const APPROVAL_REFUSED: &[&str] = &["ask #9", "pharos-test-secret"];
 /// The `vault` kernel's marked routes (#326): `approved`'s request shown
 /// in full and approved with its digest, after `show 1`, so the hash line
 /// is shown to the person logged in whenever the ask came; then `two`'s,
@@ -5500,8 +5512,28 @@ fn approval_audit(image: &Path, server_log: &Path) -> Result<()> {
             ));
         }
     }
+    let key = once_key(&seen)?;
     let streams = store_image::audit(image)?;
     let lines: Vec<&String> = streams.iter().flat_map(|(_, l)| l).collect();
+    // #382: the runtime named the key in each intent, recorded the dropped
+    // request unknown, and asked for its retry as one.
+    let named = format!(
+        " https fetcher task 2/1 https once gateway outcome 0 once key {}",
+        &key[..16]
+    );
+    let intents = lines.iter().filter(|l| l.contains(&named)).count();
+    let unknown = lines
+        .iter()
+        .any(|l| l.contains(" https fetcher task 2/1 ") && l.ends_with(" sent unknown"));
+    if intents != 3 || !unknown {
+        println!("  audit trail:");
+        for l in &lines {
+            println!("    {l}");
+        }
+        return Err(format!(
+            "the trail does not hold `once`'s three keyed intents ({intents}) and its unknown outcome ({unknown})"
+        ));
+    }
     for want in [
         // Each answer as its person, with the ask's task and agent (M6.4
         // review F8, #330): the refused requester, `bob`, his second yes,
@@ -5522,6 +5554,9 @@ fn approval_audit(image: &Path, server_log: &Path) -> Result<()> {
         "approved two 53e4066c",
         "approval approved 89570a61 by 1 for c1",
         "c2 approved status 45",
+        // The retry of an unknown outcome, asked as one (#382).
+        "Event approve fetcher task 2/1 https once  outcome 0 ask #7 retry 18 bytes 26397295 needs 1",
+        "Event approve admin task 2/0  trust outcome 1 ask #7 26397295 fetcher",
     ] {
         if !lines.iter().any(|l| l.contains(want)) {
             println!("  audit trail:");
@@ -5547,6 +5582,30 @@ fn approval_audit(image: &Path, server_log: &Path) -> Result<()> {
         ],
     )?;
     Ok(())
+}
+
+/// The key the `approval` kernel's `once` requests carried (#382), from
+/// the test server's log: its first request dropped, then exactly two
+/// answered (the approved retry and the request after the key ended),
+/// every one with the same 32 hex digits.
+fn once_key(seen: &str) -> Result<String> {
+    let once: Vec<(&str, &str)> = seen
+        .lines()
+        .filter_map(|l| l.strip_prefix("POST /once key "))
+        .filter_map(|l| l.split_once(' '))
+        .collect();
+    let first = once.first().map(|(k, _)| *k).unwrap_or_default();
+    let hex = first.len() == 32 && first.bytes().all(|b| b.is_ascii_hexdigit());
+    let same = once.iter().all(|(k, _)| *k == first);
+    let shape = once.len() == 3
+        && once[0].1 == "dropped"
+        && once[1..].iter().all(|(_, w)| w.starts_with("body "));
+    if !(hex && same && shape) {
+        return Err(format!(
+            "the server did not see `once` dropped, then sent twice with one key:\n{seen}"
+        ));
+    }
+    Ok(first.to_string())
 }
 
 /// After the `bridge` kernel (#300): the guest agent's tasks in the trail.

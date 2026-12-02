@@ -952,9 +952,11 @@ fn vault(c: Client) -> u64 {
 /// The `approval` kernel (#328): `fetcher`'s `approval` task, whose every
 /// ask the runner answers; then, as gateway client 2, the changed body
 /// (`f`) refused, the approved one the agent never sent (`e`) sent once,
-/// and refused a second time; then `trust` killed by the kernel at the
-/// cue, and an `after-trust` task, whose ask the restarted `trust` cannot
-/// answer the runtime about. Each step passed is `ok approval: <step>`.
+/// and refused a second time; then a `retry` task (#382), whose request's
+/// outcome is unknown and is retried on the runner's yes; then `trust`
+/// killed by the kernel at the cue, and an `after-trust` task, whose ask
+/// the restarted `trust` cannot answer the runtime about. Each step passed
+/// is `ok approval: <step>`.
 fn approval(c: Client) -> u64 {
     let say = |line: &[u8]| {
         let _ = debug_write(CONSOLE, line);
@@ -979,6 +981,13 @@ fn approval(c: Client) -> u64 {
         return 1;
     }
     say(b"ok approval: the gateway sends only bytes approved for their client");
+    // #382: a request whose outcome is unknown is `UNKNOWN` when repeated,
+    // and sent again, with its key, only once the runner approves.
+    if run(b"retry", b"retry ok", 60).is_none() {
+        say(b"FAILED approval: the retry task failed");
+        return 1;
+    }
+    say(b"ok approval: an unknown outcome is sent again only on a yes, with its key");
     say(b"approval: kill trust");
     sleep(5_000_000);
     if run(b"after-trust", b"after-trust ok", 60).is_none() {
@@ -1015,6 +1024,7 @@ fn gateway_request(route: &[u8], path: &[u8], body: &[u8]) -> Option<u8> {
         route,
         path_len: path.len() as u16,
         body_len: body.len() as u32,
+        key: None,
     };
     let n = gateway::encode(&req, &mut msg)?;
     let reply = endpoint_create().ok()?;

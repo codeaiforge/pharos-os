@@ -25,6 +25,10 @@
 //! the client, the path, the body's size), so no one is asked to approve
 //! one it would refuse: a refusal is recorded and answered as a bare
 //! status.
+//! Since #382 (tenants.md) `REQUEST` may end with the runtime's 16-byte
+//! idempotency key, which the gateway passes, in hex, in the route's
+//! `key_header` if it names one, and `MARK`'s answer is `[OK, approvers,
+//! keyed]`, `keyed` 1 for a route whose requests the runtime keys.
 //! A `REQUEST` reply is `[status, detail, http (u16), type length,
 //! answer length (u32), stripped, sent]`; a refusal before the request is
 //! sent is a bare status. `sent` is 1 once the request may have reached
@@ -68,6 +72,15 @@ pub const NO_AUDIT: u8 = crate::vault::NO_AUDIT;
 pub const TIMEOUT: u8 = status::OWN + 12;
 /// A marked route's request with no unused approval of its bytes (#325).
 pub const NOT_APPROVED: u8 = status::OWN + 13;
+/// The runtime's answer to a request whose key is begun (#382,
+/// tenants.md): the same request went before and its outcome is unknown,
+/// so it is not sent again until a person approves the retry, which this
+/// answer has asked for; the agent repeats the request to learn the
+/// outcome. Never the gateway's own answer.
+pub const UNKNOWN: u8 = status::OWN + 14;
+/// An idempotency key's length (#382): the runtime's, as an agent's
+/// (`agents::KEY`).
+pub const KEY: usize = 16;
 
 /// Most approvals the gateway holds at once (approval.md).
 pub const MAX_APPROVALS: usize = 4;
@@ -101,6 +114,8 @@ pub enum Request<'a> {
         route: &'a [u8],
         path_len: u16,
         body_len: u32,
+        /// The runtime's idempotency key for it (#382), if it keeps one.
+        key: Option<[u8; KEY]>,
     },
     Info,
     /// How many people approve a request on `route` (#326), its path and
@@ -131,6 +146,10 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
                 route: r.take(n).filter(|n| crate::vault::valid_name(n))?,
                 path_len: r.u16()?,
                 body_len: r.u32()?,
+                key: match r.peek() {
+                    None => None,
+                    Some(_) => Some(r.take(KEY)?.try_into().ok()?),
+                },
             })
         })(),
         common::INFO => Some(Request::Info),
@@ -172,6 +191,7 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
             route,
             path_len,
             body_len,
+            key,
         } => {
             if !crate::vault::valid_name(route) {
                 return None;
@@ -180,6 +200,9 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
             w.bytes(route)?;
             w.u16(path_len)?;
             w.u32(body_len)?;
+            if let Some(k) = key {
+                w.bytes(&k)?;
+            }
         }
         Request::Info => w.bytes(&[VERSION, common::INFO])?,
         Request::Mark {
@@ -289,6 +312,7 @@ mod tests {
                 route: b"issues",
                 path_len: 300,
                 body_len: 70_000,
+                key: None,
             },
             Request::Info,
             Request::Approved {
@@ -314,6 +338,21 @@ mod tests {
             assert_eq!(parse(&long[..=n]), Err(Refused::Bad));
         }
         assert_eq!(parse(&[2, op::REQUEST]), Err(Refused::Version));
+        // The runtime's key (#382): whole, or not at all.
+        let keyed = Request::Request {
+            route: b"issues",
+            path_len: 3,
+            body_len: 4,
+            key: Some([9; KEY]),
+        };
+        let mut out = [0u8; 64];
+        let n = encode(&keyed, &mut out).unwrap();
+        assert_eq!(parse(&out[..n]), Ok(keyed));
+        for cut in n - KEY + 1..n {
+            assert_eq!(parse(&out[..cut]), Err(Refused::Bad), "cut at {cut}");
+        }
+        assert_eq!(parse(&[&out[..n], &[0][..]].concat()), Err(Refused::Bad));
+        assert_ne!(UNKNOWN, NOT_APPROVED);
         let approved = |client, approvers| {
             let mut m = std::vec![1, op::APPROVED, 1, b'a', client, approvers];
             m.extend_from_slice(&[0; 32]);
@@ -344,6 +383,7 @@ mod tests {
             route: b"a.b",
             path_len: 1,
             body_len: 0,
+            key: None,
         };
         assert_eq!(encode(&bad, &mut [0u8; 32]), None);
         let a = Answered {

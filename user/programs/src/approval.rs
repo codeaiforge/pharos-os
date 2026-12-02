@@ -71,7 +71,8 @@ pub fn line<'a>(bytes: &[u8], index: usize, out: &'a mut [u8; LINE_TEXT]) -> &'a
 /// body`), or the destination and an empty target for [`Kind::Send`]
 /// (`address:port ‖ 0 ‖ data`), then the body or the data, which may hold
 /// any byte. A [`Kind::Policy`] load (#337) is `header ‖ 0 ‖ diff`: a line
-/// of printable text, an empty target, and the diff's printable lines.
+/// of printable text, an empty target, and the diff's printable lines. A
+/// [`Kind::Retry`] (#382) is an HTTPS request's again.
 pub fn parts(kind: Kind, bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let zero = |b: &[u8]| b.iter().position(|&c| c == 0);
     let first = zero(bytes)?;
@@ -79,7 +80,7 @@ pub fn parts(kind: Kind, bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let printable = |b: &[u8]| !b.is_empty() && b.iter().all(|c| c.is_ascii_graphic());
     match kind {
         Kind::Send => printable(head).then_some((head, &[][..], rest)),
-        Kind::Https => {
+        Kind::Https | Kind::Retry => {
             let second = zero(rest)?;
             let (target, body) = (&rest[..second], &rest[second + 1..]);
             (pharos_proto::trust::valid_name(head)
@@ -199,6 +200,7 @@ pub fn ask_detail(ask: u16, kind: Kind, bytes: &[u8], approvers: u8) -> Vec<u8> 
         Kind::Https => b"https",
         Kind::Send => b"send",
         Kind::Policy => b"policy",
+        Kind::Retry => b"retry",
     };
     let mut d = Vec::with_capacity(48);
     d.extend_from_slice(b"ask #");
@@ -296,6 +298,8 @@ mod tests {
         let hex = hex8(&digest(b));
         let want = [&b"ask #2 https 18 bytes "[..], &hex, b" needs 2"].concat();
         assert_eq!(ask_detail(2, Kind::Https, b, 2), want);
+        let retry = [&b"ask #2 retry 18 bytes "[..], &hex, b" needs 1"].concat();
+        assert_eq!(ask_detail(2, Kind::Retry, b, 1), retry, "#382");
         // An expiry is no refusal, and a mismatch no person's no.
         assert_eq!(
             ended(Resolution::Unanswered, false),
@@ -480,6 +484,9 @@ mod tests {
         assert_eq!(parts(Kind::Https, b"issues\0repos\0"), None, "no /");
         assert_eq!(parts(Kind::Https, b"bad route\0/x\0"), None);
         assert_eq!(parts(Kind::Https, b"issues\0/x"), None, "one zero");
+        // A retry's bytes are a request's (#382).
+        assert_eq!(parts(Kind::Retry, https), parts(Kind::Https, https));
+        assert_eq!(parts(Kind::Retry, b"issues\0/x"), None);
         let policy = b"version 3 (sha256 1f0c9a2e), now compiled\0- w pages 2 -> 1\n";
         assert_eq!(
             parts(Kind::Policy, policy),

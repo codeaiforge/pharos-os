@@ -230,6 +230,7 @@ impl Evidence {
             route: ROUTE,
             path_len: PATH.len() as u16,
             body_len: body.len() as u32,
+            key: None,
         };
         let mut msg = [0u8; 64];
         let n = gateway::encode(&req, &mut msg).ok_or(Failure::Answer)?;

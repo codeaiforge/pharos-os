@@ -140,6 +140,9 @@ pub enum Kind {
     /// diff`, the header its version, SHA-256 prefix, and the policy in
     /// force, the diff `pharos_proto::policy::diff`'s lines.
     Policy = 3,
+    /// A gateway request again, as [`Kind::Https`]'s bytes, whose earlier
+    /// sending's outcome is unknown (#382, tenants.md): the page says so.
+    Retry = 4,
 }
 
 /// Longest `POLICY` line (#337): it fits `tell_trust`'s message.
@@ -676,6 +679,7 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
                     1 => Kind::Https,
                     2 => Kind::Send,
                     3 => Kind::Policy,
+                    4 => Kind::Retry,
                     _ => return None,
                 },
                 approvers: r.u8().filter(|a| (1..=MAX_APPROVERS).contains(a))?,
@@ -1452,6 +1456,16 @@ mod tests {
                 length: MAX_PAYLOAD as u16,
                 wait_ms: u32::MAX,
             },
+            // A retry of an unknown outcome (#382).
+            Request::Ask {
+                number: 5,
+                name: b"fetcher",
+                task: 8,
+                kind: Kind::Retry,
+                approvers: 1,
+                length: 18,
+                wait_ms: 5_000,
+            },
             Request::Revoked {
                 outcome: Outcome::NotHeld,
                 name: b"worker",
@@ -1650,6 +1664,13 @@ mod tests {
                 ..
             })
         ));
+        assert!(matches!(
+            parse(&ask(4, 1, 5)),
+            Ok(Request::Ask {
+                kind: Kind::Retry,
+                ..
+            })
+        ));
         // A `POLICY` line: printable, 1 to MAX_POLICY_LINE bytes.
         let line = |text: &[u8]| [&[VERSION, op::POLICY, text.len() as u8][..], text].concat();
         assert!(parse(&line(b"refused version 3: not newer than 3")).is_ok());
@@ -1664,7 +1685,7 @@ mod tests {
         );
         for (bad, why) in [
             (ask(0, 1, 5), "kind 0"),
-            (ask(4, 1, 5), "kind 4"),
+            (ask(5, 1, 5), "kind 5"),
             (ask(2, 0, 5), "no approver"),
             (ask(2, 3, 5), "three approvers"),
             (ask(2, 1, 0), "empty"),

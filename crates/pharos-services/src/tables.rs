@@ -878,6 +878,8 @@ const SECRETS_ROUTES: [Route; 3] = [
         clients: &[1],
         approve: Approve::None,
         quiet: false,
+        keyed: false,
+        key_header: None,
     },
     Route {
         name: "missing",
@@ -893,6 +895,8 @@ const SECRETS_ROUTES: [Route; 3] = [
         clients: &[1],
         approve: Approve::None,
         quiet: false,
+        keyed: false,
+        key_header: None,
     },
     Route {
         name: "open",
@@ -908,6 +912,8 @@ const SECRETS_ROUTES: [Route; 3] = [
         clients: &[1],
         approve: Approve::None,
         quiet: false,
+        keyed: false,
+        key_header: None,
     },
 ];
 
@@ -1035,6 +1041,8 @@ const fn bearer(name: &'static str, method: &'static str, path: &'static str) ->
         clients: &[1],
         approve: Approve::None,
         quiet: false,
+        keyed: false,
+        key_header: None,
     }
 }
 
@@ -1043,8 +1051,10 @@ const fn bearer(name: &'static str, method: &'static str, path: &'static str) ->
 /// (a secret the file lacks), `other`, which `fetcher` is not granted, and
 /// `approved` (#325), marked for one approver, which the gateway refuses
 /// without an approval from `trust`, and which `agentclient` 17 also asks
-/// for directly (client 2); and `two` (#326), marked for two.
-const VAULT_ROUTES: [Route; 7] = [
+/// for directly (client 2); `two` (#326), marked for two; and `once`
+/// (#382), keyed and passing the key as `Idempotency-Key`, on which the
+/// server drops a key's first request unanswered and answers its second.
+const VAULT_ROUTES: [Route; 8] = [
     bearer("items", "GET", "/items"),
     bearer("echo", "GET", "/echo"),
     Route {
@@ -1070,6 +1080,13 @@ const VAULT_ROUTES: [Route; 7] = [
         approve: Approve::Two,
         quiet: false,
         ..bearer("two", "POST", "/items")
+    },
+    Route {
+        max_body: 1024,
+        headers: &[("Content-Type", "application/json")],
+        keyed: true,
+        key_header: Some("Idempotency-Key"),
+        ..bearer("once", "POST", "/once")
     },
 ];
 
@@ -1229,6 +1246,8 @@ pub const EVIDENCE_ROUTES: [Route; 1] = [Route {
     clients: &[2],
     approve: Approve::None,
     quiet: true,
+    keyed: false,
+    key_header: None,
 }];
 
 /// The `evidence` kernel (#352, evidence.md): the boot services up to
@@ -1367,6 +1386,8 @@ const fn provider(
         clients: &[crate::GATEWAY_BROKER],
         approve: Approve::None,
         quiet: false,
+        keyed: false,
+        key_header: None,
     }
 }
 

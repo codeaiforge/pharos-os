@@ -134,6 +134,9 @@ pub struct Head<'a> {
     pub headers: &'a [(&'a str, &'a str)],
     /// The secret's header name and `prefix ‖ value`.
     pub secret: Option<(&'a str, &'a [u8])>,
+    /// The route's key header and the runtime's idempotency key in hex
+    /// (#382, tenants.md).
+    pub key: Option<(&'a str, &'a [u8])>,
     pub body_len: usize,
 }
 
@@ -152,7 +155,7 @@ pub fn write_head(head: &Head<'_>, out: &mut [u8]) -> Option<usize> {
     for (name, value) in head.headers {
         line(&mut w, &[name.as_bytes(), b": ", value.as_bytes()])?;
     }
-    if let Some((name, line_value)) = head.secret {
+    for (name, line_value) in [head.secret, head.key].into_iter().flatten() {
         line(&mut w, &[name.as_bytes(), b": ", line_value])?;
     }
     if takes_body(head.method) {
@@ -534,6 +537,7 @@ mod tests {
             host: b"api.example.test",
             headers: &[("Accept", "application/json")],
             secret: Some(("Authorization", b"Bearer tok")),
+            key: None,
             body_len: 42,
         };
         let n = write_head(&head, &mut out).unwrap();
@@ -553,6 +557,17 @@ mod tests {
         let n = write_head(&get, &mut out).unwrap();
         assert!(!out[..n].windows(14).any(|w| w == b"Content-Length"));
         assert_eq!(write_head(&get, &mut [0u8; 20]), None);
+        // The runtime's key, after the secret (#382).
+        let keyed = Head {
+            key: Some(("Idempotency-Key", b"00ff")),
+            ..head
+        };
+        let n = write_head(&keyed, &mut out).unwrap();
+        let text = &out[..n];
+        let at = |w: &[u8]| text.windows(w.len()).position(|x| x == w);
+        let key = at(b"\r\nIdempotency-Key: 00ff\r\n").unwrap();
+        assert!(at(b"Authorization: Bearer tok").unwrap() < key);
+        assert!(key < at(b"Content-Length").unwrap());
     }
 
     fn parse(raw: &[u8], complete: bool, max: usize) -> Result<(u16, Vec<u8>, Vec<u8>), u8> {
@@ -906,6 +921,7 @@ mod tests {
                 host: b"api.test",
                 headers: &[],
                 secret: Some(("Authorization", b"Bearer v")),
+                key: None,
                 body_len: 0,
             };
             let mut out = [0u8; 512];

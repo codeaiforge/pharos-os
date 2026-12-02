@@ -40,8 +40,12 @@ pub const DIR: &[u8] = b"tasks/";
 const MAGIC: &[u8; 4] = b"PTSK";
 /// Format 2 (#134) adds the parent task and delegated permissions, format
 /// 3 (#207) what was revoked from or refused to the task, format 4 (#381)
-/// its correlation and depth; older records are still read, without them.
-const FORMAT: u8 = 4;
+/// its correlation and depth, format 5 (#382) the runtime's own keys;
+/// older records are still read, without them.
+const FORMAT: u8 = 5;
+/// Most keys the runtime keeps begun for one task's gateway requests
+/// (#382, tenants.md): requests whose outcome is unknown.
+pub const MAX_RUNTIME_KEYS: usize = 8;
 /// Most permissions delegated to one subtask (#135).
 pub const MAX_DELEGATED: usize = 4;
 /// Most permissions revoked from, and refused to, one task (#207).
@@ -93,6 +97,11 @@ pub struct Task {
     /// 0 for a root task; a subtask one more than its supervisor's attempt
     /// had reached (#381). At most `manifest::MAX_DEPTH`.
     pub depth: u32,
+    /// The runtime's idempotency keys of gateway requests begun and not
+    /// known to have ended (#382), at most [`MAX_RUNTIME_KEYS`]. Apart from
+    /// [`Self::keys`]: an agent's `BEGIN` and `END` never reach them, and
+    /// `FORGET` takes only an ended task.
+    pub runtime_keys: Vec<[u8; KEY]>,
 }
 
 /// What `BEGIN` answers.
@@ -172,6 +181,10 @@ impl Task {
         }
         put_u32(&mut out, self.correlation);
         out.push(self.depth.min(MAX_DEPTH) as u8);
+        out.push(self.runtime_keys.len() as u8);
+        for k in &self.runtime_keys {
+            out.extend_from_slice(k);
+        }
         out
     }
 
@@ -251,7 +264,20 @@ impl Task {
             depth = u32::from(r.u8()?);
             (depth <= MAX_DEPTH).then_some(())?;
         }
+        let mut runtime_keys: Vec<[u8; KEY]> = Vec::new();
+        if format >= 5 {
+            let n = usize::from(r.u8()?);
+            (n <= MAX_RUNTIME_KEYS).then_some(())?;
+            for _ in 0..n {
+                let k: [u8; KEY] = r.take(KEY)?.try_into().ok()?;
+                if runtime_keys.contains(&k) {
+                    return None;
+                }
+                runtime_keys.push(k);
+            }
+        }
         r.is_empty().then_some(Self {
+            runtime_keys,
             correlation,
             depth,
             parent,
@@ -406,6 +432,7 @@ impl Tasks {
             refused: Vec::new(),
             correlation,
             depth,
+            runtime_keys: Vec::new(),
         };
         self.save(f, None, task)?;
         Ok(id)
@@ -566,6 +593,49 @@ impl Tasks {
             Some(_) => return Err(Error::Busy),
             None => k.done = Some(result.to_vec()),
         }
+        self.save(f, Some(i), t)
+    }
+
+    /// Whether the runtime's key `key` is begun on task `i` (#382): a
+    /// request with it went and its outcome is unknown.
+    pub fn runtime_begun(&self, i: usize, key: &[u8; KEY]) -> bool {
+        self.list[i].runtime_keys.contains(key)
+    }
+
+    /// Stores the runtime's key `key` as begun on task `i` before its
+    /// request is sent (#382); already begun, nothing to write. At most
+    /// [`MAX_RUNTIME_KEYS`]: `TooLarge` past them, and the request is not
+    /// sent.
+    pub fn begin_runtime(
+        &mut self,
+        f: &mut impl Files,
+        i: usize,
+        key: [u8; KEY],
+    ) -> Result<(), Error> {
+        if self.runtime_begun(i, &key) {
+            return Ok(());
+        }
+        let mut t = self.list[i].clone();
+        if t.runtime_keys.len() >= MAX_RUNTIME_KEYS {
+            return Err(Error::TooLarge);
+        }
+        t.runtime_keys.push(key);
+        self.save(f, Some(i), t)
+    }
+
+    /// Removes the runtime's key `key` from task `i` once its request's
+    /// outcome is known (#382); not begun, nothing to write.
+    pub fn end_runtime(
+        &mut self,
+        f: &mut impl Files,
+        i: usize,
+        key: &[u8; KEY],
+    ) -> Result<(), Error> {
+        if !self.runtime_begun(i, key) {
+            return Ok(());
+        }
+        let mut t = self.list[i].clone();
+        t.runtime_keys.retain(|k| k != key);
         self.save(f, Some(i), t)
     }
 
@@ -736,6 +806,7 @@ mod tests {
             refused: std::vec![Permission::Model(3), Permission::DataWrite],
             correlation: 1,
             depth: 2,
+            runtime_keys: std::vec![[5; KEY], [6; KEY]],
         }
     }
 
@@ -746,7 +817,12 @@ mod tests {
         t.delegated.clear();
         t.revoked.clear();
         t.refused.clear();
+        t.runtime_keys.clear();
         let mut b = t.encode();
+        // Format 4: no runtime keys (#382).
+        b[4] = 4;
+        b.truncate(b.len() - 1);
+        assert_eq!(Task::decode(&b), Some(t.clone()));
         // Format 3: no correlation or depth (#381): a root task is its own
         // chain, at 0.
         b[4] = 3;
@@ -762,22 +838,94 @@ mod tests {
         b[4] = 1;
         b.truncate(b.len() - 5);
         assert_eq!(Task::decode(&b), Some(t));
-        b[4] = 5;
+        b[4] = 6;
         assert_eq!(Task::decode(&b), None, "an unknown format");
         // A subtask of format 3 joins its parent's chain at 1.
         let mut sub = task();
+        sub.runtime_keys.clear();
         let mut b = sub.encode();
         b[4] = 3;
-        b.truncate(b.len() - 5);
+        b.truncate(b.len() - 6);
         (sub.correlation, sub.depth) = (3, 1);
         assert_eq!(Task::decode(&b), Some(sub));
-        // Format 4 keeps both, and refuses a depth past 32.
+        // Format 5 keeps both and the runtime's keys, and refuses a depth
+        // past 32.
         let t = task();
         let mut b = t.encode();
         assert_eq!(Task::decode(&b), Some(t));
-        let last = b.len() - 1;
-        b[last] = 33;
+        let depth = b.len() - 1 - 2 * KEY - 1;
+        b[depth] = 33;
         assert_eq!(Task::decode(&b), None, "too deep");
+    }
+
+    #[test]
+    fn runtime_keys_are_bounded_and_never_twice() {
+        // #382: at most MAX_RUNTIME_KEYS, each once, and every byte read.
+        let mut t = task();
+        t.runtime_keys = (0..MAX_RUNTIME_KEYS as u8).map(|n| [n; KEY]).collect();
+        let b = t.encode();
+        assert_eq!(Task::decode(&b), Some(t.clone()));
+        let count = b.len() - 1 - MAX_RUNTIME_KEYS * KEY;
+        let mut over = b.clone();
+        over[count] = MAX_RUNTIME_KEYS as u8 + 1;
+        over.extend_from_slice(&[99; KEY]);
+        assert_eq!(Task::decode(&over), None, "more than the bound");
+        let mut twice = b.clone();
+        let last = twice.len() - KEY;
+        twice[last..].copy_from_slice(&[0; KEY]);
+        assert_eq!(Task::decode(&twice), None, "a key twice");
+        assert_eq!(Task::decode(&b[..b.len() - 1]), None, "cut");
+    }
+
+    #[test]
+    fn the_runtimes_keys_are_its_own() {
+        // #382, tenants.md: begun before a request is sent, removed once
+        // its outcome is known, at most 8, kept across a restart, and out
+        // of an agent's reach.
+        let mut f = Mem::default();
+        let (mut tasks, _) = load(&mut f);
+        let id = tasks.submit(&mut f, b"worker", &[], b"in").unwrap();
+        let i = tasks.find(id).unwrap();
+        let k = [7; KEY];
+        assert!(!tasks.runtime_begun(i, &k));
+        tasks.begin_runtime(&mut f, i, k).unwrap();
+        let writes = f.writes;
+        tasks.begin_runtime(&mut f, i, k).unwrap();
+        assert_eq!(f.writes, writes, "begun already: nothing written");
+        // Unknown across a restart of the runtime.
+        let (mut tasks, _) = load(&mut f);
+        assert!(tasks.runtime_begun(i, &k));
+        // An agent's END does not find it, and its BEGIN of the same bytes
+        // is its own key, which leaves the runtime's begun.
+        assert_eq!(tasks.end(&mut f, i, k, b"done"), Err(Error::NotFound));
+        assert_eq!(tasks.begin(&mut f, i, k), Ok(Begin::Go));
+        tasks.end(&mut f, i, k, b"done").unwrap();
+        assert!(tasks.runtime_begun(i, &k));
+        assert_eq!(tasks.list[i].runtime_keys, [k]);
+        // A store that fails leaves it as it was.
+        let mut broken = Mem {
+            left: Some(0),
+            ..f.after_crash()
+        };
+        assert_eq!(tasks.end_runtime(&mut broken, i, &k), Err(Error::Store));
+        assert!(tasks.runtime_begun(i, &k));
+        // Known: removed, and so after a restart.
+        tasks.end_runtime(&mut f, i, &k).unwrap();
+        assert!(!tasks.runtime_begun(i, &k));
+        let writes = f.writes;
+        tasks.end_runtime(&mut f, i, &k).unwrap();
+        assert_eq!(f.writes, writes, "not begun: nothing written");
+        let (mut tasks, _) = load(&mut f);
+        assert!(!tasks.runtime_begun(i, &k));
+        // At most MAX_RUNTIME_KEYS, apart from the agent's 32.
+        for n in 0..MAX_RUNTIME_KEYS as u8 {
+            tasks.begin_runtime(&mut f, i, [n; KEY]).unwrap();
+        }
+        assert_eq!(
+            tasks.begin_runtime(&mut f, i, [200; KEY]),
+            Err(Error::TooLarge)
+        );
+        assert_eq!(tasks.begin(&mut f, i, [200; KEY]), Ok(Begin::Go));
     }
 
     #[test]

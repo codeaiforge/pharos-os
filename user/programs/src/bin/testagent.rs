@@ -2279,14 +2279,53 @@ impl Agent {
     /// A request on a marked route (#326): repeated, as `send` is, while it
     /// is `PENDING`, for at most 100 s; the answer it ends with.
     fn request_approved(&self, route: &[u8], path: &[u8], body: &[u8]) -> (Answered, Vec<u8>) {
+        self.request_while(agents::PENDING, route, path, body)
+    }
+
+    /// A request repeated while it answers `status`, every 200 ms for at
+    /// most 100 s; the answer it ends with.
+    fn request_while(
+        &self,
+        status: u8,
+        route: &[u8],
+        path: &[u8],
+        body: &[u8],
+    ) -> (Answered, Vec<u8>) {
         for _ in 0..500 {
             let (a, got) = self.request(route, path, body);
-            if a.status != agents::PENDING {
+            if a.status != status {
                 return (a, got);
             }
             sleep(200_000);
         }
         self.request(route, path, body)
+    }
+
+    /// The `approval` kernel's retry of an unknown outcome (#382,
+    /// tenants.md): on the keyed route `once`, the server drops the
+    /// request unanswered, so its outcome is unknown; the same request
+    /// again is `UNKNOWN`, not sent, and asks a person; once the runner
+    /// approves the retry, it is sent with the same key and answered; then
+    /// its key has ended, and the same request goes unasked.
+    fn retry(&self) -> u64 {
+        let body = b"{\"k\":1}";
+        let (a, _) = self.request(b"once", b"/once", body);
+        if a.status == gateway::OK || !a.sent || a.http != 0 {
+            return self.fail(b"retry: the dropped request's outcome is not unknown");
+        }
+        let (a, _) = self.request(b"once", b"/once", body);
+        if a.status != gateway::UNKNOWN || a.sent {
+            return self.fail(b"retry: the repeat of an unknown outcome was not UNKNOWN");
+        }
+        let (a, got) = self.request_while(gateway::UNKNOWN, b"once", b"/once", body);
+        if (a.status, a.http) != (gateway::OK, 201) || !got.ends_with(b"created 7") {
+            return self.fail(b"retry: the approved retry was not sent and answered");
+        }
+        let (a, _) = self.request(b"once", b"/once", body);
+        if (a.status, a.http) != (gateway::OK, 201) {
+            return self.fail(b"retry: an answered request's key did not end");
+        }
+        self.complete(b"retry ok")
     }
 
     /// The `vault` kernel's agent (#284, gateway.md): a granted request
@@ -3098,6 +3137,7 @@ fn main(_: u64) -> u64 {
         b"again" => a.https_again(),
         b"approval" => a.approval(),
         b"after-trust" => a.after_trust(),
+        b"retry" => a.retry(),
         b"hostile" => a.hostile(),
         b"spend" => a.spend(),
         b"glut" => a.glut(),

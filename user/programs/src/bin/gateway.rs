@@ -26,7 +26,10 @@
 //! approval goes only with an unused one of its own bytes, by at least the
 //! mark's approvers, which it uses up; else it is `NOT_APPROVED`, recorded,
 //! before anything is released or opened. A restarted gateway holds none.
-//! `MARK` (#326) tells a client a route's mark, so the runtime asks first.
+//! `MARK` (#326) tells a client a route's mark, so the runtime asks first,
+//! and since #382 whether the route is keyed. A `REQUEST` may carry the
+//! runtime's idempotency key, passed in hex in the route's key header if
+//! it names one (tenants.md); the gateway keeps no keys itself.
 
 #![no_std]
 #![no_main]
@@ -146,9 +149,13 @@ impl Gateway {
                 route,
                 path_len,
                 body_len,
+                key,
             } => {
                 let a = match client {
-                    Some(c) => self.request(c, route, path_len.into(), body_len as usize),
+                    Some(c) => {
+                        let lens = (path_len.into(), body_len as usize);
+                        self.request(c, route, lens, key.as_ref())
+                    }
                     None => self.refused(NO_ACCESS, &logic::refusal_detail(0, route, NO_ACCESS)),
                 };
                 answer(cap, &a.encode());
@@ -176,7 +183,7 @@ impl Gateway {
                         .status),
                 };
                 match status {
-                    Ok(m) => answer(cap, &[OK, m]),
+                    Ok((m, keyed)) => answer(cap, &[OK, m, keyed.into()]),
                     Err(s) => answer(cap, &[s]),
                 }
             }
@@ -232,15 +239,15 @@ impl Gateway {
     }
 
     /// `MARK` from `client` (#326, #332): the route's mark for the
-    /// request in its buffer, or the status `REQUEST` would refuse it with,
-    /// recorded as that refusal is.
+    /// request in its buffer and whether it is keyed (#382), or the status
+    /// `REQUEST` would refuse it with, recorded as that refusal is.
     fn mark(
         &mut self,
         client: u8,
         name: &[u8],
         path_len: usize,
         body_len: usize,
-    ) -> Result<u8, u8> {
+    ) -> Result<(u8, bool), u8> {
         let route = self.routes.iter().find(|r| r.name.as_bytes() == name);
         let buffer = self.clients[usize::from(client) - 1].as_ref();
         let Some(b) = buffer.filter(|b| path_len + body_len <= b.len()) else {
@@ -250,7 +257,7 @@ impl Gateway {
         let mut target = vec![0u8; path_len];
         b.read_bytes(0, &mut target);
         match logic::check(route, client, &target, body_len) {
-            Ok(r) => Ok(r.approve.count()),
+            Ok(r) => Ok((r.approve.count(), r.keyed)),
             Err(s) => {
                 let d = logic::refusal_detail(client, name, s);
                 Err(self.refused(s, &d).status)
@@ -258,8 +265,15 @@ impl Gateway {
         }
     }
 
-    /// One request from `client`; what to answer.
-    fn request(&mut self, client: u8, name: &[u8], path_len: usize, body_len: usize) -> Answered {
+    /// One request from `client`, with the runtime's key if it keeps one
+    /// (#382); what to answer.
+    fn request(
+        &mut self,
+        client: u8,
+        name: &[u8],
+        (path_len, body_len): (usize, usize),
+        key: Option<&[u8; gateway::KEY]>,
+    ) -> Answered {
         let found = self.routes.iter().position(|r| r.name.as_bytes() == name);
         let route = found.map(|i| &self.routes[i]);
         // A route is a byte at the vault (at most 32 per table).
@@ -314,7 +328,7 @@ impl Gateway {
         // from here says so, a failure too (#293, M6.2 review R-11).
         let mut sent = false;
         let (mut a, bytes) =
-            match self.exchange(index, r, &target, &body, room, deadline, &mut sent) {
+            match self.exchange(index, r, (&target, &body, key), room, deadline, &mut sent) {
                 Ok((bytes, a)) => (a, Some(bytes)),
                 Err(a) => (a, None),
             };
@@ -373,8 +387,7 @@ impl Gateway {
         &mut self,
         index: u8,
         r: &Route,
-        target: &[u8],
-        body: &[u8],
+        (target, body, key): (&[u8], &[u8], Option<&[u8; gateway::KEY]>),
         room: usize,
         deadline: u64,
         sent: &mut bool,
@@ -402,7 +415,7 @@ impl Gateway {
                 return Err(failed(TIMEOUT, 0, 0));
             }
         };
-        let request = logic::request(r, host, target, &secret, body);
+        let request = logic::request(r, host, target, &secret, body, key);
         logic::erase(&mut secret);
         let result = match request {
             Some(mut bytes) => {

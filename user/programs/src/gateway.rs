@@ -8,9 +8,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use pharos_proto::gateway::{
-    APPROVAL_US, Answered, BAD_REQUEST, BUSY, MAX_APPROVALS, NO_ACCESS, NOT_FOUND, OK, TOO_LARGE,
+    APPROVAL_US, Answered, BAD_REQUEST, BUSY, KEY, MAX_APPROVALS, NO_ACCESS, NOT_FOUND, OK, TLS,
+    TOO_LARGE,
 };
 use pharos_proto::http::{self, Head};
+use pharos_proto::trust::Kind;
 use pharos_services::Route;
 
 /// Most bytes of a request head the gateway writes: the request line with
@@ -41,21 +43,25 @@ pub fn check<'r>(
 }
 
 /// The whole request: the head, with `secret` (`prefix ‖ value`) in the
-/// route's header, then the body.
+/// route's header and the runtime's idempotency `key` in hex in the
+/// route's key header if it names one (#382), then the body.
 pub fn request(
     route: &Route,
     host: &[u8],
     target: &[u8],
     secret: &[u8],
     body: &[u8],
+    key: Option<&[u8; KEY]>,
 ) -> Option<Vec<u8>> {
     let mut out = vec![0u8; MAX_HEAD + body.len()];
+    let hex = key.map(key_hex);
     let head = Head {
         method: route.method,
         target,
         host,
         headers: route.headers,
         secret: route.secret.map(|_| (route.header.0, secret)),
+        key: route.key_header.zip(hex.as_ref().map(|h| &h[..])),
         body_len: body.len(),
     };
     let n = http::write_head(&head, &mut out[..MAX_HEAD])?;
@@ -290,21 +296,103 @@ pub fn outcome_detail(a: &Answered) -> Vec<u8> {
 }
 
 /// The runtime's outcome detail for a gateway request (#293): `status <s>
-/// [sent]`, the gateway's status and its `sent` mark.
+/// [sent][ unknown]`, the gateway's status, its `sent` mark, and, since
+/// #382, `unknown` for a request that may have reached the server with no
+/// answer from it ([`unknown`]), in place of #375's bare `status 9 sent`.
 pub fn runtime_outcome_detail(a: &Answered) -> Vec<u8> {
-    let mut d = Vec::with_capacity(16);
+    let mut d = Vec::with_capacity(24);
     d.extend_from_slice(b"status ");
     number(&mut d, a.status.into());
     if a.sent {
         d.extend_from_slice(b" sent");
     }
+    if unknown(a) {
+        d.extend_from_slice(b" unknown");
+    }
     d
+}
+
+/// Whether `a` leaves the request's outcome unknown (#382, tenants.md):
+/// it may have reached the server (`sent`), and no HTTP status came back
+/// from it (on `TLS`, `http` is the TLS service's reason, not the
+/// server's). No answer from the gateway at all ([`unanswered`]) is one.
+pub fn unknown(a: &Answered) -> bool {
+    a.sent && (a.http == 0 || a.status == TLS)
+}
+
+/// Whether the runtime keeps a request's key begun after answer `a`
+/// (#382): an answer from the server ends it, and so does a refusal before
+/// sending, unless the request was the approved `retry` of an earlier one
+/// whose outcome is still unknown: what this one did not send says nothing
+/// of that one.
+pub fn keeps(a: &Answered, retry: bool) -> bool {
+    unknown(a) || (retry && !a.sent)
+}
+
+/// What the runtime asks before it sends a request (#326, #382), from the
+/// approvers it `need`s (the route's mark or the manifest's), whether the
+/// route is `keyed`, and whether the request's key is `begun`: a request
+/// whose key is begun went before with an unknown outcome, so it is a
+/// retry, asked as one of at least one approver even on an unmarked route;
+/// else a marked request is asked as itself, and an unmarked one is not.
+pub fn ask_first(need: u8, keyed: bool, begun: bool) -> Option<(Kind, u8)> {
+    match (begun && (keyed || need > 0), need) {
+        (true, n) => Some((Kind::Retry, n.max(1))),
+        (false, 0) => None,
+        (false, n) => Some((Kind::Https, n)),
+    }
+}
+
+/// The agent's answer while a retry's ask is open (#382): `UNKNOWN` in
+/// place of `PENDING`, as the request was not sent and its earlier
+/// outcome is still unknown; an approved retry goes on, and a refusal is
+/// the ask's.
+pub fn retry_answer(asked: Result<(), u8>) -> Result<(), u8> {
+    asked.map_err(|e| match e {
+        pharos_proto::agents::PENDING => pharos_proto::gateway::UNKNOWN,
+        other => other,
+    })
+}
+
+/// The runtime's idempotency key for a request (#382, tenants.md): the
+/// first 16 bytes of SHA-256 over its tenant, its task, and the SHA-256
+/// of its approved bytes ([`approved_bytes`]). The tenant is the runtime's
+/// tenant number, which it knows from its argument (it does not know the
+/// tenant's name), and the task is little-endian.
+pub fn key(tenant: u8, task: u32, approved: &[u8]) -> [u8; KEY] {
+    let digest = pharos_crypto::sha256(&[approved]);
+    let whole = pharos_crypto::sha256(&[&[tenant], &task.to_le_bytes(), &digest]);
+    let mut k = [0u8; KEY];
+    k.copy_from_slice(&whole[..KEY]);
+    k
+}
+
+/// A key in lowercase hex, as the gateway passes it to the server.
+pub fn key_hex(key: &[u8; KEY]) -> [u8; 2 * KEY] {
+    let mut out = [0u8; 2 * KEY];
+    for (i, b) in key.iter().enumerate() {
+        out[2 * i] = hex(b >> 4);
+        out[2 * i + 1] = hex(b & 15);
+    }
+    out
+}
+
+/// The runtime's `https` intent detail (#382): the route, and for a keyed
+/// request ` key <16 hex>`, the key's first 8 bytes (at most 53 bytes).
+pub fn runtime_intent_detail(route: &[u8], key: Option<&[u8; KEY]>) -> Vec<u8> {
+    let mut d = Vec::from(route);
+    if let Some(k) = key {
+        d.extend_from_slice(b" key ");
+        d.extend_from_slice(&key_hex(k)[..16]);
+    }
+    cut(d)
 }
 
 /// What the runtime records when the gateway did not answer within its
 /// wait (#375): `INTERNAL`, marked `sent`. The gateway may have begun
 /// writing the request, so the server may have acted on it: the outcome
-/// is unknown, never recorded as a request that did not leave.
+/// is unknown (`status 9 sent unknown` since #382), never recorded as a
+/// request that did not leave.
 pub fn unanswered() -> Answered {
     Answered {
         status: pharos_proto::status::INTERNAL,
@@ -564,6 +652,96 @@ mod tests {
     }
 
     #[test]
+    fn a_key_names_the_tenant_the_task_and_the_approved_bytes() {
+        // #382, tenants.md: 16 bytes of SHA-256(tenant ‖ task ‖
+        // SHA-256(approved bytes)).
+        let bytes = approved_bytes(b"once", b"/once", b"{\"k\":1}");
+        let inner = pharos_crypto::sha256(&[&bytes]);
+        let whole = pharos_crypto::sha256(&[&[0], &2u32.to_le_bytes(), &inner]);
+        let k = key(0, 2, &bytes);
+        assert_eq!(k[..], whole[..KEY]);
+        // Each part changes it.
+        assert_ne!(key(1, 2, &bytes), k, "another tenant");
+        assert_ne!(key(0, 3, &bytes), k, "another task");
+        let other = approved_bytes(b"once", b"/once", b"{\"k\":2}");
+        assert_ne!(key(0, 2, &other), k, "other bytes");
+        let route = approved_bytes(b"post", b"/once", b"{\"k\":1}");
+        assert_ne!(key(0, 2, &route), k, "another route");
+        // The same request in the same task shares it.
+        assert_eq!(key(0, 2, &bytes), k);
+        let hex = key_hex(&[0x0f; KEY]);
+        assert_eq!(&hex[..], "0f".repeat(KEY).as_bytes());
+        // Named in the runtime's intent, by its first 8 bytes.
+        let d = runtime_intent_detail(b"once", Some(&[0xab; KEY]));
+        assert_eq!(d, b"once key abababababababab");
+        assert_eq!(runtime_intent_detail(b"items", None), b"items");
+        let longest = runtime_intent_detail(&[b'n'; 32], Some(&k));
+        assert_eq!(longest.len(), 32 + 5 + 16);
+    }
+
+    #[test]
+    fn only_an_answer_from_the_server_or_a_request_never_sent_ends_a_key() {
+        use pharos_proto::gateway::{ANSWER, NO_SECRET, NOT_APPROVED, TIMEOUT};
+        let answered = |status, http| Answered {
+            status,
+            http,
+            sent: true,
+            ..Answered::default()
+        };
+        // An HTTP status from the server, whatever it is, or a failure
+        // after it was read: known.
+        for a in [answered(OK, 201), answered(OK, 503), answered(ANSWER, 200)] {
+            assert!(!unknown(&a), "{a:?}");
+            assert!(!keeps(&a, false) && !keeps(&a, true), "{a:?}");
+        }
+        // No answer within the runtime's wait, or a failure marked sent
+        // with no HTTP status: unknown, kept, and recorded so.
+        let tls = Answered {
+            status: TLS,
+            detail: 3,
+            http: 5,
+            sent: true,
+            ..Answered::default()
+        };
+        for a in [unanswered(), answered(ANSWER, 0), answered(TIMEOUT, 0), tls] {
+            assert!(unknown(&a), "{a:?}");
+            assert!(keeps(&a, false) && keeps(&a, true), "{a:?}");
+            assert!(runtime_outcome_detail(&a).ends_with(b" sent unknown"));
+        }
+        // A refusal before sending: the request did not leave, so its key
+        // ends, unless it was the retry of one whose outcome is unknown.
+        for status in [NOT_APPROVED, NO_SECRET, BUSY] {
+            let a = Answered {
+                status,
+                ..Answered::default()
+            };
+            assert!(!unknown(&a));
+            assert!(!keeps(&a, false), "{status}");
+            assert!(keeps(&a, true), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_repeat_of_an_unknown_outcome_is_asked_as_a_retry() {
+        use pharos_proto::agents::{PENDING, REFUSED};
+        use pharos_proto::gateway::UNKNOWN;
+        // #382: begun, keyed or marked: a retry, of one approver at least.
+        assert_eq!(ask_first(0, true, true), Some((Kind::Retry, 1)));
+        assert_eq!(ask_first(1, false, true), Some((Kind::Retry, 1)));
+        assert_eq!(ask_first(2, true, true), Some((Kind::Retry, 2)));
+        // Not begun: as before #382.
+        assert_eq!(ask_first(0, true, false), None);
+        assert_eq!(ask_first(0, false, false), None);
+        assert_eq!(ask_first(2, false, false), Some((Kind::Https, 2)));
+        // While asked, the repeat is UNKNOWN and not sent; a yes sends it;
+        // a no, no answer, or another call stays the ask's.
+        assert_eq!(retry_answer(Err(PENDING)), Err(UNKNOWN));
+        assert_eq!(retry_answer(Ok(())), Ok(()));
+        assert_eq!(retry_answer(Err(REFUSED)), Err(REFUSED));
+        assert_eq!(retry_answer(Err(BUSY)), Err(BUSY));
+    }
+
+    #[test]
     fn a_release_record_always_fits() {
         assert_eq!(
             release_detail(Ok(b"items"), Some(b"test-token"), None),
@@ -589,6 +767,8 @@ mod tests {
         clients: &[1],
         approve: pharos_services::Approve::None,
         quiet: false,
+        keyed: false,
+        key_header: None,
     };
 
     #[test]
@@ -621,6 +801,7 @@ mod tests {
             b"/repos/a/issues",
             b"Bearer tok",
             b"{}",
+            None,
         )
         .unwrap();
         let text = core::str::from_utf8(&r).unwrap();
@@ -633,8 +814,24 @@ mod tests {
             header: ("", ""),
             ..ROUTE
         };
-        let r = request(&open, b"api.test", b"/repos/a/issues", b"", b"").unwrap();
+        let r = request(&open, b"api.test", b"/repos/a/issues", b"", b"", None).unwrap();
         assert!(!r.windows(13).any(|w| w == b"Authorization"));
+        // The runtime's key, in hex, in the route's key header (#382);
+        // none without a header, or without a key.
+        let keyed = Route {
+            keyed: true,
+            key_header: Some("Idempotency-Key"),
+            ..ROUTE
+        };
+        let k = [0xab; KEY];
+        let with = |route: &Route, key| {
+            let r = request(route, b"api.test", b"/repos/a/issues", b"", b"", key).unwrap();
+            alloc::string::String::from_utf8(r).unwrap()
+        };
+        let want = std::format!("\r\nIdempotency-Key: {}\r\n", "ab".repeat(KEY));
+        assert!(with(&keyed, Some(&k)).contains(&want));
+        assert!(!with(&keyed, None).contains("Idempotency-Key"));
+        assert!(!with(&ROUTE, Some(&k)).contains("Idempotency-Key"));
         let mut secret = *b"Bearer tok";
         erase(&mut secret);
         assert_eq!(secret, [0; 10]);
@@ -732,7 +929,6 @@ mod tests {
             outcome_detail(&gzip),
             b"status 42 sent detail 3 http 0 answer 0 stripped 0"
         );
-        assert_eq!(runtime_outcome_detail(&gzip), b"status 42 sent");
         let unsent = Answered {
             status: pharos_proto::gateway::NO_SECRET,
             ..Answered::default()
@@ -743,8 +939,12 @@ mod tests {
         );
         assert_eq!(runtime_outcome_detail(&unsent), b"status 40");
         // #375: no answer within the wait is an unknown outcome, marked
-        // sent, not a request that did not leave.
-        assert_eq!(runtime_outcome_detail(&unanswered()), b"status 9 sent");
+        // sent, not a request that did not leave; since #382 it says so.
+        assert_eq!(
+            runtime_outcome_detail(&unanswered()),
+            b"status 9 sent unknown"
+        );
+        assert_eq!(runtime_outcome_detail(&gzip), b"status 42 sent unknown");
         // Every field at its widest: cut, but the mark kept.
         let widest = Answered {
             status: u8::MAX,
@@ -830,7 +1030,9 @@ mod tests {
                     .map(|b| if b == b'*' { b'x' } else { b })
                     .collect();
                 if http::matches(path.as_bytes(), &target, false) {
-                    assert!(request(&route, b"api.test", &target, b"Bearer v", b"").is_some());
+                    assert!(
+                        request(&route, b"api.test", &target, b"Bearer v", b"", None).is_some()
+                    );
                 }
             }
         }

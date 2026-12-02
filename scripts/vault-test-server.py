@@ -7,6 +7,12 @@ server on Python's standard library only, started by `cargo xtask`.
   POST /items  201 `created <body length>` with the same check; the log
                names the body by the first 16 hex digits of its SHA-256
                (#328): test bodies only, never a header
+  POST /once   the `approval` kernel's keyed route (#382): the first request
+               with an `Idempotency-Key` is read and dropped unanswered (the
+               connection closed with no answer, so its outcome is unknown);
+               a later one with the same key is answered as `POST /items`.
+               The log names the key, a runtime's, never a secret:
+               `POST /once key <key> dropped` or `... body <16 hex>`
 
 The mock model provider of the `broker` kernel (#370, broker.md, "The mock
 provider"), each path checking its provider's header for the key and
@@ -87,6 +93,8 @@ def main():
         "/v1/down": ("Authorization", expected),
     }
     log = open(log_path, "a", buffering=1, encoding="ascii")
+    # Idempotency keys seen on `/once` (#382).
+    seen_keys = set()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -143,11 +151,29 @@ def main():
             if self.path in providers:
                 self.provider(body)
                 return
-            log.write(f"POST {self.path} body {hashlib.sha256(body).hexdigest()[:16]}\n")
+            digest = hashlib.sha256(body).hexdigest()[:16]
+            if self.path == "/once":
+                self.once(digest)
+                return
+            log.write(f"POST {self.path} body {digest}\n")
             if self.path == "/items" and self.authorized():
                 self.answer(201, f"created {len(body)}")
             else:
                 self.answer(401, "unauthorized")
+
+        def once(self, digest):
+            key = self.headers.get("Idempotency-Key", "none")
+            if key != "none" and key not in seen_keys:
+                seen_keys.add(key)
+                log.write(f"POST /once key {key} dropped\n")
+                # No answer: the connection ends after the request was read.
+                self.close_connection = True
+                return
+            log.write(f"POST /once key {key} body {digest}\n")
+            if key != "none" and self.authorized():
+                self.answer(201, f"created {self.headers.get('Content-Length', '0')}")
+            else:
+                self.answer(400, "no key")
 
         def log_message(self, *args):
             pass

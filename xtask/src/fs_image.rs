@@ -245,13 +245,13 @@ pub fn bad_programs(elf: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 /// the `knowledge_agents` kernel's two (#144), and the `poison` kernel's
 /// (#146).
 pub const TEST_MANIFESTS: [(&str, &str); 41] = [
-    // The `vault` kernel's (#284): four routes (a list's most); `other`
-    // is not asked for.
+    // The `vault` kernel's (#284): its routes but `other`, which is not
+    // asked for; `once` (#382) is keyed.
     (
         "agents/fetcher.manifest",
         "manifest = 1\nname = fetcher\nprogram = bin/testagent\npages = 256\nmodels =\n\
          attempts = 1\nprogress_ms = 40000\ntask_ms = 120000\ndata = none\nnet =\n\
-         https = items, echo, post, missing, approved, two\n",
+         https = items, echo, post, missing, approved, two, once\n",
     ),
     (
         "agents/guest.manifest",

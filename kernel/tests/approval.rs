@@ -12,7 +12,11 @@
 //! refused at the deadline; one shown while no one was logged in, approved
 //! only after `show`; one approved, then changed, and the change refused.
 //! Then the client, as gateway client 2, finds the changed body refused
-//! and the approved one sent once. Then the kernel kills `trust` at the
+//! and the approved one sent once. Then `fetcher`'s `retry` task (#382):
+//! a request on the keyed route `once`, which the server drops
+//! unanswered, is recorded unknown, its repeat answers `UNKNOWN` without
+//! being sent, and once the runner approves the retry it is sent with the
+//! same `Idempotency-Key`. Then the kernel kills `trust` at the
 //! client's cue; `init` restarts it, and an ask approved there is denied,
 //! as the restarted `trust` cannot tell the runtime. The runner checks
 //! the server received exactly the approved bodies, and the trail. Runs
@@ -126,6 +130,9 @@ fn run(t: &mut TestRun) {
     for step in [
         "every ask ended as the trusted console answered it",
         "the gateway sends only bytes approved for their client",
+        // #382: on the keyed route `once`, a request the server dropped is
+        // unknown, its repeat `UNKNOWN`, and its approved retry sent.
+        "an unknown outcome is sent again only on a yes, with its key",
     ] {
         t.check(step, has(alloc::format!("ok approval: {step}").as_bytes()));
     }

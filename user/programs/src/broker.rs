@@ -517,6 +517,8 @@ mod tests {
         clients: &[GATEWAY_BROKER],
         approve: Approve::None,
         quiet: false,
+        keyed: false,
+        key_header: None,
     };
     const MODEL: RemoteModel = RemoteModel {
         number: 32,

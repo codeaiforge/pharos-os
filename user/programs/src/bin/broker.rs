@@ -289,6 +289,7 @@ impl Broker {
             route: route.as_bytes(),
             path_len: path_len as u16,
             body_len: body_len as u32,
+            key: None,
         };
         let mut msg = [0u8; 64];
         let n = gateway::encode(&req, &mut msg).ok_or(Status::Internal)?;
