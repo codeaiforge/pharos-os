@@ -15,8 +15,10 @@ extern crate std;
 
 pub mod config;
 mod tables;
+mod tenants;
 
 pub use tables::*;
+pub use tenants::*;
 
 /// Capability rights, as the kernel and `pharos_user::rights` number them
 /// (`pharos-programs` tests that they agree).
@@ -87,7 +89,9 @@ pub enum Ep {
     Store,
     Infer,
     Trust,
-    Agents,
+    /// A tenant's agent runtime's (tenants.md, #378): tenant 0 to 3, each
+    /// received by its own runtime entry ([`RUNTIME_NAMES`]).
+    Agents(u8),
     Audit,
     Knowledge,
     /// The TLS service's (M6.1, tls.md): a client's badge is its client
@@ -118,7 +122,7 @@ impl Ep {
             Self::Store => "store",
             Self::Infer => "infer",
             Self::Trust => "trust",
-            Self::Agents => "agents",
+            Self::Agents(t) => return RUNTIME_NAMES.get(usize::from(t)).copied(),
             Self::Audit => "audit",
             Self::Knowledge => "knowledge",
             Self::Tls => "tls",
@@ -213,7 +217,8 @@ pub const MAX_APPROVABLE: usize = 4096;
 pub const MAX_TARGET: usize = 256 + 1 + 256;
 /// `trust`'s badge at the gateway (#325): it sends approvals, never
 /// requests, and attaches no buffer. One above the clients' badges
-/// ([`GATEWAY_CLIENTS`]): 3 until the broker became client 3 (#366).
+/// ([`GATEWAY_CLIENTS`]): 3 until the broker became client 3 (#366), 4
+/// until tenants 1 to 3 became clients 4 to 6 (#378).
 pub const GATEWAY_TRUST: u8 = GATEWAY_CLIENTS + 1;
 /// The runtime's badge at the gateway: every approval `trust` sends is
 /// for a request the runtime asked about, so only this client may use it
@@ -311,14 +316,21 @@ impl Service {
         })
     }
 
-    /// True for the agent runtime's entry: the one that receives on its
+    /// True for an agent runtime's entry: one that receives on a tenant's
     /// endpoint. `init` gives it agents' budgets and hands `trust` its
     /// `STOP` (M4.6, #183: found by its manifest, not its program, so a
     /// stand-in under the same manifest is treated the same).
     pub fn is_runtime(&self) -> bool {
-        self.caps
-            .iter()
-            .any(|g| g.object == Object::Endpoint(Ep::Agents) && g.rights & rights::RECEIVE != 0)
+        self.runtime_tenant().is_some()
+    }
+
+    /// The tenant whose runtime this entry is: the `Ep::Agents` it
+    /// receives on (tenants.md, #378).
+    pub fn runtime_tenant(&self) -> Option<u8> {
+        self.caps.iter().find_map(|g| match g.object {
+            Object::Endpoint(Ep::Agents(t)) if g.rights & rights::RECEIVE != 0 => Some(t),
+            _ => None,
+        })
     }
 }
 
@@ -367,8 +379,8 @@ pub enum Gain {
     /// Process capabilities with `STOP | WAIT`: `trust` (the runtime and
     /// each agent) and the runtime (its agents).
     Processes,
-    /// `SEND` on [`Ep::Agents`] badged `agents::TRUST`, which the runtime
-    /// gives `trust` (`CHANNEL`).
+    /// `SEND` on a runtime's [`Ep::Agents`] badged `agents::TRUST`, which
+    /// the runtime gives `trust` (`CHANNEL`).
     RuntimeChannel,
 }
 
@@ -480,6 +492,19 @@ pub enum Broken {
     /// gateway as client 3 ([`GATEWAY_BROKER`]): it would send on the
     /// providers' routes unredacted (M6.9 review F4).
     Broker,
+    /// A runtime entry (tenants.md, #378) without its tenant's endpoint,
+    /// `trust` badge, store namespace, and audit client ([`runtime`]'s),
+    /// or with a capability that is not its tenant's: another tenant's
+    /// endpoint or badge, or another service's badge at a shared service.
+    Tenant,
+    /// An entry other than a runtime holding a tenant's store namespace,
+    /// audit client, `trust` badge, or gateway, broker, inference, or
+    /// knowledge client ([`TENANT_BADGES`]).
+    TenantBadge,
+    /// More processes than the kernel runs: `init`, each entry, and each
+    /// runtime's `running` agents over [`MAX_PROCESSES`] (their handles
+    /// then fit `init`'s too, [`HANDLES_FOLLOW`]).
+    Processes,
 }
 
 /// A rule a table's routes break (gateway.md).
@@ -532,9 +557,10 @@ pub enum BrokenRoute {
 
 /// Largest body or answer on a route.
 pub const MAX_ROUTE_BYTES: u32 = 60 * 1024;
-/// The gateway's clients: the agent runtime (1), the `evidence` service
-/// and test programs (2), and the model broker (3, #366).
-pub const GATEWAY_CLIENTS: u8 = 3;
+/// The gateway's clients: tenant 0's agent runtime (1), the `evidence`
+/// service and test programs (2), the model broker (3, #366), and tenants
+/// 1 to 3's runtimes (4 to 6, #378, [`TENANT_BADGES`]).
+pub const GATEWAY_CLIENTS: u8 = 6;
 
 // The route rules below mirror `pharos_proto::http` (this crate has no
 // dependencies); the gateway checks paths against them again at run time.
@@ -807,6 +833,8 @@ pub fn check(table: &[Service]) -> Result<(), (usize, Broken)> {
             }
         }
     }
+    // Tenants (tenants.md, #378): each runtime its own tenant's alone.
+    tenants::check_table(table)?;
     // Pairs across the table: receivers, badges, devices.
     let all = || (table.iter().enumerate()).flat_map(|(i, s)| s.caps.iter().map(move |g| (i, g)));
     for (n, (i, a)) in all().enumerate() {
@@ -1050,7 +1078,8 @@ mod tests {
         let mut caps = std::vec::Vec::from(BROKER[runtime].caps);
         caps.push(g3);
         t[runtime].caps = caps.leak();
-        assert_eq!(check(&t), Err((runtime, Broken::Broker)));
+        // Not a tenant's badge either (#378), which `check` sees first.
+        assert_eq!(check(&t), Err((runtime, Broken::Tenant)));
         let mut t = std::vec::Vec::from(BROKER);
         let mut caps = std::vec::Vec::from(BROKER[client].caps);
         caps.push(g3);
@@ -1412,7 +1441,10 @@ mod tests {
         });
         assert_eq!(check_routes(&[post], Some(1)), Ok(()));
         assert_eq!(check_routes(&[good], Some(0)), Err((0, BrokenRoute::Dest)));
-        let fourth = with(|r| r.clients = &[4]);
+        // Clients 4 to 6 are tenants 1 to 3's runtimes (#378); 7 is `trust`.
+        let tenant = with(|r| r.clients = &[4, 6]);
+        assert_eq!(check_routes(&[tenant], None), Ok(()));
+        let fourth = with(|r| r.clients = &[GATEWAY_CLIENTS + 1]);
         assert_eq!(
             check_routes(&[fourth], None),
             Err((0, BrokenRoute::Clients))
@@ -1519,7 +1551,11 @@ mod tests {
     fn the_soak_table_is_the_boot_table_and_a_client() {
         assert_eq!(SOAK.len(), BOOT.len() + 1);
         for (i, (a, b)) in SOAK.iter().zip(BOOT).enumerate() {
-            let arg = if i == AGENTS { 1 } else { b.arg };
+            let arg = if i == AGENTS {
+                runtime_arg(1, 0, 4)
+            } else {
+                b.arg
+            };
             assert_eq!(
                 (a.name, a.path, a.arg, a.caps, a.after, a.limit),
                 (b.name, b.path, arg, b.caps, b.after, b.limit)

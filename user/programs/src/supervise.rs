@@ -68,6 +68,20 @@ pub fn cut_list(text: &[u8], max: usize) -> Vec<u8> {
     }
 }
 
+/// `init`'s `RUNTIME` to `trust` for tenant `t`'s runtime (#170, #378):
+/// `[version, op]`, then the tenant's byte for tenants 1 to 3, which
+/// `trust` refuses until it serves several runtimes (#379).
+pub fn registration(t: u8) -> alloc::vec::Vec<u8> {
+    let mut m = alloc::vec![
+        pharos_proto::trust::VERSION,
+        pharos_proto::trust::op::RUNTIME
+    ];
+    if t != 0 {
+        m.push(t);
+    }
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +119,65 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn tenants_numbers_agree_with_the_services() {
+        // tenants.md, #378: `pharos_services` has no dependencies, so the
+        // numbers each service reads are checked against its table here.
+        use pharos_proto::{audit, knowledge, store, trust};
+        use pharos_services::{TENANT_BADGES, arg_running, runtime_arg};
+        for (t, b) in TENANT_BADGES.iter().enumerate() {
+            let (name, files) = match t {
+                0 => (&b"agents"[..], &b"files"[..]),
+                _ => (&RUNTIME_NAME[t][..], &FILES_NAME[t][..]),
+            };
+            assert_eq!(store::namespace(b.store), Some((name, false)), "{t}");
+            let ro = b.files | store::READ_ONLY;
+            assert_eq!(store::namespace(ro), Some((files, true)), "{t}");
+            assert_eq!(u32::from(audit::client::RUNTIMES[t]), b.audit, "{t}");
+            // `trust` takes only tenant 0's runtime until it serves the
+            // others (#379); the knowledge service only tenant 0's reads.
+            assert_eq!(b.trust == trust::RUNTIME, t == 0, "{t}");
+            let get = knowledge::Request::Get {
+                scope: 0,
+                key: b"k",
+                version: 0,
+                readable: 0,
+            };
+            assert_eq!(
+                crate::knowledge::Service::allowed(b.knowledge, &get),
+                t == 0,
+                "{t}"
+            );
+            assert!(usize::try_from(b.broker).unwrap() <= crate::broker::MAX_CLIENTS);
+        }
+        assert_eq!(
+            pharos_services::DEFAULT_RUNNING as usize,
+            pharos_proto::agents::DEFAULT_RUNNING
+        );
+        assert_eq!(
+            usize::from(pharos_services::MAX_RUNNING),
+            pharos_proto::agents::SLOTS
+        );
+        for running in [0, 1, 4, 16, 17, 255] {
+            let a = pharos_proto::agents::RuntimeArg::parse(runtime_arg(6, 3, running));
+            assert_eq!((a.policy, a.tenant), (6, 3));
+            assert_eq!(
+                a.running,
+                usize::from(arg_running(runtime_arg(6, 3, running)))
+            );
+        }
+        // A runtime of tenant 1 to 3 registered with its tenant's byte is
+        // refused until `trust` serves several (#379), so it never takes
+        // tenant 0's place.
+        assert_eq!(trust::parse(&registration(0)), Ok(trust::Request::Runtime));
+        for t in 1..4 {
+            assert!(trust::parse(&registration(t)).is_err(), "{t}");
+        }
+    }
+
+    const RUNTIME_NAME: [[u8; 8]; 4] = [*b"agents-0", *b"agents-1", *b"agents-2", *b"agents-3"];
+    const FILES_NAME: [[u8; 7]; 4] = [*b"files-0", *b"files-1", *b"files-2", *b"files-3"];
 
     #[test]
     fn a_service_is_unresponsive_only_past_its_window() {

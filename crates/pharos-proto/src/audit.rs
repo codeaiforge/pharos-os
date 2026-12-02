@@ -79,6 +79,9 @@ pub mod client {
     pub const GATEWAY: u8 = 6;
     /// The `evidence` service (#348, evidence.md).
     pub const EVIDENCE: u8 = 7;
+    /// Each tenant's runtime, by tenant (#378, tenants.md): tenant 0's is
+    /// [`RUNTIME`].
+    pub const RUNTIMES: [u8; 4] = [RUNTIME, 8, 9, 10];
 }
 
 /// What kind of record.

@@ -5,9 +5,9 @@
 //! allows, and a body; never a host, a header, or a secret.
 //!
 //! Capabilities, in handle order: 1 the debug console, 2 `RECEIVE` on its
-//! endpoint (client 1 the agent runtime, 2 the `evidence` service and test
-//! programs, 3 the model broker (#366), and badge 4
-//! `trust`, which sends approvals only), 3 `init`'s
+//! endpoint (client 1 tenant 0's agent runtime, 2 the `evidence` service and test
+//! programs, 3 the model broker (#366), 4 to 6 tenants 1 to 3's runtimes
+//! (#378), and badge 7 `trust`, which sends approvals only), 3 `init`'s
 //! report endpoint, 4 `SEND` on the vault (badge 1), 5 `SEND` on the TLS
 //! service as a TLS client, whose destinations are its entry's `tls`
 //! list, 6 `SEND` on the audit service as client 6. Its argument is the
@@ -64,8 +64,8 @@ const REPORT: Handle = 3;
 const VAULT: Handle = 4;
 const TLS: Handle = 5;
 const AUDIT: Handle = 6;
-/// Its clients' badges: 1 the runtime, 2 `evidence` and test programs, 3
-/// the broker.
+/// Its clients' badges: 1 tenant 0's runtime, 2 `evidence` and test
+/// programs, 3 the broker, 4 to 6 tenants 1 to 3's runtimes (#378).
 const CLIENTS: usize = pharos_services::GATEWAY_CLIENTS as usize;
 /// Its buffers at the vault (a prefix and a value) and the TLS service.
 const VAULT_BUFFER: u64 = vault::MAX_BUFFER;

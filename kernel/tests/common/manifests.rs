@@ -29,13 +29,16 @@ use pharos_kernel::sched::{self, TaskId};
 use pharos_kernel::{pci, process};
 use pharos_services::{Ep, Gain, Object as Is, Service, rights};
 
-const EPS: [Ep; 12] = [
+const EPS: [Ep; 15] = [
     Ep::Events,
     Ep::Net,
     Ep::Store,
     Ep::Infer,
     Ep::Trust,
-    Ep::Agents,
+    Ep::Agents(0),
+    Ep::Agents(1),
+    Ep::Agents(2),
+    Ep::Agents(3),
     Ep::Audit,
     Ep::Knowledge,
     Ep::Tls,
@@ -259,7 +262,7 @@ impl<'a> Audit<'a> {
                     continue;
                 }
                 let (gain, label) = match c.object() {
-                    Object::Endpoint(e) if self.ep(e) == Some(Ep::Agents) => (
+                    Object::Endpoint(e) if matches!(self.ep(e), Some(Ep::Agents(_))) => (
                         s.gains.contains(&Gain::RuntimeChannel) && r == cap::SEND && b != 0,
                         "runtime channel",
                     ),

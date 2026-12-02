@@ -79,7 +79,8 @@ use pharos_proto::trust::{self, Event, Names, by_user, image as shown, not_start
 use pharos_proto::{audit, status};
 use pharos_services::config::{self, Config};
 use pharos_services::{
-    Ep, Give, Kind, MAX_SERVICES, Object, RUNTIME_HANDLES, Restart, SLOT_BIT, Service,
+    Ep, Give, Kind, MAX_SERVICES, MAX_TENANTS, Object, Restart, SLOT_BIT, Service, arg_running,
+    runtime_handles,
 };
 use pharos_user::rights::{RECEIVE, SEND, STOP, WAIT};
 use pharos_user::{
@@ -94,10 +95,6 @@ const CONSOLE: Handle = 1;
 const ROOT: Handle = 2;
 const REPORT: Handle = 3;
 const FIRST_DEVICE: Handle = 4;
-
-/// `pharos_proto::trust`: `RUNTIME`, sent through `init`'s own unbadged
-/// handle (badge 0, `trust::INIT`).
-const TRUST_RUNTIME: [u8; 2] = [1, 1];
 
 /// Prints `init: <name> <what>[ <number>]`.
 fn say(name: &str, what: &str, number: Option<u64>) {
@@ -209,7 +206,9 @@ struct Init {
     store: Handle,
     infer: Handle,
     trust: Handle,
-    agents: Handle,
+    /// Each tenant's runtime's endpoint (#378), created only for the
+    /// tenants the table runs (0: none).
+    agents: [Handle; MAX_TENANTS],
     audit: Handle,
     knowledge: Handle,
     tls: Handle,
@@ -313,7 +312,13 @@ impl Init {
                 Ep::Store => self.store,
                 Ep::Infer => self.infer,
                 Ep::Trust => self.trust,
-                Ep::Agents => self.agents,
+                Ep::Agents(t) => {
+                    let h = *self.agents.get(usize::from(t))?;
+                    if h == 0 {
+                        return None;
+                    }
+                    h
+                }
                 Ep::Audit => self.audit,
                 Ep::Knowledge => self.knowledge,
                 Ep::Tls => self.tls,
@@ -410,10 +415,12 @@ impl Init {
         } else {
             Class::Services
         };
-        // The runtime starts up to 16 agents of 16 handles each (D-022);
-        // every other service gets a full table and no descendants.
+        // A runtime starts up to its tenant's `running` agents of 16
+        // handles each (D-022, #378); every other service gets a full table
+        // and no descendants.
         let (processes, handles) = if service.is_runtime() {
-            (16, RUNTIME_HANDLES)
+            let running = arg_running(service.arg);
+            (running, runtime_handles(running) as u16)
         } else {
             (0, 0)
         };
@@ -442,9 +449,12 @@ impl Init {
         // and one blocked sending its `ready` here would wait for it too
         // (#213). The runtime starts only once `trust` is ready
         // ([`Self::check_ready`]), so it is receiving: 2 s at most.
-        if service.is_runtime() {
+        // `RUNTIME` through `init`'s own unbadged handle (badge 0,
+        // `trust::INIT`), with the tenant's byte past tenant 0 (#378).
+        if let Some(tenant) = service.runtime_tenant() {
+            let registration = supervise::registration(tenant);
             let sent = (0..200).any(|_| {
-                let ok = try_send_cap(self.trust, &TRUST_RUNTIME, process, STOP | WAIT, 0).is_ok();
+                let ok = try_send_cap(self.trust, &registration, process, STOP | WAIT, 0).is_ok();
                 if !ok {
                     pharos_user::sleep(10_000);
                 }
@@ -694,12 +704,15 @@ impl Init {
     /// The endpoint `init` checks entry `i`'s health on (M4.5): a daemon
     /// that receives on one of `init`'s endpoints.
     fn checked(&self, i: usize) -> Option<Handle> {
-        const EPS: [Ep; 9] = [
+        const EPS: [Ep; 12] = [
             Ep::Net,
             Ep::Store,
             Ep::Infer,
             Ep::Trust,
-            Ep::Agents,
+            Ep::Agents(0),
+            Ep::Agents(1),
+            Ep::Agents(2),
+            Ep::Agents(3),
             Ep::Audit,
             Ep::Knowledge,
             Ep::Tls,
@@ -936,10 +949,11 @@ impl Init {
 
     /// `trust`'s `RUNTIME` (#170): the running runtime's `STOP` and
     /// `WAIT` in the reply, so a restarted `trust` holds the emergency
-    /// stop; at boot the runtime is registered when it starts.
+    /// stop; at boot the runtime is registered when it starts. Tenant 0's
+    /// only, until `trust` serves several (#379).
     fn give_runtime(&self, reply: Handle) {
         let runtime = (self.table.iter().zip(&self.state))
-            .find(|(s, _)| s.is_runtime())
+            .find(|(s, _)| s.runtime_tenant() == Some(0))
             .and_then(|(_, st)| match st {
                 State::Running(p) | State::Ok(p) => Some(*p),
                 _ => None,
@@ -2310,6 +2324,19 @@ fn main(arg: u64) -> u64 {
         proxy,
         broker,
     ] = handles;
+    // Tenants 1 to 3's endpoints, for the tenants the table runs (#378).
+    let mut agents = [agents, 0, 0, 0];
+    for (t, h) in agents.iter_mut().enumerate().skip(1) {
+        if table.iter().any(|s| s.runtime_tenant() == Some(t as u8)) {
+            match endpoint_create() {
+                Ok(e) => *h = e,
+                Err(_) => {
+                    let _ = debug_write(CONSOLE, b"init: cannot create an endpoint");
+                    return 1;
+                }
+            }
+        }
+    }
     let (devices, device_count) = devices();
     let mut init = Init {
         table,

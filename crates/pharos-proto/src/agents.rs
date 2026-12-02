@@ -252,8 +252,36 @@ impl<'a> Message<'a> {
 
 /// Agent slots: badges 1 to 16.
 pub const SLOTS: usize = 16;
-/// Most agents running at once.
-pub const MAX_RUNNING: usize = 4;
+/// Most agents running at once unless the runtime's argument says
+/// otherwise (tenants.md, #378: a tenant's `running`, 1 to [`SLOTS`]).
+pub const DEFAULT_RUNNING: usize = 4;
+
+/// The runtime's argument, from its entry in `init`'s table (tenants.md,
+/// #378; `pharos_services::runtime_arg` writes it): bits 0-7 its policy
+/// table, 8-15 its tenant, 16-23 `running`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeArg {
+    pub policy: u8,
+    pub tenant: u8,
+    /// Most agents running at once: 1 to [`SLOTS`]; 0 in the argument is
+    /// [`DEFAULT_RUNNING`], and more than [`SLOTS`] is [`SLOTS`].
+    pub running: usize,
+}
+
+impl RuntimeArg {
+    pub const fn parse(arg: u64) -> Self {
+        let running = match (arg >> 16) as u8 as usize {
+            0 => DEFAULT_RUNNING,
+            n if n > SLOTS => SLOTS,
+            n => n,
+        };
+        Self {
+            policy: arg as u8,
+            tenant: (arg >> 8) as u8,
+            running,
+        }
+    }
+}
 /// The first control client's badge.
 pub const CONTROL: u32 = 0x100;
 /// The badge on the capability the runtime gives `trust` (#105).
@@ -1160,6 +1188,19 @@ impl TaskStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_runtime_s_argument_names_its_policy_tenant_and_running() {
+        // tenants.md: bits 0-7, 8-15, 16-23 (#378).
+        let a = RuntimeArg::parse(7 | 2 << 8 | 9 << 16);
+        assert_eq!((a.policy, a.tenant, a.running), (7, 2, 9));
+        // A plain policy number, as test kernels pass: tenant 0, 4 running.
+        let a = RuntimeArg::parse(5);
+        assert_eq!((a.policy, a.tenant, a.running), (5, 0, DEFAULT_RUNNING));
+        assert_eq!(RuntimeArg::parse(200 << 16).running, SLOTS);
+        assert_eq!(RuntimeArg::parse(16 << 16).running, SLOTS);
+        assert_eq!(RuntimeArg::parse(1 << 16).running, 1);
+    }
 
     #[test]
     fn requests_round_trip() {

@@ -17,7 +17,7 @@ M3.6 gives agents validated tool calls within their grants ([tools.md](tools.md)
 What M3.7 builds on:
 - **An agent holds one capability,** `SEND` on the runtime, badged with its slot; its buffer (up to 68 KiB) is shared with the runtime ([agents.md](agents.md)).
 - **Permissions** are runtime grants per task attempt, from the policy entry and manifest or by approval, each with an optional deadline, revocable at once from the trusted console (`model`, `data`, `net`, `file`; [capabilities.md](capabilities.md)).
-- **Tasks** are durable store files with up to 4 dependencies, retried within their attempts, recovered after a restart; only control clients submit them. At most 4 agents run at once (`MAX_RUNNING`).
+- **Tasks** are durable store files with up to 4 dependencies, retried within their attempts, recovered after a restart; only control clients submit them. At most 4 agents run at once (the tenant's `running`, default 4, since #378; [tenants.md](tenants.md)).
 - **Budget groups** (D-022): entries naming the same group share its totals (`agents`, `pages`, tokens and network bytes per minute) ([resources.md](resources.md)).
 - **The trusted path:** `trust` holds `STOP` on every agent it registered, by slot and name; a task whose agent it stops becomes cancelled.
 

@@ -30,8 +30,9 @@ pub const GENERATE_FORWARD_US: u64 = GENERATE_US - 1_000_000;
 pub const FORWARD_US: u64 = 9_000_000;
 pub const INFO_FORWARD_US: u64 = 1_000_000;
 
-/// Most clients with an attached buffer (the runtime, and a test client).
-pub const MAX_CLIENTS: usize = 4;
+/// Most clients with an attached buffer: each tenant's runtime (4, #378,
+/// tenants.md), a test client, and one spare.
+pub const MAX_CLIENTS: usize = 6;
 /// Most clients with a `LIMIT` for remote models, as at the inference
 /// service (#118).
 pub const MAX_LIMITS: usize = 8;

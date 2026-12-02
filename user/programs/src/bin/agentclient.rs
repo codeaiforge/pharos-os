@@ -62,7 +62,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use pharos_proto::agents::{
-    Deps, MAX_BUFFER, MAX_RUNNING, NAME, Request, State, TaskStatus, encode, parse_submitted,
+    DEFAULT_RUNNING, Deps, MAX_BUFFER, NAME, Request, State, TaskStatus, encode, parse_submitted,
 };
 use pharos_proto::{Info, status};
 use pharos_user::rights::{READ, WRITE};
@@ -512,7 +512,7 @@ fn main(arg: u64) -> u64 {
     );
 
     // Five waiting agents: at most four run.
-    let mut tasks = [0u32; MAX_RUNNING + 1];
+    let mut tasks = [0u32; DEFAULT_RUNNING + 1];
     let mut submitted = true;
     for t in tasks.iter_mut() {
         match c.submit(b"worker", b"wait") {
@@ -532,7 +532,7 @@ fn main(arg: u64) -> u64 {
         .count();
     c.step(
         "at most four agents run at once",
-        submitted && running == MAX_RUNNING && pending == 1,
+        submitted && running == DEFAULT_RUNNING && pending == 1,
     );
     // The kernel inspects the running agents' capabilities.
     let _ = send(REPORT, b"check", 0, 0, 0);

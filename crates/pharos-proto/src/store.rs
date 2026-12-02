@@ -104,6 +104,15 @@ pub const NAMESPACES: &[(u16, &[u8])] = &[
     // People (#310, identity.md), held only by `trust`; the host seeds the
     // first person (`cargo xtask identity first`).
     (10, b"identity"),
+    // Tenants 1 to 3's runtimes (#378, tenants.md): each its own tasks and
+    // policy, read-write, as `agents` is tenant 0's.
+    (11, b"agents-1"),
+    (12, b"agents-2"),
+    (13, b"agents-3"),
+    // Their files, held read-only, as `files` is tenant 0's.
+    (14, b"files-1"),
+    (15, b"files-2"),
+    (16, b"files-3"),
 ];
 
 /// The namespace `init` reaches on its own unbadged capability (badge 0,
@@ -475,6 +484,13 @@ mod tests {
         assert_eq!(namespace(0), Some((SYSTEM, false)), "init's own");
         assert_eq!(namespace(READ_ONLY), None, "number 0, read-only");
         assert_eq!(namespace(99), None, "unknown");
+        // Each tenant's own (#378): no prefix is another's with a suffix
+        // that would reach it, as the store adds `/`.
+        assert_eq!(namespace(11), Some((&b"agents-1"[..], false)));
+        assert_eq!(namespace(16 | READ_ONLY), Some((&b"files-3"[..], true)));
+        assert_eq!(namespace(17), None);
+        let n = full_path(b"agents", b"x", &mut [0u8; 104]).unwrap();
+        assert_eq!(n, b"agents/x".len());
         let mut out = [0u8; 104];
         let n = full_path(b"test", b"a/b.txt", &mut out).unwrap();
         assert_eq!(&out[..n], b"test/a/b.txt");

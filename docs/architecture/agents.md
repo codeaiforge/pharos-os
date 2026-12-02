@@ -113,7 +113,7 @@ stateDiagram-v2
 ```
 
 - **One process per task attempt.** The runtime starts an agent when one of its tasks can run. The agent asks for its task, works, reports the result, and exits. A restart is a new process for the same task, with the attempt count increased and the last checkpoint handed back.
-- **At most 4 agents run at once**, at most 16 slots in all (the notification bits on the runtime's endpoint tell it which agent ended).
+- **At most 4 agents run at once** (*since #378:* its tenant's `running`, 1 to 16, default 4, from the runtime's argument; [tenants.md](tenants.md)), at most 16 slots in all (the notification bits on the runtime's endpoint tell it which agent ended).
 - **Crash:** the end notification and `process_status` (exit code or fault vector). **Hang:** no request from the agent for `progress_ms` while it has a task, or the task over `task_ms`. The runtime then stops the agent (`process_stop`) and counts the attempt.
 - **Events** are console lines from the runtime: `agents: <name> task <id> started`, `completed`, `crashed <vector>`, `hung`, `restarting <n>/<max>`, `failed`, `cancelled`, `stopped`. Agents' own `LOG` lines are written as `agents: <name>: <text>`.
 

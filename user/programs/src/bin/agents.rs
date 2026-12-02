@@ -20,7 +20,9 @@
 //! was no handle 13; without it every `REQUEST` is `INTERNAL`), and 13
 //! the `EvidenceHash` key (#350, optional: without it `infer` records
 //! carry no HMAC; `spawn` passes 16 since). The
-//! argument selects the policy table (0: boot, empty; 1: the `agents` and
+//! argument (`RuntimeArg`, tenants.md, #378) holds in bits 16-23 how many
+//! agents run at once (its tenant's `running`; 0: 4), in bits 8-15 its
+//! tenant, and in bits 0-7 the policy table (0: boot, empty; 1: the `agents` and
 //! `agents_crash` test kernels; 2: `budgets`; 3: the `vault` kernel's
 //! `fetcher`, #284; 4: the `bridge` kernel's `guest`, #298, #300; 5: the
 //! `approval` kernel's `fetcher`, #328; 6: the `policy` kernel's `worker`
@@ -159,7 +161,7 @@ use pharos_programs::tasks::{self, Begin, Files, StoreFailed, Tasks};
 use pharos_programs::tools::{self, Confirm};
 use pharos_proto::agents::{
     self, Asked, Assigned, Begun, Bound, CHECKPOINT_AT, CONTROL, MAX_BUFFER, MAX_CHECKPOINT,
-    MAX_INPUT, MAX_RESULT, MAX_RUNNING, NAME, NO_AUDIT, NO_SESSION, Request, SLOTS, State,
+    MAX_INPUT, MAX_RESULT, NAME, NO_AUDIT, NO_SESSION, Request, RuntimeArg, SLOTS, State,
     TaskStatus, VERSION, agent_slot, parse,
 };
 use pharos_proto::audit::{self, Entry as Record, Kind, action, outcome};
@@ -1711,6 +1713,8 @@ struct Runtime {
     /// Whether the test policy table's short approval timeouts apply
     /// (`approval::timeout_us`, #327).
     short_approvals: bool,
+    /// Most agents running at once: its tenant's `running` (#378).
+    max_running: usize,
     /// The policy table's groups, and what each has used this minute.
     groups: &'static [Group],
     group_use: Vec<GroupUse>,
@@ -2343,7 +2347,7 @@ impl Runtime {
 
     /// Starts runnable tasks, oldest first, while slots are free.
     fn start_pending(&mut self) {
-        while self.running() < MAX_RUNNING {
+        while self.running() < self.max_running {
             let Some(slot) = self.slots.iter().position(Option::is_none) else {
                 return;
             };
@@ -5365,7 +5369,8 @@ fn attach_prompt(buffer: &Mapped) -> bool {
 }
 
 fn main(arg: u64) -> u64 {
-    let (table, groups): (&'static [Entry], &'static [Group]) = match arg {
+    let arg = RuntimeArg::parse(arg);
+    let (table, groups): (&'static [Entry], &'static [Group]) = match arg.policy {
         0 => (BOOT, &[]),
         1 => (TEST, TEST_GROUPS),
         2 => (BUDGETS, BUDGET_GROUPS),
@@ -5534,7 +5539,8 @@ fn main(arg: u64) -> u64 {
         },
         pending: Vec::new(),
         next_request: 0,
-        short_approvals: matches!(arg, 1 | 5 | 6),
+        short_approvals: matches!(arg.policy, 1 | 5 | 6),
+        max_running: arg.running,
         groups,
         group_use: alloc::vec![GroupUse::default(); groups.len()],
         infer_health: Health {

@@ -1,7 +1,7 @@
 //! The audit service's per-client rate of appends (#354, M6.7 review F4):
 //! a compromised service holding an audit client (the TLS service, the
 //! vault, the gateway, `evidence`) cannot fill the trail at once. `init`,
-//! `trust`, and the runtime are not limited: they are the trusted base,
+//! `trust`, and each tenant's runtime (#378) are not limited: they are the trusted base,
 //! and a refused append refuses the person's or agent's action. An append
 //! over the rate answers `OVER_LIMIT` (the caller fails closed, as on
 //! `UNWRITABLE`), and the count refused is recorded before the client's
@@ -21,10 +21,7 @@ pub const EVERY_US: u64 = 50_000;
 
 /// Whether appends from `client` are limited.
 pub fn limited(c: u8) -> bool {
-    !matches!(
-        c,
-        client::AUDIT | client::INIT | client::TRUST | client::RUNTIME
-    )
+    !matches!(c, client::AUDIT | client::INIT | client::TRUST) && !client::RUNTIMES.contains(&c)
 }
 
 /// Whether an append may be taken.
@@ -124,7 +121,7 @@ mod tests {
         assert_eq!(a.admit(gw, 3 * EVERY_US), Admit::Yes { dropped: 1 });
         // Unknown badges share one rate.
         for _ in 0..BURST {
-            assert_eq!(a.admit(9, 0), Admit::Yes { dropped: 0 });
+            assert_eq!(a.admit(11, 0), Admit::Yes { dropped: 0 });
         }
         assert_eq!(a.admit(200, 0), Admit::No);
         assert_eq!(a.admit(client::EVIDENCE, 0), Admit::Yes { dropped: 0 });
@@ -133,7 +130,10 @@ mod tests {
     #[test]
     fn the_trusted_base_is_not_limited() {
         let mut a = Appends::new();
-        for c in [client::INIT, client::TRUST, client::RUNTIME] {
+        // Every tenant's runtime as tenant 0's (#378).
+        assert_eq!(client::RUNTIMES, [client::RUNTIME, 8, 9, 10]);
+        let tenants = client::RUNTIMES;
+        for c in [client::INIT, client::TRUST].into_iter().chain(tenants) {
             for _ in 0..10 * BURST {
                 assert_eq!(a.admit(c, 0), Admit::Yes { dropped: 0 });
             }

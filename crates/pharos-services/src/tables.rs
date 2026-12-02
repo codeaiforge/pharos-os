@@ -7,8 +7,9 @@
 
 use crate::rights::{GRANT, READ, RECEIVE, SEND};
 use crate::{
-    Approve, Badge, CONSOLE, Dest, Ep, Gain, Give, Kind, Object, REPORT, ROOT, RemoteModel,
-    Restart, Route, Service, arrived, device, give, receive, send,
+    Approve, Badge, CONSOLE, DEFAULT_TENANT, Dest, Ep, Gain, Give, Kind, Object, REPORT, ROOT,
+    RemoteModel, Restart, Route, Service, arrived, device, give, receive, runtime, send,
+    with_policy,
 };
 
 pub const VIRTIO_BLK: u32 = 0x1042_1af4;
@@ -18,9 +19,6 @@ pub const VIRTIO_RNG: u32 = 0x1044_1af4;
 
 /// The program `init` registers with `trust` as the agent runtime.
 pub const RUNTIME_PATH: &[u8] = b"bin/agents";
-/// The agent runtime's handles: a full table for itself, and 16 for each
-/// of its 16 agents.
-pub const RUNTIME_HANDLES: u16 = 64 + 16 * 16;
 /// `trust`'s badge for the agent runtime (`pharos_proto::trust::RUNTIME`).
 pub const TRUST_RUNTIME_BADGE: u32 = 2;
 
@@ -289,47 +287,16 @@ const BOOT_ENTRIES: [Service; 9] = [
         limit: TRUST_LIMIT,
         gains: &[Gain::Processes, Gain::RuntimeChannel],
     },
-    // The agent runtime (#98), after `trust`, which `init` then sends its
-    // `STOP` capability: the runtime never decides whether it can be
-    // stopped. `SEND` with `GRANT` on its own endpoint, to hand each agent
-    // a badged `SEND`. Inference client 1 (it attaches its prompt buffer
-    // at start). Its boot policy table is empty, so it gets no network,
-    // files, or knowledge capability (handles 9 to 11, which it treats as
-    // optional; M4.2 narrowing, #157): an entry needing one adds it here.
-    Service {
-        name: "agents",
-        path: RUNTIME_PATH,
-        arg: 0,
-        kind: Kind::Daemon,
-        restart: Restart::Up(3),
-        caps: &[
-            CONSOLE,
-            give(
-                Object::Endpoint(Ep::Agents),
-                RECEIVE | SEND | GRANT,
-                Badge::None,
-            ),
-            REPORT,
-            ROOT,
-            send(Ep::Infer, 1),
-            send(Ep::Trust, TRUST_RUNTIME_BADGE),
-            send(Ep::Store, AGENTS_TASKS),
-            send(Ep::Audit, AUDIT_RUNTIME),
-            // Handles 9 to 12 stay empty; 13 the `EvidenceHash` key, for
-            // the HMACs of prompts and outputs in `infer` records (#350).
-            CONSOLE,
-            CONSOLE,
-            CONSOLE,
-            CONSOLE,
-            give(Object::EvidenceHash, READ, Badge::None),
-        ],
-        net: &[],
-        tcp: &[],
-        tls: &[],
-        after: &[2, 3, 6],
-        limit: AGENTS_LIMIT,
-        gains: &[Gain::Processes],
-    },
+    // The agent runtime (#98), the default tenant's (#378, `runtime`),
+    // after `trust`, which `init` then sends its `STOP` capability: the
+    // runtime never decides whether it can be stopped. `SEND` with `GRANT`
+    // on its own endpoint, to hand each agent a badged `SEND`. Inference
+    // client 1 (it attaches its prompt buffer at start). Its boot policy
+    // table is empty, so it gets no network, files, or knowledge
+    // capability (handles 9 to 11, which it treats as optional; M4.2
+    // narrowing, #157): an entry needing one adds it here. Handle 13 the
+    // `EvidenceHash` key, for the HMACs of prompts and outputs (#350).
+    runtime(0, DEFAULT_TENANT),
     // A virtio-blk disk added to a hotplug slot (M4.4, #171): started when
     // one arrives, never at boot, and stopped before its slot powers off.
     // Argument 2: it mounts the disk's image, says what it found, sends
@@ -645,13 +612,13 @@ const AGENTS_CONTROL: u32 = 0x100;
 /// until the machine stops.
 pub const SOAK: &[Service] = &soak(BOOT_ENTRIES);
 
-const SOAKER_CAPS: &[Give] = &[CONSOLE, send(Ep::Agents, AGENTS_CONTROL), REPORT];
+const SOAKER_CAPS: &[Give] = &[CONSOLE, send(Ep::Agents(0), AGENTS_CONTROL), REPORT];
 
 const fn soak(boot: [Service; 9]) -> [Service; 10] {
     let mut table = [
         boot[0], boot[1], boot[2], boot[3], boot[4], boot[5], boot[6], boot[7], boot[8], boot[8],
     ];
-    table[AGENTS].arg = 1;
+    table[AGENTS].arg = with_policy(table[AGENTS].arg, 1);
     table[9] = Service {
         name: "soaker",
         path: b"bin/agentclient",
@@ -985,16 +952,16 @@ const BRIDGE_CAPS: [Give; 4] = [
     CONSOLE,
     device(VIRTIO_CONSOLE, 1),
     REPORT,
-    send(Ep::Agents, AGENTS_BRIDGE),
+    send(Ep::Agents(0), AGENTS_BRIDGE),
 ];
-const GUESTCLIENT_CAPS: [Give; 2] = [CONSOLE, send(Ep::Agents, AGENTS_CONTROL)];
+const GUESTCLIENT_CAPS: [Give; 2] = [CONSOLE, send(Ep::Agents(0), AGENTS_CONTROL)];
 
 const fn bridge_table(boot: [Service; 9]) -> [Service; 13] {
     let v = vault_table(boot);
     let (mut vault, mut gateway, mut runtime) = (v[8], v[9], v[10]);
     vault.arg = 12;
     gateway.arg = 12;
-    runtime.arg = 4;
+    runtime.arg = with_policy(runtime.arg, 4);
     [
         v[0],
         v[1],
@@ -1041,6 +1008,10 @@ const fn bridge_table(boot: [Service; 9]) -> [Service; 13] {
     ]
 }
 
+/// The gateway's pages (gateway.md): its buffers, an answer in parsing
+/// (512 KiB), and since #378 three more clients' buffers of 64 KiB, for
+/// tenants 1 to 3's runtimes.
+pub const GATEWAY_LIMIT: u32 = 128 + 3 * 16;
 /// The gateway's audit client (`pharos_proto::audit::client::GATEWAY`).
 pub const AUDIT_GATEWAY: u32 = 6;
 /// The `vault` kernel's HTTPS test server (#284, run by `cargo xtask`):
@@ -1111,7 +1082,7 @@ pub const VAULT: &[Service] = &vault_table(BOOT_ENTRIES);
 const VAULT_RUNTIME_CAPS: [Give; 12] = [
     CONSOLE,
     give(
-        Object::Endpoint(Ep::Agents),
+        Object::Endpoint(Ep::Agents(0)),
         RECEIVE | SEND | GRANT,
         Badge::None,
     ),
@@ -1139,7 +1110,7 @@ const GATEWAY_DESTS: [crate::TlsDest; 1] = [(VAULT_SERVER.0, VAULT_SERVER.1, TLS
 /// `agentclient` 17, with the gateway as test client 2 (#326).
 const FETCHCLIENT_CAPS: [Give; 3] = [
     CONSOLE,
-    send(Ep::Agents, AGENTS_CONTROL),
+    send(Ep::Agents(0), AGENTS_CONTROL),
     send(Ep::Gateway, 2),
 ];
 
@@ -1153,7 +1124,7 @@ const fn approval_table(boot: [Service; 9]) -> [Service; 12] {
     let mut t = vault_table(boot);
     t[8].arg = 13;
     t[9].arg = 13;
-    t[10].arg = 5;
+    t[10].arg = with_policy(t[10].arg, 5);
     t[11].name = "approvalclient";
     t[11].arg = 20;
     t
@@ -1174,7 +1145,7 @@ const fn vault_table(boot: [Service; 9]) -> [Service; 12] {
     let mut trust = boot[6];
     trust.caps = &TRUST_GATEWAY_CAPS;
     let mut runtime = boot[AGENTS];
-    runtime.arg = 3;
+    runtime.arg = with_policy(runtime.arg, 3);
     runtime.caps = &VAULT_RUNTIME_CAPS;
     runtime.after = &[2, 3, 6, 9];
     [
@@ -1211,8 +1182,7 @@ const fn vault_table(boot: [Service; 9]) -> [Service; 12] {
             tcp: &[],
             tls: &GATEWAY_DESTS,
             after: &[7, 8],
-            // Its buffers and an answer in parsing (gateway.md): 512 KiB.
-            limit: 128,
+            limit: GATEWAY_LIMIT,
             gains: &[],
         },
         runtime,
@@ -1272,7 +1242,7 @@ pub const EVIDENCE: &[Service] = &evidence_table(BOOT_ENTRIES);
 const EVIDENCE_RUNTIME_CAPS: [Give; 13] = [
     CONSOLE,
     give(
-        Object::Endpoint(Ep::Agents),
+        Object::Endpoint(Ep::Agents(0)),
         RECEIVE | SEND | GRANT,
         Badge::None,
     ),
@@ -1298,11 +1268,11 @@ const EVIDENCE_CAPS: [Give; 5] = [
     send(Ep::Gateway, 2),
     send(Ep::Audit, AUDIT_EVIDENCE),
 ];
-const EVIDENCECLIENT_CAPS: [Give; 2] = [CONSOLE, send(Ep::Agents, AGENTS_CONTROL)];
+const EVIDENCECLIENT_CAPS: [Give; 2] = [CONSOLE, send(Ep::Agents(0), AGENTS_CONTROL)];
 
 const fn evidence_table(boot: [Service; 9]) -> [Service; 13] {
     let mut runtime = boot[AGENTS];
-    runtime.arg = 1;
+    runtime.arg = with_policy(runtime.arg, 1);
     runtime.caps = &EVIDENCE_RUNTIME_CAPS;
     [
         boot[0],
@@ -1338,7 +1308,7 @@ const fn evidence_table(boot: [Service; 9]) -> [Service; 13] {
             tcp: &[],
             tls: &EVIDENCE_DESTS,
             after: &[7, 8],
-            limit: 128,
+            limit: GATEWAY_LIMIT,
             gains: &[],
         },
         runtime,
@@ -1514,15 +1484,16 @@ const BROKER_CAPS: [Give; 5] = [
     send(Ep::Infer, crate::INFER_BROKER),
     send(Ep::Gateway, crate::GATEWAY_BROKER as u32),
 ];
-/// The broker's pages: its prompt buffer, each client's (at most 4 of 64
-/// KiB), its buffer at the gateway (64 KiB), and its heap: a remote
-/// request's prompt, redacted copy, body, answer, and text (#369).
-pub const BROKER_LIMIT: u32 = 384;
+/// The broker's pages: its prompt buffer, each client's (at most 6 of 64
+/// KiB since #378, `pharos_programs::broker::MAX_CLIENTS`), its buffer at
+/// the gateway (64 KiB), and its heap: a remote request's prompt, redacted
+/// copy, body, answer, and text (#369).
+pub const BROKER_LIMIT: u32 = 384 + 2 * 16;
 
 const BROKER_RUNTIME_CAPS: [Give; 13] = [
     CONSOLE,
     give(
-        Object::Endpoint(Ep::Agents),
+        Object::Endpoint(Ep::Agents(0)),
         RECEIVE | SEND | GRANT,
         Badge::None,
     ),
@@ -1545,7 +1516,7 @@ const BROKER_CLIENT_CAPS: [Give; 3] = [
     send(Ep::Broker, 2),
     send(Ep::Store, MODELS_READ_ONLY | 1 << 17),
 ];
-const BROKER_AGENTCLIENT_CAPS: [Give; 2] = [CONSOLE, send(Ep::Agents, AGENTS_CONTROL)];
+const BROKER_AGENTCLIENT_CAPS: [Give; 2] = [CONSOLE, send(Ep::Agents(0), AGENTS_CONTROL)];
 
 /// The broker table's indexes of the broker and the runtime.
 pub const BROKER_ENTRY: usize = 10;
@@ -1557,7 +1528,7 @@ const fn broker_table(boot: [Service; 9]) -> [Service; 14] {
     vault.arg = 15;
     gateway.arg = 15;
     let mut runtime = boot[AGENTS];
-    runtime.arg = 7;
+    runtime.arg = with_policy(runtime.arg, 7);
     runtime.caps = &BROKER_RUNTIME_CAPS;
     runtime.after = &[2, BROKER_ENTRY, 6];
     [

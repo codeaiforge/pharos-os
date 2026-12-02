@@ -7,7 +7,7 @@
 //! `init`'s report endpoint (`SEND`), 4 the audit service (`SEND`,
 //! badged as `trust`; #107), and 5 the knowledge service (`SEND`, client
 //! 2; #144), when given; 6 the store's `identity` namespace (#310); and 7
-//! the gateway (`SEND`, badge 4, `GATEWAY_TRUST`; #325), only in a table that runs one.
+//! the gateway (`SEND`, badge 7, `GATEWAY_TRUST`; #325, #378), only in a table that runs one.
 //! Nothing else: it holds no serial console, network, or inference
 //! capability.
 //!
@@ -122,7 +122,7 @@ const AUDIT: Handle = 4;
 const KNOWLEDGE: Handle = 5;
 /// The store's `identity` namespace (#310).
 const IDENTITY: Handle = 6;
-/// `SEND` on the gateway, badge 4 (`GATEWAY_TRUST`), where its table runs one (#325): the
+/// `SEND` on the gateway, badge 7 (`GATEWAY_TRUST`), where its table runs one (#325): the
 /// approvals of HTTPS requests go there.
 const GATEWAY: Handle = 7;
 /// How long the gateway may take to keep an approval.
