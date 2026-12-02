@@ -1,0 +1,17 @@
+# Benchmark baselines for `cargo xtask bench --check` (#384, D-042,
+# docs/architecture/tenants.md, docs/development/testing.md).
+#
+# One line per metric and CPU model: `<metric> <value> <cpu model>`, the
+# CPU model exactly as /proc/cpuinfo's first `model name` gives it. A run on
+# a CPU model listed here fails past the metric's regression threshold; a
+# CPU model not listed prints its numbers and passes. Every `bench` run
+# prints the line to add. The maintainer commits each value from measured
+# runs (a median of at least 15 boots where noise matters); CI never writes
+# this file. Metrics, units, thresholds, and ceilings: `BUDGET` in
+# xtask/src/bench.rs.
+
+# The reference host (D-044), measured 2026-12-02 at 87dff05 plus #384's
+# change by the maintainer's assistant: `cargo xtask bench ipc`, 5 runs,
+# median 1846 ns (min 1812, max 1940). Five runs, not 15: replace it with a
+# median of 15 or more before relying on it.
+ipc_round_trip 1846 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz

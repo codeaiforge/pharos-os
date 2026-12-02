@@ -154,3 +154,12 @@ jobs:
       # push. Failing kernels are also listed in the job summary.
       - name: Boot check and test kernels in the cell
         run: ${{ matrix.pass == 'soak' && 'cargo xtask soak --minutes 60' || matrix.pass == 's1' && 'cargo xtask s1' || format('cargo xtask matrix {0} --shard {1}/4 {2}', matrix.cell, matrix.shard, matrix.pass == 'repeat' && '--repeat 3' || '') }}
+
+      # D-042's budget (#384, tenants.md): the benchmarks that need only KVM,
+      # 15 boots each, against this runner CPU model's committed baseline in
+      # xtask/bench-baseline.txt (a model with none prints and passes; a
+      # ceiling breach always fails). CI never writes the baseline. It runs
+      # even if the cell's kernels failed, so a run still gives its numbers.
+      - name: Benchmarks against the baseline
+        if: ${{ !cancelled() && matrix.cell == 'kvm' && matrix.pass == 'once' && matrix.shard == 1 }}
+        run: cargo xtask bench --check --runs 15

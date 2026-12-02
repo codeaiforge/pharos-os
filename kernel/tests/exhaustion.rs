@@ -8,7 +8,9 @@
 //! served within 400 ms throughout. The runner types `usage` on the
 //! trusted console under that load and `stop all` once a third spinner
 //! starts, and checks each answer came within `EXHAUSTION_BOUND` (in
-//! xtask). The kernel's own task (trusted class) checks its 20 ms waits
+//! xtask); for `stop all` it prints the guest's own times, which the
+//! runner shows beside its wall time (#333). The kernel's own task
+//! (trusted class) checks its 20 ms waits
 //! end within [`LATE_BOUND`] the whole time, while `memprobe` (services
 //! class) maps and unmaps 64 MiB, shares 128 MiB and maps the share, and
 //! maps 64 MiB more, each in one call, and is then stopped, and that `stop all` ends the runtime and
@@ -120,15 +122,34 @@ fn run(t: &mut TestRun) {
         let want = alloc::format!("ok {step}");
         t.check(step, passed.iter().any(|l| l == want.as_bytes()));
     }
-    // The runner types `stop all` once the third spinner registers.
+    // The runner types `stop all` once the third spinner registers. Its
+    // view in guest time (#333): when the agents last grew (that spinner's
+    // start), when every one was gone, and how late this task woke
+    // meanwhile; the runner prints them beside its wall time.
     let start = time::uptime();
     let mut agents = 0;
+    let mut grew = start;
+    let mut gone = None;
+    let mut stop_late = Duration::ZERO;
     while time::uptime() - start < Duration::from_secs(30) {
-        agents = agents.max(process::descendants(runtime));
-        if process::by_id(runtime).is_none() && process::descendants(runtime) == 0 {
+        let now = process::descendants(runtime);
+        if now > agents {
+            agents = now;
+            grew = time::uptime();
+        }
+        if process::by_id(runtime).is_none() && now == 0 {
+            gone = Some(time::uptime());
             break;
         }
-        wait(&mut late);
+        wait(&mut stop_late);
+    }
+    late = late.max(stop_late);
+    if let Some(gone) = gone {
+        kprintln!(
+            "  stop all in the guest: {} ms from the last agent's start to every agent gone, the kernel's task at most {} us late meanwhile",
+            (gone - grew).as_millis(),
+            stop_late.as_micros()
+        );
     }
     t.check(
         "stop all ended the runtime and its agents",

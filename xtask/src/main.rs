@@ -277,18 +277,22 @@ COMMANDS:
                             trusted console, which then frees them (D-048).
     store knowledge <IMAGE> List every knowledge version in a store: author, the
                             hash prefix `verify` takes, and content (knowledge.md).
-    bench-ipc [--runs <N>]  Measure the IPC round trip against D-004's 2 us budget:
-                            build the release `ipc` test kernel with 100,000
-                            round trips and boot it N times (default 5) under
-                            KVM (needs read-write /dev/kvm). Prints each run
-                            and the median.
-    bench-infer [--runs <N>]
-                            Measure scenario S1 on Pharos: boot the release
-                            `inference` kernel N times (default 3) under KVM
-                            with 2 GiB and the model in PHAROS_MODEL; print
-                            load, first-token time, tokens/s, and the service's
-                            peak memory against S1's targets. The text must
-                            equal pharos-infer's on the host.
+    bench [<NAME>] [--runs <N>] [--check]
+                            Run benchmark NAME under KVM (needs read-write
+                            /dev/kvm; default: ipc) and judge each metric
+                            against D-042's budget (tenants.md): one line
+                            `bench <metric> <value> <unit>` each, failing past
+                            a ceiling. With --check, also against this CPU
+                            model's value in xtask/bench-baseline.txt: past
+                            the metric's threshold fails; a CPU model with
+                            none prints and passes. Planned metrics are listed.
+                            ipc: the release `ipc` test kernel with 100,000
+                            round trips, booted N times (default 5); median.
+                            infer: scenario S1, the release `inference` kernel
+                            N times (default 3) with 2 GiB and the model in
+                            PHAROS_MODEL; load, first token, tokens/s, peak
+                            memory; the text must equal pharos-infer's.
+    bench-ipc, bench-infer  The old names of `bench ipc` and `bench infer`.
     runner <ELF>            Boot one test kernel headless (used by Cargo as the
                             runner for x86_64-unknown-none; see .cargo/config.toml).
     help                    Show this help message
@@ -440,11 +444,13 @@ enum Task {
         dir: PathBuf,
         public: [u8; 32],
     },
-    BenchIpc {
-        runs: u32,
-    },
-    BenchInfer {
-        runs: u32,
+    /// `cargo xtask bench` (#384): the benchmarks to run, boots each
+    /// (`None`: each one's default), and whether to compare with the
+    /// committed baselines.
+    Bench {
+        benches: Vec<&'static str>,
+        runs: Option<u32>,
+        check: bool,
     },
 }
 
@@ -908,24 +914,32 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
                 );
             }
         },
-        Some(cmd @ ("bench-ipc" | "bench-infer")) => {
-            let mut runs = if cmd == "bench-ipc" { 5 } else { 3 };
+        // `bench-ipc` and `bench-infer`: the old names of `bench ipc` and
+        // `bench infer` (#384).
+        Some(cmd @ ("bench" | "bench-ipc" | "bench-infer")) => {
+            let mut name = cmd.strip_prefix("bench-").map(str::to_owned);
+            let (mut runs, mut check) = (None, false);
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--runs" => {
                         let value = args.next().ok_or("--runs needs a number")?;
                         runs =
-                            value.parse().ok().filter(|&n| n > 0).ok_or(format!(
+                            Some(value.parse().ok().filter(|&n| n > 0).ok_or(format!(
                                 "--runs must be a positive number, got '{value}'"
-                            ))?;
+                            ))?);
+                    }
+                    "--check" => check = true,
+                    other if name.is_none() && !other.starts_with('-') => {
+                        name = Some(other.to_owned());
                     }
                     other => return Err(format!("unexpected argument '{other}'")),
                 }
             }
-            return Ok(if cmd == "bench-ipc" {
-                Task::BenchIpc { runs }
-            } else {
-                Task::BenchInfer { runs }
+            let benches = bench::select(name.as_deref())?;
+            return Ok(Task::Bench {
+                benches,
+                runs,
+                check,
             });
         }
         Some(other) => return Err(format!("unknown command '{other}'")),
@@ -3836,7 +3850,49 @@ const EXHAUSTION_SCRIPT: &[console::Step] = &[
 ];
 /// Most the trusted console's answer to `usage` and `stop all` may take
 /// under the full load, measured by the runner from typing to the answer.
+/// Never raised to make a run pass (#333, D-042).
 const EXHAUSTION_BOUND: Duration = Duration::from_millis(200);
+/// The `exhaustion` kernel's `LATE_BOUND`: most its trusted task may wake
+/// late on a guest that is run.
+const EXHAUSTION_LATE: Duration = Duration::from_millis(40);
+/// The kernel's 20 ms wait: the resolution of its uptimes.
+const EXHAUSTION_WAIT: Duration = Duration::from_millis(20);
+
+/// The `exhaustion` kernel's line on `stop all` in guest time (#333): the
+/// milliseconds from the last agent's start (the runner types once it is
+/// registered) to every agent gone, and the microseconds its trusted task
+/// woke late at most meanwhile.
+fn guest_stop(log: &str) -> Option<(u64, u64)> {
+    let rest = log
+        .split("stop all in the guest: ")
+        .nth(1)?
+        .lines()
+        .next()?;
+    let n: Vec<u64> = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.parse().ok())
+        .collect::<Option<_>>()?;
+    match n[..] {
+        [window_ms, late_us] => Some((window_ms, late_us)),
+        _ => None,
+    }
+}
+
+/// Where `stop all`'s time went (#333), from the runner's wall time, the
+/// guest's window (which starts before the typing), and its trusted task's
+/// worst lateness. Under TCG and KVM alike the guest's uptime follows the
+/// host's clock, so a guest that is not run shows as a late trusted task,
+/// not as a shorter window.
+fn classify_stop(runner: Duration, window: Duration, late: Duration) -> &'static str {
+    if late > EXHAUSTION_LATE {
+        "host stall: the guest's trusted task woke late, so the guest was not run"
+    } else if window + EXHAUSTION_WAIT < runner {
+        "outside the guest: it stopped every agent sooner than the runner saw the answer (the console's delivery, or the host)"
+    } else {
+        "in the guest: it was run and the time was its own (guest slowness, on a miss)"
+    }
+}
 const HOSTILE_SCRIPT: &[console::Step] = &[
     ("trust: ready", ""),
     ("registered runtime", ""),
@@ -7228,13 +7284,29 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 identity_audit(&out.join(STORE_IMAGE))?;
             }
             if name == EXHAUSTION_TEST {
+                // The guest's view of `stop all` beside the runner's (#333).
+                let guest = guest_stop(&clean_log(&run.log));
                 for (step, what) in [(3, "usage"), (5, "stop all")] {
                     let took = s.took(step).unwrap_or(Duration::MAX);
-                    println!("  {what} answered in {} ms under load", took.as_millis());
+                    let mut seen = format!("{} ms under load (runner's wall time)", took.as_millis());
+                    if step == 5 {
+                        seen += &match guest {
+                            Some((window, late)) => format!(
+                                "; guest: {window} ms from the last agent's start to every agent gone, its trusted task at most {} ms late: {}",
+                                late / 1000,
+                                classify_stop(
+                                    took,
+                                    Duration::from_millis(window),
+                                    Duration::from_micros(late)
+                                )
+                            ),
+                            None => "; no guest line (stop all in the guest)".to_owned(),
+                        };
+                    }
+                    println!("  {what} answered in {seen}");
                     if took > EXHAUSTION_BOUND {
                         return Err(format!(
-                            "the trusted console took {} ms to answer {what}, over {} ms",
-                            took.as_millis(),
+                            "the trusted console answered {what} in {seen}, over {} ms",
                             EXHAUSTION_BOUND.as_millis()
                         ));
                     }
@@ -7531,8 +7603,11 @@ fn main() -> ExitCode {
                         println!("{line}");
                     }
                 }),
-                Task::BenchIpc { runs } => bench::ipc(&paths, runs),
-                Task::BenchInfer { runs } => bench::infer(&paths, runs),
+                Task::Bench {
+                    benches,
+                    runs,
+                    check,
+                } => bench::bench(&paths, &benches, runs, check),
             }
         });
     match result {
@@ -8043,22 +8118,48 @@ mod tests {
         assert!(parse(args(&["store", "build", "d", "s.img", "--blocks", "3"])).is_err());
         assert!(parse(args(&["store", "build", "d", "s.img", "--blocks", "x"])).is_err());
         assert!(parse(args(&["store"])).is_err());
-        assert_eq!(parse(args(&["bench-ipc"])), Ok(Task::BenchIpc { runs: 5 }));
+        let bench = |b: &[&'static str], runs, check| {
+            Ok(Task::Bench {
+                benches: b.to_vec(),
+                runs,
+                check,
+            })
+        };
+        assert_eq!(parse(args(&["bench"])), bench(&["ipc"], None, false));
+        assert_eq!(
+            parse(args(&["bench", "--check"])),
+            bench(&["ipc"], None, true)
+        );
+        assert_eq!(
+            parse(args(&["bench", "ipc", "--check", "--runs", "15"])),
+            bench(&["ipc"], Some(15), true)
+        );
+        assert_eq!(
+            parse(args(&["bench", "--runs", "2", "infer"])),
+            bench(&["infer"], Some(2), false)
+        );
+        // The old names stay.
+        assert_eq!(parse(args(&["bench-ipc"])), bench(&["ipc"], None, false));
         assert_eq!(
             parse(args(&["bench-ipc", "--runs", "9"])),
-            Ok(Task::BenchIpc { runs: 9 })
+            bench(&["ipc"], Some(9), false)
         );
         assert!(parse(args(&["bench-ipc", "--runs", "0"])).is_err());
         assert!(parse(args(&["bench-ipc", "--runs"])).is_err());
-        assert_eq!(
-            parse(args(&["bench-infer"])),
-            Ok(Task::BenchInfer { runs: 3 })
-        );
+        assert!(parse(args(&["bench-ipc", "infer"])).is_err());
         assert_eq!(
             parse(args(&["bench-infer", "--runs", "1"])),
-            Ok(Task::BenchInfer { runs: 1 })
+            bench(&["infer"], Some(1), false)
         );
         assert!(parse(args(&["bench-infer", "--runs", "0"])).is_err());
+        assert!(parse(args(&["bench", "ipc", "infer"])).is_err());
+        assert!(parse(args(&["bench", "nope"])).is_err());
+        // A planned benchmark says so rather than run.
+        assert!(
+            parse(args(&["bench", "tenants"]))
+                .unwrap_err()
+                .contains("planned")
+        );
         assert!(parse(args(&["fs"])).is_err());
         assert!(parse(args(&["fs", "build", "dir"])).is_err());
         assert!(parse(args(&["fs", "ls"])).is_err());
@@ -8136,6 +8237,9 @@ mod tests {
         assert_eq!(test_qemu_args("vector_state_avx"), ["-cpu", "max"]);
         assert_eq!(test_qemu_args("large_file"), ["-m", "2G"]);
         assert_eq!(test_qemu_args("exhaustion"), ["-m", "1G"]);
+        // The runner's bound is the budget table's TCG row and is 200 ms
+        // (#333: never raised).
+        assert_eq!(EXHAUSTION_BOUND, Duration::from_millis(200));
         assert_eq!(test_qemu_args("vector_state"), ["-cpu", "qemu64"]);
         assert!(test_qemu_args("network").is_empty());
     }
@@ -8534,5 +8638,21 @@ mod tests {
         for path in [paths.kernel_elf(), paths.limine_dir(), paths.image_dir()] {
             assert!(path.starts_with(&paths.target), "{}", path.display());
         }
+    }
+
+    #[test]
+    fn reads_and_classifies_the_guests_stop_all() {
+        let log = "PHAROS-TEST: x ... ok\n  stop all in the guest: 63 ms from the last agent's start to every agent gone, the kernel's task at most 21310 us late meanwhile\nmore\n";
+        assert_eq!(guest_stop(log), Some((63, 21_310)));
+        assert_eq!(guest_stop("nothing"), None);
+        assert_eq!(guest_stop("  stop all in the guest: 63 ms\n"), None);
+        let ms = Duration::from_millis;
+        // #333's 283 ms: a late trusted task is the host's.
+        assert!(classify_stop(ms(283), ms(290), ms(120)).starts_with("host stall"));
+        // The guest done well before the runner saw it: not the guest.
+        assert!(classify_stop(ms(283), ms(40), ms(10)).starts_with("outside the guest"));
+        // Run, on time, and slow itself.
+        assert!(classify_stop(ms(283), ms(280), ms(10)).starts_with("in the guest"));
+        assert!(classify_stop(ms(283), ms(270), ms(40)).starts_with("in the guest"));
     }
 }

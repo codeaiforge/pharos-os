@@ -1,7 +1,14 @@
-//! `cargo xtask bench-ipc`: the IPC round trip under KVM against D-004's
-//! 2 µs budget (#81). `cargo xtask bench-infer`: scenario S1 through the
-//! inference service under KVM (#90). CI runs under emulation (TCG), where
-//! timing means nothing, so these are local measurements.
+//! `cargo xtask bench [<name>] [--runs <N>] [--check]` (#384, tenants.md):
+//! `ipc`, the IPC round trip under KVM against D-004's 2 µs budget (#81),
+//! and `infer`, scenario S1 through the inference service under KVM (#90)
+//! (`bench-ipc` and `bench-infer` are their old names). Each prints one
+//! `bench <metric> <value> <unit>` line per metric of [`BUDGET`], D-042's
+//! table; a value past its ceiling fails. With `--check`, each is also
+//! compared with this CPU model's value in [`BASELINE_FILE`], which the
+//! maintainer commits and CI never writes: past its regression threshold
+//! fails, and a CPU model with no value there prints and passes. CI runs
+//! under emulation (TCG), where timing means nothing, except the weekly
+//! `kvm` cell, which runs `bench --check`.
 
 use std::env;
 use std::fs::OpenOptions;
@@ -73,7 +80,7 @@ fn release_kernel(paths: &Paths, name: &str, env: (&str, &str)) -> Result<PathBu
     ))
 }
 
-pub fn ipc(paths: &Paths, runs: u32) -> Result<()> {
+fn ipc(paths: &Paths, runs: u32) -> Result<Vec<(&'static str, f64)>> {
     kvm()?;
     let elf = release_kernel(
         paths,
@@ -101,13 +108,12 @@ pub fn ipc(paths: &Paths, runs: u32) -> Result<()> {
     }
     times.sort_unstable();
     let median = times[times.len() / 2];
-    let verdict = if median <= 2000 { "within" } else { "over" };
     println!(
-        "IPC round trip: median {median} ns, min {} ns, max {} ns; {verdict} D-004's 2000 ns budget",
+        "IPC round trip: median {median} ns, min {} ns, max {} ns",
         times[0],
         times[times.len() - 1]
     );
-    Ok(())
+    Ok(vec![("ipc_round_trip", median as f64)])
 }
 
 /// S1's numbers from the client's line (microseconds and tokens).
@@ -165,11 +171,7 @@ fn s1_run(log: &str) -> Option<S1Run> {
     }
 }
 
-/// S1's targets (phase3-requirements.md).
-const S1_TOKENS_PER_S: f64 = 5.0;
-const S1_FIRST_TOKEN_US: u64 = 10_000_000;
-
-pub fn infer(paths: &Paths, runs: u32) -> Result<()> {
+fn infer(paths: &Paths, runs: u32) -> Result<Vec<(&'static str, f64)>> {
     kvm()?;
     let model = env::var_os(MODEL_ENV).map(PathBuf::from).ok_or(format!(
         "{MODEL_ENV} must name qwen2.5-0.5b-instruct-q8_0.gguf (inference-evaluation.md says where to get it)"
@@ -216,18 +218,404 @@ pub fn infer(paths: &Paths, runs: u32) -> Result<()> {
     let first = median(&|r| r.first_token_us as f64);
     let cold = median(&|r| (r.load_us + r.first_token_us) as f64);
     let rate = median(&|r| r.tokens_per_s());
-    let verdict = |ok: bool| if ok { "met" } else { "MISSED" };
     println!(
-        "S1 on Pharos (KVM, median of {runs}): first token {:.2} s (target 10 s: {}), {rate:.1} tokens/s (target 5: {}); \
+        "S1 on Pharos (KVM, median of {runs}): first token {:.2} s, {rate:.1} tokens/s; \
          the first request after boot also loads the model: {:.2} s + {:.2} s = {:.2} s",
         first / 1e6,
-        verdict(first <= S1_FIRST_TOKEN_US as f64),
-        verdict(rate >= S1_TOKENS_PER_S),
         median(&|r| r.load_us as f64) / 1e6,
         first / 1e6,
         cold / 1e6,
     );
-    Ok(())
+    Ok(vec![
+        ("s1_first_token", (first / 1e3).round()),
+        ("s1_tokens_per_s", (rate * 10.0).round() / 10.0),
+    ])
+}
+
+/// Which way a metric gets worse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Worse {
+    /// A time: higher is worse; the limit is a ceiling.
+    Higher,
+    /// A rate: lower is worse; the limit is a floor.
+    Lower,
+}
+
+/// One row of D-042's budget (tenants.md, "The budget and the benchmark
+/// harness").
+#[derive(Debug)]
+pub struct Metric {
+    pub name: &'static str,
+    /// The `cargo xtask bench <name>` that measures it.
+    pub bench: &'static str,
+    pub unit: &'static str,
+    pub worse: Worse,
+    /// D-042's ceiling (a floor for [`Worse::Lower`]); `None`: measured and
+    /// stated, no ceiling.
+    pub limit: Option<f64>,
+    /// How far past this CPU model's baseline fails, in percent.
+    pub threshold: u32,
+    /// What D-042 asks, for the printout.
+    pub budget: &'static str,
+    /// `Some(why)`: not measured yet, and what it waits for.
+    pub planned: Option<&'static str>,
+}
+
+const TENANTS_KERNEL: &str = "needs the `tenants` test kernel (#385)";
+
+/// D-042's budget: every row of tenants.md's table, measured or planned.
+/// `stop all` in every CI cell (TCG) is not here: the `exhaustion` runner
+/// holds it to `EXHAUSTION_BOUND` (200 ms, never raised, #333).
+pub const BUDGET: &[Metric] = &[
+    Metric {
+        name: "ipc_round_trip",
+        bench: "ipc",
+        unit: "ns",
+        worse: Worse::Higher,
+        limit: Some(2_000.0),
+        threshold: 10,
+        budget: "median at most 2,000 ns (D-004)",
+        planned: None,
+    },
+    Metric {
+        name: "s1_first_token",
+        bench: "infer",
+        unit: "ms",
+        worse: Worse::Higher,
+        limit: Some(10_000.0),
+        threshold: 10,
+        budget: "S1's first token within 10 s",
+        planned: None,
+    },
+    Metric {
+        name: "s1_tokens_per_s",
+        bench: "infer",
+        unit: "tokens/s",
+        worse: Worse::Lower,
+        limit: Some(5.0),
+        threshold: 10,
+        budget: "S1 at 5 tokens/s or more",
+        planned: None,
+    },
+    Metric {
+        name: "broker_first_token_overhead",
+        bench: "broker",
+        unit: "%",
+        worse: Worse::Higher,
+        limit: Some(5.0),
+        threshold: 10,
+        budget: "the broker adds at most 5 % to S1's first token, the same day",
+        planned: Some("needs a release kernel running S1 through the broker; no kernel does yet"),
+    },
+    Metric {
+        name: "remote_request",
+        bench: "remote",
+        unit: "ms",
+        worse: Worse::Higher,
+        limit: Some(100.0),
+        threshold: 25,
+        budget: "a remote request's time in Pharos, the server's excluded, at most 100 ms",
+        planned: Some(
+            "needs a release kernel timing broker, gateway, and TLS against the test HTTPS server; no kernel prints it yet",
+        ),
+    },
+    Metric {
+        name: "durable_message",
+        bench: "durable",
+        unit: "ms",
+        worse: Worse::Higher,
+        limit: Some(50.0),
+        threshold: 25,
+        budget: "a durable message, send to receive, at most 50 ms",
+        planned: Some("needs a release kernel timing durable channels; no kernel prints it yet"),
+    },
+    Metric {
+        name: "agents_busy",
+        bench: "tenants",
+        unit: "failures",
+        worse: Worse::Higher,
+        limit: Some(0.0),
+        threshold: 0,
+        budget: "8 agents across 2 tenants, none failed by BUSY",
+        planned: Some(TENANTS_KERNEL),
+    },
+    Metric {
+        name: "tenant_memory",
+        bench: "tenants",
+        unit: "pages",
+        worse: Worse::Higher,
+        limit: None,
+        threshold: 10,
+        budget: "the memory each added tenant costs, measured and stated",
+        planned: Some(TENANTS_KERNEL),
+    },
+    Metric {
+        name: "stop_all_kvm",
+        bench: "tenants",
+        unit: "ms",
+        worse: Worse::Higher,
+        limit: Some(100.0),
+        threshold: 50,
+        budget: "stop all under KVM with every tenant loaded, at most 100 ms",
+        planned: Some(TENANTS_KERNEL),
+    },
+    Metric {
+        name: "boot_system_ready",
+        bench: "boot",
+        unit: "ms",
+        worse: Worse::Higher,
+        limit: None,
+        threshold: 25,
+        budget: "boot to `system ready`, measured and stated",
+        planned: Some("needs a release kernel timing boot to `system ready`; none prints it yet"),
+    },
+];
+
+/// The benchmarks `bench` runs with no name: those that need only KVM
+/// (the weekly `kvm` cell's).
+pub const DEFAULT: &[&str] = &["ipc"];
+
+/// The benchmarks `name` selects (`None`: [`DEFAULT`]), or why not.
+pub fn select(name: Option<&str>) -> Result<Vec<&'static str>> {
+    let Some(name) = name else {
+        return Ok(DEFAULT.to_vec());
+    };
+    let rows: Vec<&Metric> = BUDGET.iter().filter(|m| m.bench == name).collect();
+    match rows.iter().find_map(|m| m.planned) {
+        _ if rows.is_empty() => {
+            let mut names: Vec<&str> = BUDGET.iter().map(|m| m.bench).collect();
+            names.dedup();
+            Err(format!(
+                "no benchmark '{name}'; the benchmarks are {}",
+                names.join(", ")
+            ))
+        }
+        Some(why) => Err(format!(
+            "bench {name} is planned, not implemented: it {why} (tenants.md)"
+        )),
+        None => Ok(vec![rows[0].bench]),
+    }
+}
+
+/// The committed baselines, from the workspace root (CI never writes it).
+pub const BASELINE_FILE: &str = "xtask/bench-baseline.txt";
+
+/// One baseline: a metric's value on one CPU model.
+#[derive(Debug, PartialEq)]
+pub struct Baseline {
+    pub metric: &'static str,
+    pub value: f64,
+    pub cpu: String,
+}
+
+/// Parses [`BASELINE_FILE`]: `<metric> <value> <cpu model>` per line, the
+/// CPU model as `/proc/cpuinfo`'s `model name` gives it; `#` starts a
+/// comment line. A metric not in [`BUDGET`], a planned one, a value that is
+/// not a positive number, or a second value for one metric and model is
+/// refused, with its line number.
+pub fn parse_baselines(text: &str) -> Result<Vec<Baseline>> {
+    let mut out: Vec<Baseline> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let at = |e: String| format!("{BASELINE_FILE} line {}: {e}", i + 1);
+        let mut words = line.split_whitespace();
+        let (name, value) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let cpu = words.collect::<Vec<_>>().join(" ");
+        let metric = BUDGET
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| at(format!("no metric '{name}'")))?;
+        if metric.planned.is_some() {
+            return Err(at(format!("{name} is planned; it has no measurement")));
+        }
+        let value: f64 = value
+            .parse()
+            .ok()
+            .filter(|v: &f64| v.is_finite() && *v > 0.0)
+            .ok_or_else(|| at(format!("'{value}' is not a positive number")))?;
+        if cpu.is_empty() {
+            return Err(at("no CPU model after the value".to_owned()));
+        }
+        if out.iter().any(|b| b.metric == metric.name && b.cpu == cpu) {
+            return Err(at(format!("a second {name} for {cpu}")));
+        }
+        out.push(Baseline {
+            metric: metric.name,
+            value,
+            cpu,
+        });
+    }
+    Ok(out)
+}
+
+/// A CPU model name with its runs of spaces made one.
+fn cpu_name(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The first `model name` in `/proc/cpuinfo`'s text; `None` if there is
+/// none (then no baseline matches, and `--check` prints and passes).
+pub fn cpu_model(cpuinfo: &str) -> Option<String> {
+    cpuinfo
+        .lines()
+        .find(|l| l.split(':').next().map(str::trim) == Some("model name"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| cpu_name(v))
+        .filter(|v| !v.is_empty())
+}
+
+/// A measured value against its budget and baseline.
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    /// Past D-042's limit: always fails.
+    OverLimit(f64),
+    /// Past the baseline by more than the threshold: fails `--check`.
+    Regressed {
+        baseline: f64,
+        bound: f64,
+    },
+    Within {
+        baseline: f64,
+        bound: f64,
+    },
+    /// No baseline for this CPU model: printed, passes.
+    NoBaseline,
+}
+
+impl Verdict {
+    pub fn fails(&self) -> bool {
+        matches!(self, Self::OverLimit(_) | Self::Regressed { .. })
+    }
+}
+
+/// `value` of `metric` against its limit and, if any, this CPU model's
+/// `baseline`.
+pub fn judge(metric: &Metric, value: f64, baseline: Option<f64>) -> Verdict {
+    let past = |v: f64, bound: f64| match metric.worse {
+        Worse::Higher => v > bound,
+        Worse::Lower => v < bound,
+    };
+    if let Some(limit) = metric.limit.filter(|&l| past(value, l)) {
+        return Verdict::OverLimit(limit);
+    }
+    let Some(baseline) = baseline else {
+        return Verdict::NoBaseline;
+    };
+    let t = f64::from(metric.threshold) / 100.0;
+    let bound = match metric.worse {
+        Worse::Higher => baseline * (1.0 + t),
+        Worse::Lower => baseline * (1.0 - t),
+    };
+    if past(value, bound) {
+        Verdict::Regressed { baseline, bound }
+    } else {
+        Verdict::Within { baseline, bound }
+    }
+}
+
+/// A value as the baseline file and the printout write it.
+fn shown(v: f64) -> String {
+    format!("{}", (v * 10.0).round() / 10.0)
+}
+
+/// One line for `metric`'s `verdict`.
+fn verdict_line(metric: &Metric, verdict: &Verdict, cpu: &str) -> String {
+    let u = metric.unit;
+    match verdict {
+        Verdict::OverLimit(l) => format!(
+            "FAILED: past D-042's limit of {} {u} ({})",
+            shown(*l),
+            metric.budget
+        ),
+        Verdict::Regressed { baseline, bound } => format!(
+            "FAILED: regressed past {} {u}, {} % from this CPU's baseline of {} {u}",
+            shown(*bound),
+            metric.threshold,
+            shown(*baseline)
+        ),
+        Verdict::Within { baseline, bound } => format!(
+            "within {} {u} ({} % from this CPU's baseline of {} {u}) and {}",
+            shown(*bound),
+            metric.threshold,
+            shown(*baseline),
+            metric.budget
+        ),
+        Verdict::NoBaseline => format!(
+            "within {}; no baseline for '{cpu}' in {BASELINE_FILE}, so not compared",
+            metric.budget
+        ),
+    }
+}
+
+/// Runs `benches` (`runs` boots each, or each one's default) and judges
+/// every metric they measure; with `check`, against [`BASELINE_FILE`] for
+/// this CPU model. Fails if any value is past its limit, or, with `check`,
+/// past its baseline's threshold.
+pub fn bench(paths: &Paths, benches: &[&str], runs: Option<u32>, check: bool) -> Result<()> {
+    let cpu = std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|t| cpu_model(&t))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let baselines = if check {
+        let path = paths.root.join(BASELINE_FILE);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        parse_baselines(&text)?
+    } else {
+        Vec::new()
+    };
+    let mut measured = Vec::new();
+    for &b in benches {
+        measured.extend(match b {
+            "ipc" => ipc(paths, runs.unwrap_or(5))?,
+            "infer" => infer(paths, runs.unwrap_or(3))?,
+            other => return Err(format!("bench {other} has no runner")),
+        });
+    }
+    println!("CPU model: {cpu}");
+    let mut failed = Vec::new();
+    for (name, value) in measured {
+        let metric = BUDGET
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or(format!("{name} is not in the budget table"))?;
+        let baseline = baselines
+            .iter()
+            .find(|b| b.metric == name && b.cpu == cpu)
+            .map(|b| b.value);
+        let verdict = judge(metric, value, baseline);
+        println!("bench {name} {} {}", shown(value), metric.unit);
+        let line = match verdict {
+            Verdict::NoBaseline if !check => {
+                format!(
+                    "within {}; not compared with a baseline (no --check)",
+                    metric.budget
+                )
+            }
+            _ => verdict_line(metric, &verdict, &cpu),
+        };
+        println!("  {line}");
+        println!(
+            "  baseline line, for the maintainer: {name} {} {cpu}",
+            shown(value)
+        );
+        if verdict.fails() {
+            failed.push(name);
+        }
+    }
+    for m in BUDGET {
+        if let Some(why) = m.planned {
+            println!("planned: {} ({}): {why}; not measured", m.name, m.budget);
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("benchmark failed: {}", failed.join(", ")))
+    }
 }
 
 #[cfg(test)]
@@ -291,5 +679,144 @@ mod tests {
             None
         );
         assert_eq!(s1_run(&log.replace("S1 peak", "x")), None);
+    }
+    #[test]
+    fn the_budget_table_holds_d042s_ceilings() {
+        let row = |n: &str| BUDGET.iter().find(|m| m.name == n).unwrap();
+        let limit = |n: &str| row(n).limit;
+        assert_eq!(limit("ipc_round_trip"), Some(2_000.0));
+        assert_eq!(limit("s1_first_token"), Some(10_000.0));
+        assert_eq!(limit("s1_tokens_per_s"), Some(5.0));
+        assert_eq!(row("s1_tokens_per_s").worse, Worse::Lower);
+        assert_eq!(limit("broker_first_token_overhead"), Some(5.0));
+        assert_eq!(limit("remote_request"), Some(100.0));
+        assert_eq!(limit("durable_message"), Some(50.0));
+        assert_eq!(limit("agents_busy"), Some(0.0));
+        assert_eq!(limit("stop_all_kvm"), Some(100.0));
+        // Thresholds as tenants.md's table gives them.
+        for (n, t) in [
+            ("ipc_round_trip", 10),
+            ("s1_first_token", 10),
+            ("remote_request", 25),
+            ("durable_message", 25),
+            ("tenant_memory", 10),
+            ("boot_system_ready", 25),
+            ("stop_all_kvm", 50),
+        ] {
+            assert_eq!(row(n).threshold, t, "{n}");
+        }
+        // Names are unique; what needs new code or the tenants kernel is
+        // planned, never measured; each runnable bench has a runner.
+        for (i, m) in BUDGET.iter().enumerate() {
+            assert!(BUDGET[..i].iter().all(|o| o.name != m.name), "{}", m.name);
+            let measured = matches!(m.bench, "ipc" | "infer");
+            assert_eq!(m.planned.is_none(), measured, "{}", m.name);
+        }
+        for n in [
+            "broker_first_token_overhead",
+            "remote_request",
+            "durable_message",
+        ] {
+            assert!(row(n).planned.is_some(), "{n}");
+        }
+        assert!(row("stop_all_kvm").planned.unwrap().contains("#385"));
+    }
+
+    #[test]
+    fn selects_a_benchmark_or_says_why_not() {
+        assert_eq!(select(None), Ok(vec!["ipc"]));
+        assert_eq!(select(Some("ipc")), Ok(vec!["ipc"]));
+        assert_eq!(select(Some("infer")), Ok(vec!["infer"]));
+        let planned = select(Some("tenants")).unwrap_err();
+        assert!(
+            planned.contains("planned") && planned.contains("#385"),
+            "{planned}"
+        );
+        assert!(select(Some("durable")).unwrap_err().contains("planned"));
+        let unknown = select(Some("nope")).unwrap_err();
+        assert!(unknown.contains("ipc, infer"), "{unknown}");
+    }
+
+    const CPU: &str = "Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz";
+
+    #[test]
+    fn parses_the_baseline_file() {
+        let text = format!(
+            "# comment\n\nipc_round_trip 1888 {CPU}\nipc_round_trip   1950   AMD  EPYC 7763 64-Core Processor\ns1_tokens_per_s 13.9 {CPU}\n"
+        );
+        let b = parse_baselines(&text).unwrap();
+        assert_eq!(
+            b,
+            [
+                Baseline {
+                    metric: "ipc_round_trip",
+                    value: 1888.0,
+                    cpu: CPU.to_owned()
+                },
+                Baseline {
+                    metric: "ipc_round_trip",
+                    value: 1950.0,
+                    cpu: "AMD EPYC 7763 64-Core Processor".to_owned()
+                },
+                Baseline {
+                    metric: "s1_tokens_per_s",
+                    value: 13.9,
+                    cpu: CPU.to_owned()
+                },
+            ]
+        );
+        assert_eq!(parse_baselines("# only comments\n"), Ok(Vec::new()));
+        // The committed file parses.
+        parse_baselines(include_str!("../bench-baseline.txt")).unwrap();
+        for bad in [
+            format!("nope 1 {CPU}"),
+            format!("durable_message 10 {CPU}"),
+            format!("ipc_round_trip x {CPU}"),
+            format!("ipc_round_trip 0 {CPU}"),
+            format!("ipc_round_trip -5 {CPU}"),
+            format!("ipc_round_trip NaN {CPU}"),
+            "ipc_round_trip 1888".to_owned(),
+            format!("ipc_round_trip 1888 {CPU}\nipc_round_trip 1900 {CPU}"),
+        ] {
+            let e = parse_baselines(&bad).unwrap_err();
+            assert!(e.contains("line "), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn reads_the_cpu_model() {
+        let info = format!(
+            "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel\t\t: 165\nmodel name\t: {CPU}\n\nprocessor\t: 1\nmodel name\t: other\n"
+        );
+        assert_eq!(cpu_model(&info).as_deref(), Some(CPU));
+        assert_eq!(cpu_model("processor : 0\nmodel : 1\n"), None);
+        assert_eq!(cpu_model("model name :   \n"), None);
+    }
+
+    #[test]
+    fn compares_against_the_baseline_and_the_limit() {
+        let row = |n: &str| BUDGET.iter().find(|m| m.name == n).unwrap();
+        let ipc = row("ipc_round_trip");
+        // Within 10 % of 1,700 ns (bound 1,870).
+        let within = judge(ipc, 1_860.0, Some(1_700.0));
+        assert!(matches!(within, Verdict::Within { .. }) && !within.fails());
+        // Past it: a regression fails, though under the 2,000 ns ceiling.
+        let regressed = judge(ipc, 1_880.0, Some(1_700.0));
+        assert!(matches!(regressed, Verdict::Regressed { .. }) && regressed.fails());
+        // A CPU model with no baseline prints and passes.
+        assert_eq!(judge(ipc, 1_990.0, None), Verdict::NoBaseline);
+        assert!(!judge(ipc, 1_990.0, None).fails());
+        // Past the ceiling fails always: with no baseline, and within one.
+        assert_eq!(judge(ipc, 2_001.0, None), Verdict::OverLimit(2_000.0));
+        assert!(judge(ipc, 2_001.0, Some(1_990.0)).fails());
+        assert!(!judge(ipc, 2_000.0, None).fails());
+        // A rate gets worse downwards: 10 % under 13.9 is 12.51.
+        let rate = row("s1_tokens_per_s");
+        assert!(!judge(rate, 12.6, Some(13.9)).fails());
+        assert!(judge(rate, 12.4, Some(13.9)).fails());
+        assert_eq!(judge(rate, 4.9, None), Verdict::OverLimit(5.0));
+        // A row with no ceiling only regresses.
+        let boot = row("boot_system_ready");
+        assert_eq!(judge(boot, 1e9, None), Verdict::NoBaseline);
     }
 }
