@@ -658,20 +658,32 @@ pub fn put(image: &Path, path: &[u8], bytes: &[u8]) -> Result<()> {
 }
 
 /// Person `name`'s record (#310, identity.md): PBKDF2-HMAC-SHA256 of
-/// `passphrase` with `salt` and `iterations`, no roles.
+/// `passphrase` with `salt` and `iterations`, no roles, tenant 0's.
 pub fn person_record(
     name: &str,
     passphrase: &[u8],
     salt: [u8; 32],
     iterations: u32,
 ) -> Result<Vec<u8>> {
+    tenant_person_record(name, passphrase, salt, iterations, 0)
+}
+
+/// [`person_record`] for a person of `tenant` (#379, #385).
+pub fn tenant_person_record(
+    name: &str,
+    passphrase: &[u8],
+    salt: [u8; 32],
+    iterations: u32,
+    tenant: u8,
+) -> Result<Vec<u8>> {
     let hash = pharos_crypto::pbkdf2(passphrase, &salt, iterations);
-    let p = pharos_proto::identity::Person::new(name.as_bytes(), b"", salt, iterations, hash)
+    let mut p = pharos_proto::identity::Person::new(name.as_bytes(), b"", salt, iterations, hash)
         .ok_or_else(|| {
             format!(
                 "{name:?} is not a person's name (1 to 32 letters, digits, - and _, not console or user)"
             )
         })?;
+    p.tenant = tenant;
     let mut out = vec![0u8; pharos_proto::identity::MAX_FILE];
     let n = p.encode(&mut out).ok_or("a person record did not fit")?;
     out.truncate(n);
@@ -698,15 +710,31 @@ pub fn seed_test_person(image: &Path) -> Result<()> {
 /// that name: the test person, and the `approval` kernel's other two
 /// approvers (#328).
 pub fn seed_person(image: &Path, name: &str) -> Result<()> {
+    seed_tenant_person(image, name, 0)
+}
+
+/// [`seed_person`] for a person of `tenant`: the `tenants` kernel's owners
+/// of tenants 1 and 2's agents (#385, `TENANT_PEOPLE`).
+pub fn seed_tenant_person(image: &Path, name: &str, tenant: u8) -> Result<()> {
     use pharos_services::{TEST_ITERATIONS, TEST_PASSPHRASE};
     let path = person_path(name);
     if read(image, &path)?.is_some() {
         return Ok(());
     }
     let salt = pharos_crypto::sha256(&[b"pharos test person salt", name.as_bytes()]);
-    let record = person_record(name, TEST_PASSPHRASE.as_bytes(), salt, TEST_ITERATIONS)?;
+    let record = tenant_person_record(
+        name,
+        TEST_PASSPHRASE.as_bytes(),
+        salt,
+        TEST_ITERATIONS,
+        tenant,
+    )?;
     put(image, &path, &record)
 }
+
+/// The `tenants` kernel's people of tenants 1 and 2 (#385): the owners
+/// its runtimes' policy table 8 names (`bworker`'s and `cworker`'s).
+pub const TENANT_PEOPLE: [(&str, u8); 2] = [("bob", 1), ("carol", 2)];
 
 /// `pharos-infer`'s math functions from `libm`, as user programs supply
 /// them (`pharos_programs::fp::Libm`), so the host's reference output

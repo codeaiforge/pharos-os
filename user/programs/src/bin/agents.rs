@@ -27,7 +27,7 @@
 //! `fetcher`, #284; 4: the `bridge` kernel's `guest`, #298, #300; 5: the
 //! `approval` kernel's `fetcher`, #328; 6: the `policy` kernel's `worker`
 //! and `spare`, #339; 7: the `broker` kernel's `worker` and `remoter`,
-//! #370).
+//! #370; 8: the `tenants` kernel's `bworker` and `cworker`, #385).
 //!
 //! Each policy entry's manifest, `agents/<name>.manifest`, is read and
 //! checked at start; an agent whose manifest is missing or refused never
@@ -367,6 +367,7 @@ const _: () = assert!(
         && manifest::owned(BUDGETS)
         && manifest::owned(HTTPS_TABLE)
         && manifest::owned(GUEST_TABLE)
+        && manifest::owned(TENANT_TABLE)
 );
 
 /// The `budgets` test kernel's agents (#116): `spender` within its own
@@ -633,6 +634,31 @@ const POLICY_TABLE: &[Entry] = &[
     TEST[0],
     Entry {
         name: b"spare",
+        ..TEST[0]
+    },
+];
+
+/// The `tenants` kernel's table (#385, tenants.md): `bworker` for tenant
+/// `b`, owned by `bob`, and `cworker` for tenant `c`, owned by `carol`,
+/// each a person of its tenant (`trust` refuses an owner of another);
+/// the test model, one attempt, and time for 8 agents to take turns at
+/// the one inference session (each waits paused, #383) and for 4 to spin
+/// until the kernel's `stop all`.
+const TENANT_TABLE: &[Entry] = &[
+    Entry {
+        name: b"bworker",
+        attempts: 1,
+        progress_ms: 120_000,
+        task_ms: 180_000,
+        owner: b"bob",
+        ..TEST[0]
+    },
+    Entry {
+        name: b"cworker",
+        attempts: 1,
+        progress_ms: 120_000,
+        task_ms: 180_000,
+        owner: b"carol",
         ..TEST[0]
     },
 ];
@@ -5865,6 +5891,8 @@ fn main(arg: u64) -> u64 {
         6 => (POLICY_TABLE, &[]),
         // The `broker` kernel (#370): `worker` and `remoter`.
         7 => (BROKER_TABLE, &[]),
+        // The `tenants` kernel (#385): `bworker` and `cworker`.
+        8 => (TENANT_TABLE, &[]),
         _ => (&[], &[]),
     };
     let Ok(reply) = endpoint_create() else {

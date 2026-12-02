@@ -972,6 +972,7 @@ mod tests {
             ("evidence", EVIDENCE),
             ("approval", APPROVAL),
             ("broker", BROKER),
+            ("tenants", TENANTS),
         ] {
             assert_eq!(check(table), Ok(()), "{name}");
         }
@@ -980,7 +981,7 @@ mod tests {
     #[test]
     fn only_trust_holds_the_identity_namespace_at_its_handle_6() {
         // #310 (identity.md): the people's records, written only by `trust`.
-        for n in 0..=15 {
+        for n in 0..=LAST_TABLE {
             for s in table(n) {
                 for (i, g) in s.caps.iter().enumerate() {
                     let identity = matches!(g.object, Object::Endpoint(Ep::Store))
@@ -1002,7 +1003,7 @@ mod tests {
     #[test]
     fn a_vault_and_gateway_read_their_own_tables_routes() {
         // Each table's vault and gateway name the table itself (#288).
-        for n in 0..=15 {
+        for n in 0..=LAST_TABLE {
             let t = table(n);
             assert!(route_table(t).is_none_or(|a| a == n), "table {n}");
         }
@@ -1258,7 +1259,7 @@ mod tests {
             assert!(GATEWAY_TRUST > GATEWAY_CLIENTS);
             assert!(GATEWAY_RUNTIME != GATEWAY_BROKER);
         }
-        for n in 0..=15 {
+        for n in 0..=LAST_TABLE {
             assert!(
                 (table(n).iter()).all(|s| s.name == "broker"
                     || !s
@@ -1283,7 +1284,7 @@ mod tests {
 
     #[test]
     fn every_tables_routes_keep_the_rules() {
-        for arg in 0..=15 {
+        for arg in 0..=LAST_TABLE {
             let dests = gateway_dests(table(arg));
             assert_eq!(check_routes(routes(arg), dests), Ok(()), "table {arg}");
             assert_eq!(
@@ -1312,7 +1313,7 @@ mod tests {
         // A table with a marked route lets its `trust` approve (#325), and
         // one with a keyed route too: a retry of an unknown outcome is
         // approved as a marked request is (#382).
-        for arg in 0..=15 {
+        for arg in 0..=LAST_TABLE {
             if routes(arg)
                 .iter()
                 .any(|r| r.approve != Approve::None || r.keyed)

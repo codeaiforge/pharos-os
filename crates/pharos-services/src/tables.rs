@@ -2,14 +2,14 @@
 //! `network` test kernel, 3 the `supervision` test kernel, 4 the
 //! `health` test kernel, 5 `aifail`, 6 `compromised`, 7 `soak`, 8 `tls`,
 //! 9 `tls_norandom`, 10 `secrets`, 11 `vault`, 12 `bridge`, 13
-//! `approval`, 14 `evidence`, 15 `broker` ([`table`]); each table's routes
-//! ([`routes`]).
+//! `approval`, 14 `evidence`, 15 `broker`, 16 `tenants` ([`table`]); each
+//! table's routes ([`routes`]).
 
 use crate::rights::{GRANT, READ, RECEIVE, SEND};
 use crate::{
     Approve, Badge, CONSOLE, DEFAULT_TENANT, Dest, Ep, Gain, Give, Kind, Object, REPORT, ROOT,
-    RemoteModel, Restart, Route, Service, arrived, device, give, receive, runtime, send,
-    with_policy,
+    RemoteModel, Restart, Route, Service, TENANT_BADGES, THREE_TENANTS, arrived, device, give,
+    receive, runtime, runtime_caps, send, with_policy,
 };
 
 pub const VIRTIO_BLK: u32 = 0x1042_1af4;
@@ -72,9 +72,13 @@ pub fn table(arg: u64) -> &'static [Service] {
         13 => APPROVAL,
         14 => EVIDENCE,
         15 => BROKER,
+        16 => TENANTS,
         _ => &[],
     }
 }
+
+/// The last table's argument: every table is `table(0..=LAST_TABLE)`.
+pub const LAST_TABLE: u64 = 16;
 
 /// The routes of the table `init` runs for its argument (D-035): the
 /// vault's and the gateway's, which get the table's number as theirs.
@@ -605,6 +609,75 @@ pub const COMPROMISED: &[Service] = &rogue(rogue(BOOT_ENTRIES, INFER, 1), AGENTS
 
 /// The runtime's first control client's badge (`pharos_proto::agents::CONTROL`).
 const AGENTS_CONTROL: u32 = 0x100;
+
+/// The `tenants` kernel (#385, tenants.md "Testing"): the boot table's
+/// services, then three tenants ([`THREE_TENANTS`]). Tenant `a`'s runtime
+/// is `rogue` 4 under runtime(0)'s exact manifest and its knowledge client
+/// (handle 11), trying everything of `b`'s; `b` and `c` are runtime(1)
+/// and runtime(2) on policy table 8 (`bworker`, `cworker`), each with
+/// `agentclient` (25, 26) holding only its own tenant's runtime. No
+/// gateway or broker: their per-tenant clients are host-tested (#378).
+pub const TENANTS: &[Service] = &tenants_table(BOOT_ENTRIES);
+
+/// The `tenants` table's indexes of its three runtimes.
+pub const TENANT_RUNTIMES: [usize; 3] = [7, 8, 9];
+
+/// Runtime(0)'s capabilities with its knowledge client at handle 11.
+const ROGUE_A_CAPS: [Give; 13] = {
+    let mut c = runtime_caps(0);
+    c[10] = send(Ep::Knowledge, TENANT_BADGES[0].knowledge);
+    c
+};
+const TENANT_B_CLIENT: [Give; 2] = [CONSOLE, send(Ep::Agents(1), AGENTS_CONTROL)];
+const TENANT_C_CLIENT: [Give; 2] = [CONSOLE, send(Ep::Agents(2), AGENTS_CONTROL)];
+
+/// A tenant's `agentclient`, started after its runtime.
+const fn tenant_client(
+    name: &'static str,
+    arg: u64,
+    caps: &'static [Give],
+    after: &'static [usize],
+) -> Service {
+    Service {
+        name,
+        path: b"bin/agentclient",
+        arg,
+        kind: Kind::OneShot,
+        restart: Restart::Never,
+        caps,
+        net: &[],
+        tcp: &[],
+        tls: &[],
+        after,
+        limit: 64,
+        gains: &[],
+    }
+}
+
+const fn tenants_table(boot: [Service; 9]) -> [Service; 12] {
+    let mut a = runtime(0, THREE_TENANTS[0]);
+    a.path = b"bin/rogue";
+    a.arg = 4;
+    a.caps = &ROGUE_A_CAPS;
+    let mut b = runtime(1, THREE_TENANTS[1]);
+    b.arg = with_policy(b.arg, 8);
+    let mut c = runtime(2, THREE_TENANTS[2]);
+    c.arg = with_policy(c.arg, 8);
+    [
+        boot[0],
+        boot[1],
+        boot[2],
+        boot[3],
+        boot[4],
+        boot[5],
+        boot[6],
+        a,
+        b,
+        c,
+        tenant_client("client-b", 25, &TENANT_B_CLIENT, &[8]),
+        tenant_client("client-c", 26, &TENANT_C_CLIENT, &[9]),
+    ]
+}
 
 /// The `soak` kernel (M5.1, #189, testing.md): the boot table with the
 /// runtime on its test policy table (argument 1, which has `worker`), and

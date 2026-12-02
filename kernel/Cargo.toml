@@ -43,6 +43,10 @@ name = "compromised"
 harness = false
 
 [[test]]
+name = "tenants"
+harness = false
+
+[[test]]
 name = "soak"
 harness = false
 

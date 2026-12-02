@@ -57,7 +57,12 @@
 //! ran to its end`. Then (#370) one `remoter` `remote` task, the remote
 //! models through the broker and the mock provider: it prints `broker:
 //! remoter ended: <result>` and `ok broker: the remote models' cases
-//! passed`.
+//! passed`. Arguments 25 and 26: tenant `b`'s and `c`'s client in the
+//! `tenants` table (#385), started by `init`: four `bworker` (or
+//! `cworker`) `tenant` tasks at once, each one short generation of the
+//! test model, printing `tenants: b: <n> of 4 done, <m> failed by BUSY`;
+//! then four `spin` tasks, printing `tenants: b: 4 agents spinning` once
+//! all run, which it leaves running for the kernel's `stop all`.
 
 #![no_std]
 #![no_main]
@@ -235,6 +240,12 @@ fn main(arg: u64) -> u64 {
     }
     if arg == 18 {
         return guest(c);
+    }
+    if arg == 25 {
+        return tenant(&c, b"b", b"bworker");
+    }
+    if arg == 26 {
+        return tenant(&c, b"c", b"cworker");
     }
     if arg == 19 {
         return identity(c);
@@ -882,6 +893,57 @@ fn evidence(c: &Client, kernel: &[u8]) -> u64 {
     let word: &[u8] = if ok { b"ok " } else { b"FAILED " };
     let _ = debug_write(CONSOLE, &[word, kernel, line].concat());
     u64::from(!ok)
+}
+
+/// Agents of one tenant in the `tenants` kernel (#385): see the module's
+/// arguments 25 and 26. Returns the failed steps.
+fn tenant(c: &Client, name: &[u8], agent: &[u8]) -> u64 {
+    const AGENTS: usize = 4;
+    let say = |parts: &[&[u8]]| {
+        let line = [&[&b"tenants: "[..], name, b": "][..], parts]
+            .concat()
+            .concat();
+        let _ = debug_write(CONSOLE, &line);
+    };
+    let digit = |n: usize| [b'0' + (n % 10) as u8];
+    let tasks: Vec<u32> = (0..AGENTS)
+        .filter_map(|_| c.submit(agent, b"tenant").ok())
+        .collect();
+    let (mut done, mut busy) = (0, 0);
+    for &t in &tasks {
+        match c.wait(t, 200) {
+            Some((s, r)) if s.state == State::Done && r == b"tenant ok" => done += 1,
+            Some((_, r)) => {
+                busy += usize::from(r == b"BUSY");
+                say(&[b"a task ended: ", &r[..r.len().min(100)]]);
+            }
+            None => say(&[b"a task did not end"]),
+        }
+    }
+    say(&[
+        &digit(done),
+        b" of 4 done, ",
+        &digit(busy),
+        b" failed by BUSY",
+    ]);
+    // Load the tenant for `stop all`: four agents spinning.
+    let spinners: Vec<u32> = (0..AGENTS)
+        .filter_map(|_| c.submit(agent, b"spin").ok())
+        .collect();
+    let running = (0..600).any(|_| {
+        let all = spinners.len() == AGENTS
+            && (spinners.iter()).all(|t| c.status(*t).is_some_and(|s| s.state == State::Running));
+        if !all {
+            sleep(100_000);
+        }
+        all
+    });
+    if running {
+        say(&[b"4 agents spinning"]);
+    } else {
+        say(&[b"the spinning agents did not all run"]);
+    }
+    u64::from(done != AGENTS) + u64::from(!running)
 }
 
 /// The `broker` kernel's `remoter` task (#370): its result printed whole

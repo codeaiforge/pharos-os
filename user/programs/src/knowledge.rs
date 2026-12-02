@@ -477,14 +477,25 @@ impl Service {
         Ok((Self { index, starts }, loaded))
     }
 
-    /// True if `badge` may make `req`: puts and reads for the runtime, marks
-    /// for `trust`.
+    /// True if `badge` may make `req`: puts and reads for a tenant's
+    /// runtime in its own tenant's scopes (#385, tenants.md), marks for
+    /// `trust`.
     pub fn allowed(badge: u32, req: &Request<'_>) -> bool {
+        let own = |scope: u8| client::runtime_tenant(badge).is_some_and(|t| k::scope_of(scope, t));
         match req {
             Request::Verify { .. } => badge == client::TRUST,
             Request::Info | Request::Attach { .. } => true,
-            _ => badge == client::RUNTIME,
+            Request::Put { .. } => client::runtime_tenant(badge).is_some(),
+            Request::Get { scope, .. }
+            | Request::History { scope, .. }
+            | Request::Query { scope, .. } => own(*scope),
         }
+    }
+
+    /// The readable bits of `mask` that are `badge`'s tenant's scopes: a
+    /// runtime never reads, or cites, another tenant's (#385).
+    fn own_scopes(badge: u32, mask: u8) -> u8 {
+        client::runtime_tenant(badge).map_or(0, |t| mask & k::tenant_scopes(t))
     }
 
     /// One request from `badge`; `input` is a copy of the caller's buffer
@@ -500,9 +511,22 @@ impl Service {
         if !Self::allowed(badge, &req) {
             return only(status::NO_ACCESS);
         }
+        let m = |x: u8| Self::own_scopes(badge, x);
         match req {
             Request::Put { len } => match input.get(..usize::from(len)).and_then(Put::parse) {
-                Some(p) => self.put(f, &p, now),
+                // Its scope and every piece of evidence its tenant's.
+                Some(p)
+                    if client::runtime_tenant(badge).is_some_and(|t| {
+                        k::scope_of(p.scope, t) && p.evidence.iter().all(|e| k::scope_of(e.0, t))
+                    }) =>
+                {
+                    let p = Put {
+                        readable: m(p.readable),
+                        ..p
+                    };
+                    self.put(f, &p, now)
+                }
+                Some(_) => only(status::NO_ACCESS),
                 None => only(status::BAD_REQUEST),
             },
             Request::Get {
@@ -510,13 +534,19 @@ impl Service {
                 key,
                 version,
                 readable: mask,
-            } => self.get(f, SCOPES[usize::from(scope)], key, version, &readable(mask)),
+            } => self.get(
+                f,
+                SCOPES[usize::from(scope)],
+                key,
+                version,
+                &readable(m(mask)),
+            ),
             Request::History {
                 scope,
                 key,
                 from,
                 readable: mask,
-            } => self.history(SCOPES[usize::from(scope)], key, from, &readable(mask)),
+            } => self.history(SCOPES[usize::from(scope)], key, from, &readable(m(mask))),
             Request::Query {
                 scope,
                 tag,
@@ -527,7 +557,7 @@ impl Service {
                 let mut keys = self.index.tagged(
                     SCOPES[usize::from(scope)],
                     tag,
-                    &readable(mask),
+                    &readable(m(mask)),
                     start + MAX_PAGE + 1,
                 );
                 let more = keys.len() > start + MAX_PAGE;
@@ -1266,6 +1296,82 @@ mod tests {
         }
         assert_eq!(usize::from(a.reply[1]), out.len());
         out
+    }
+
+    #[test]
+    fn a_runtime_reaches_only_its_tenant_s_scopes() {
+        // #385, tenants.md: tenant 1's runtime (badge 3) puts and reads in
+        // `notes-1` only; tenant 0's (badge 1) never reaches it, whatever
+        // readable bits it sends, nor tenant 1 tenant 0's.
+        let mut f = Mem::default();
+        let (mut s, _) = Service::start(&mut f).unwrap();
+        const NOTES_1: u8 = 5;
+        let one = client::RUNTIMES[1];
+        let all = u8::MAX;
+        let mine = Put {
+            readable: all,
+            ..put_req(NOTES_1, b"plan", 0, b"tenant one")
+        };
+        assert_eq!(send(&mut s, &mut f, one, &mine), ok_version(1));
+        assert_eq!(
+            send(&mut s, &mut f, client::RUNTIME, &mine),
+            [status::NO_ACCESS],
+            "tenant 0 writing tenant 1's scope"
+        );
+        let theirs = put_req(NOTES, b"plan", 0, b"x");
+        assert_eq!(send(&mut s, &mut f, one, &theirs), [status::NO_ACCESS]);
+        // Evidence in another tenant's scope is refused too.
+        assert_eq!(send(&mut s, &mut f, client::RUNTIME, &p0()), ok_version(1));
+        let cites = Put {
+            evidence: List::new(&[(NOTES, &b"base"[..], 1)]).unwrap(),
+            ..put_req(NOTES_1, b"cites", 0, b"y")
+        };
+        assert_eq!(send(&mut s, &mut f, one, &cites), [status::NO_ACCESS]);
+        let read = |s: &mut Service, f: &mut Mem, badge: u32, scope: u8| {
+            let req = Request::Get {
+                scope,
+                key: b"plan",
+                version: 0,
+                readable: all,
+            };
+            s.handle(f, badge, req, &[], 0).reply
+        };
+        assert_eq!(read(&mut s, &mut f, one, NOTES_1)[0], status::OK);
+        assert_eq!(
+            read(&mut s, &mut f, client::RUNTIME, NOTES_1),
+            [status::NO_ACCESS]
+        );
+        assert_eq!(read(&mut s, &mut f, one, NOTES), [status::NO_ACCESS]);
+        let history = Request::History {
+            scope: NOTES_1,
+            key: b"plan",
+            from: 1,
+            readable: all,
+        };
+        let query = Request::Query {
+            scope: NOTES_1,
+            tag: b"plan",
+            start: 0,
+            readable: all,
+        };
+        for req in [history, query] {
+            assert_eq!(
+                s.handle(&mut f, client::RUNTIME, req, &[], 0).reply,
+                [status::NO_ACCESS]
+            );
+            assert_eq!(s.handle(&mut f, one, req, &[], 0).reply[0], status::OK);
+        }
+        // A badge that is no runtime's: neither scope.
+        assert_eq!(read(&mut s, &mut f, 6, NOTES_1), [status::NO_ACCESS]);
+        assert_eq!(
+            read(&mut s, &mut f, client::TRUST, NOTES),
+            [status::NO_ACCESS]
+        );
+    }
+
+    /// Tenant 0's `notes/base`, readable by its own scopes.
+    fn p0<'a>() -> Put<'a> {
+        put_req(NOTES, b"base", 0, b"base")
     }
 
     #[test]

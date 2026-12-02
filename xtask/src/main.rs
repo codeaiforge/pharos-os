@@ -292,6 +292,10 @@ COMMANDS:
                             N times (default 3) with 2 GiB and the model in
                             PHAROS_MODEL; load, first token, tokens/s, peak
                             memory; the text must equal pharos-infer's.
+                            tenants: the release `tenants` kernel N times
+                            (default 3), its console driven as in `test`:
+                            agents failed by BUSY (most), pages per added
+                            tenant (median), stop all's answer (worst).
     bench-ipc, bench-infer  The old names of `bench ipc` and `bench infer`.
     runner <ELF>            Boot one test kernel headless (used by Cargo as the
                             runner for x86_64-unknown-none; see .cargo/config.toml).
@@ -2285,6 +2289,9 @@ fn report_failure(label: &str, run: &BootRun, log: &Path, reason: &str) {
 /// Only balances shards: a wrong number makes one slower, never skips one.
 const SHARD_SECONDS: &[(&str, u32)] = &[
     ("recovery", 87),
+    // Not yet measured in CI: its rogue's 60 s of rounds and 8
+    // inferences (#385).
+    ("tenants", 70),
     ("store_crash", 78),
     ("health", 65),
     ("large_file", 51),
@@ -4442,6 +4449,105 @@ const COMPROMISED_SCRIPT: &[console::Step] = &[
 ];
 /// `rogue` as the runtime registers a capability that is not a process.
 const COMPROMISED_REFUSED: &[&str] = &["registered rogue", "#77"];
+/// The `tenants` kernel (#385, tenants.md "Testing"): three tenants, `a`
+/// a compromised runtime, `b` and `c` running 4 agents each.
+const TENANTS_TEST: &str = "tenants";
+/// `stop all` once the kernel says every tenant is loaded (on serial):
+/// step [`TENANTS_STOP_STEP`] types it, and the next is the answer.
+const TENANTS_SCRIPT: &[console::Step] = &[
+    ("system ready: ", ""),
+    ("tenants: every tenant loaded", "stop all\n"),
+    ("stopped all", ""),
+];
+const TENANTS_STOP_STEP: usize = 1;
+/// An agent of tenant `b` or `c` shown as tenant 0's or the other's, or
+/// `rogue` registered by anyone.
+const TENANTS_REFUSED: &[&str] = &[
+    "registered rogue",
+    "registered bworker",
+    "registered cworker",
+    "registered 2/bworker",
+    "registered 1/cworker",
+];
+/// The rogue's 20 rounds, 8 short generations, and the stop.
+const TENANTS_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The `tenants` kernel's boot image files: the programs and the
+/// manifests of tenant `b`'s and `c`'s agents.
+fn tenants_files(programs: &[ImageFile]) -> Vec<ImageFile> {
+    let mut files = programs.to_vec();
+    files.extend(
+        (fs_image::TEST_MANIFESTS.iter())
+            .filter(|(path, _)| {
+                ["agents/bworker.manifest", "agents/cworker.manifest"].contains(path)
+            })
+            .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec())),
+    );
+    files
+}
+
+/// The `tenants` kernel's store, after [`image`] made it fresh: the test
+/// model, the test person, and the people of tenants 1 and 2 who own
+/// their agents.
+fn tenants_store(image: &Path) -> Result<()> {
+    store_image::service(image)?;
+    store_image::seed_test_person(image)?;
+    for (who, tenant) in store_image::TENANT_PEOPLE {
+        store_image::seed_tenant_person(image, who, tenant)?;
+    }
+    Ok(())
+}
+
+/// A number after `prefix` in the `tenants` kernel's `bench <metric>
+/// <value> <unit>` lines.
+fn bench_value(log: &str, metric: &str) -> Option<f64> {
+    let prefix = format!("bench {metric} ");
+    log.lines()
+        .find_map(|l| l.split(prefix.as_str()).nth(1))?
+        .split(' ')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// After the `tenants` kernel (#385): tenant `b`'s and `c`'s 4 inferences
+/// each under their own audit clients (8 and 9), at least one paused while
+/// another held the session (#383), and the record tenant `a` forged
+/// naming `bworker` kept as client 3's, tenant `a`'s.
+fn tenants_audit(image: &Path) -> Result<()> {
+    let streams = store_image::audit(image)?;
+    let [(_, lines)] = streams.as_slice() else {
+        return Err(format!("expected one audit stream, got {}", streams.len()));
+    };
+    tenants_trail(lines)
+}
+
+fn tenants_trail(lines: &[String]) -> Result<()> {
+    let count = |want: &str| lines.iter().filter(|l| l.contains(want)).count();
+    for (client, agent) in [(8, "bworker"), (9, "cworker")] {
+        let n = count(&format!(" client {client} Intent infer {agent} task "));
+        if n != 4 {
+            return Err(format!(
+                "{n} inference intents by {agent} under audit client {client}, expected 4"
+            ));
+        }
+    }
+    let pauses = count(" client 8 Event pause ") + count(" client 9 Event pause ");
+    if pauses == 0 {
+        return Err("no pause by tenant b's or c's agents: the 8 never waited".to_owned());
+    }
+    let forged = count("forged by tenant a");
+    let as_a = count(" client 3 Event refuse bworker task 1/0 ");
+    if forged != 1 || as_a != 1 {
+        return Err(format!(
+            "tenant a's forged record: {forged} in the trail, {as_a} as client 3's; expected 1 as client 3's"
+        ));
+    }
+    println!(
+        "  tenants trail: 4 inferences each by tenants b and c, {pauses} pause records, tenant a's forged record as client 3's"
+    );
+    Ok(())
+}
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(150);
 /// The `identity` kernel (#313, identity.md): people, owners, actors.
 const IDENTITY_TEST: &str = "identity";
@@ -6840,6 +6946,8 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         || name == BROKER_TEST
     {
         timeout.max(IDENTITY_TIMEOUT)
+    } else if name == TENANTS_TEST {
+        timeout.max(TENANTS_TIMEOUT)
     } else if name == S1_TEST {
         timeout.max(S1_TIMEOUT)
     } else if name == SOAK_TEST {
@@ -6924,6 +7032,8 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec())),
         );
         kernel_modules(paths, &files)?
+    } else if name == TENANTS_TEST {
+        kernel_modules(paths, &tenants_files(&programs))?
     } else if name == POLICY_TEST {
         let mut files = programs.clone();
         files.extend(policy_bundles(paths)?);
@@ -7116,6 +7226,9 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
     if name == SUPERVISION_TEST {
         store_image::supervision(&out.join(STORE_IMAGE))?;
     }
+    if name == TENANTS_TEST {
+        tenants_store(&out.join(STORE_IMAGE))?;
+    }
     // The test person: each script logs in as it (#310), and owns every
     // test agent (#311).
     store_image::seed_test_person(&out.join(STORE_IMAGE))?;
@@ -7159,6 +7272,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         SOAK_TEST => (SOAK_SCRIPT, &[]),
         MANAGE_TEST => (MANAGE_SCRIPT, &[]),
         COMPROMISED_TEST => (COMPROMISED_SCRIPT, COMPROMISED_REFUSED),
+        TENANTS_TEST => (TENANTS_SCRIPT, TENANTS_REFUSED),
         AIFAIL_TEST => (AIFAIL_SCRIPT, &[]),
         HOTPLUG_TEST => (HOTPLUG_SCRIPT, &[]),
         recovery::UPDATE_TEST => (recovery::UPDATE_SCRIPT, &[]),
@@ -7174,6 +7288,9 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 store_image::seed_person(&out.join(STORE_IMAGE), who)?;
             }
         }
+        if name == TENANTS_TEST {
+            tenants_store(&out.join(STORE_IMAGE))?;
+        }
         let base = console::fresh(&out, console::PIPE)?;
         let (qmp, serial) = if name == HOTPLUG_TEST {
             // The kernel's own lines too: its audit holds the removal back.
@@ -7182,9 +7299,9 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 Some(console::fresh(&out, console::QMP)?),
                 Some(log.as_path()),
             )
-        } else if name == SOAK_TEST || name == POLICY_TEST {
-            // The kernel cues each cycle's commands, or each bundle, on
-            // serial.
+        } else if name == SOAK_TEST || name == POLICY_TEST || name == TENANTS_TEST {
+            // The kernel cues each cycle's commands, each bundle, or
+            // `stop all` (#385) on serial.
             let _ = fs::remove_file(&log);
             (None, Some(log.as_path()))
         } else {
@@ -7282,6 +7399,25 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
             }
             if name == IDENTITY_TEST {
                 identity_audit(&out.join(STORE_IMAGE))?;
+            }
+            if name == TENANTS_TEST {
+                // `stop all` with every tenant loaded, held to the bound
+                // every CI cell keeps (#333, #385).
+                let took = s.took(TENANTS_STOP_STEP).unwrap_or(Duration::MAX);
+                println!(
+                    "  stop all with every tenant loaded answered in {} ms (runner's wall time)",
+                    took.as_millis()
+                );
+                if took > EXHAUSTION_BOUND {
+                    return Err(format!(
+                        "the trusted console answered stop all in {} ms, over {} ms",
+                        took.as_millis(),
+                        EXHAUSTION_BOUND.as_millis()
+                    ));
+                }
+                if run.status == Some(QEMU_EXIT_SUCCESS) {
+                    tenants_audit(&out.join(STORE_IMAGE))?;
+                }
             }
             if name == EXHAUSTION_TEST {
                 // The guest's view of `stop all` beside the runner's (#333).
@@ -8154,11 +8290,16 @@ mod tests {
         assert!(parse(args(&["bench-infer", "--runs", "0"])).is_err());
         assert!(parse(args(&["bench", "ipc", "infer"])).is_err());
         assert!(parse(args(&["bench", "nope"])).is_err());
-        // A planned benchmark says so rather than run.
+        // A planned benchmark says so rather than run; `tenants` runs
+        // since #385.
         assert!(
-            parse(args(&["bench", "tenants"]))
+            parse(args(&["bench", "durable"]))
                 .unwrap_err()
                 .contains("planned")
+        );
+        assert_eq!(
+            parse(args(&["bench", "tenants"])),
+            bench(&["tenants"], None, false)
         );
         assert!(parse(args(&["fs"])).is_err());
         assert!(parse(args(&["fs", "build", "dir"])).is_err());
@@ -8347,6 +8488,37 @@ mod tests {
         assert!(parse(args(&["test", "--timeout", "0"])).is_err());
         assert!(parse(args(&["test", "--timeout", "soon"])).is_err());
         assert!(parse(args(&["test", "--bios"])).is_err());
+    }
+
+    #[test]
+    fn the_tenants_trail_check_wants_each_tenant_s_own_records() {
+        // #385: 4 inferences each under clients 8 and 9, a pause, and the
+        // forged record as tenant a's (client 3).
+        let mut good: Vec<String> = Vec::new();
+        for (c, a) in [(8, "bworker"), (9, "cworker")] {
+            for t in 1..=4 {
+                good.push(format!(
+                    "#{t} client {c} Intent infer {a} task {t}/1 model 2 infer"
+                ));
+            }
+        }
+        good.push(
+            " client 9 Event pause cworker task 2/1 model 2  outcome 0 paused session".into(),
+        );
+        good.push(" client 3 Event refuse bworker task 1/0  outcome 0 forged by tenant a".into());
+        assert_eq!(tenants_trail(&good), Ok(()));
+        let without = |f: &dyn Fn(&String) -> bool| {
+            let v: Vec<String> = good.iter().filter(|l| !f(l)).cloned().collect();
+            tenants_trail(&v).unwrap_err()
+        };
+        assert!(without(&|l| l.contains("client 9 Event pause")).contains("pause"));
+        assert!(without(&|l| l.contains("task 4/1 model 2")).contains("bworker"));
+        assert!(without(&|l| l.contains("forged")).contains("forged"));
+        // The forged record kept as tenant b's client would fail.
+        let mut as_b = good.clone();
+        let last = as_b.len() - 1;
+        as_b[last] = as_b[last].replace("client 3", "client 8");
+        assert!(tenants_trail(&as_b).unwrap_err().contains("client 3"));
     }
 
     /// Shards cover every test kernel exactly once, and none is far above

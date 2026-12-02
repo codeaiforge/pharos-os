@@ -29,7 +29,8 @@ pub struct Fields {
 pub struct Resolver {
     people: HashSet<String>,
     shown: HashSet<String>,
-    owners: HashMap<(String, u32, u8), String>,
+    /// By audit client too: each tenant's runtime has its own (#385).
+    owners: HashMap<(u8, String, u32, u8), String>,
     services: HashSet<&'static str>,
 }
 
@@ -77,13 +78,13 @@ impl Resolver {
                 }
             }
             // A policy load's records (#337, #338): the runtime's own.
-            client::RUNTIME if r.action == action::POLICY => {
+            c if runtime(c) && r.action == action::POLICY => {
                 Ok("the runtime, loading policy".into())
             }
             // A control client's request (`submit`), before any attempt:
             // the runtime's own, naming the agent it is for. No other
             // runtime record has task 0 (M6.5 review F8).
-            client::RUNTIME if r.task == 0 => match r.action {
+            c if runtime(c) && r.task == 0 => match r.action {
                 action::SUBMIT => Ok(format!(
                     "the runtime, for a control client (agent {})",
                     r.actor
@@ -96,12 +97,12 @@ impl Resolver {
             },
             // A task not started yet (a queued task's revoke): no attempt,
             // so no owner.
-            client::RUNTIME if r.attempt == 0 => Ok(format!(
+            c if runtime(c) && r.attempt == 0 => Ok(format!(
                 "agent {} (task {} not started, no owner)",
                 r.actor, r.task
             )),
-            client::RUNTIME => {
-                let key = (r.actor.clone(), r.task, r.attempt);
+            c if runtime(c) => {
+                let key = (c, r.actor.clone(), r.task, r.attempt);
                 if r.action == action::START {
                     // `owner <name> policy <v>` since #338.
                     let owner = after("owner ")
@@ -147,6 +148,12 @@ impl Resolver {
             c => Err(format!("client {c} is no audit client")),
         }
     }
+}
+
+/// Whether audit client `c` is a tenant's runtime: tenant 0's (3) or
+/// tenants 1 to 3's (8 to 10; #378, #385).
+fn runtime(c: u8) -> bool {
+    client::RUNTIMES.contains(&c)
 }
 
 /// The asks each task put to a person (#329, approval fatigue): one per
@@ -236,6 +243,40 @@ mod tests {
             outcome: result,
             detail: detail.into(),
         }
+    }
+
+    #[test]
+    fn each_tenant_s_runtime_resolves_its_own_agents() {
+        // #385: tenant 1's runtime is audit client 8; its agent's owner is
+        // its own, and tenant 0's runtime's record of the same agent, task,
+        // and attempt does not borrow it.
+        let mut r = Resolver::new();
+        let start = rec(
+            8,
+            action::START,
+            "bworker",
+            outcome::OK,
+            "owner bob policy 0",
+        );
+        assert!(r.resolve(&start).unwrap().contains("owner bob"));
+        let infer = rec(8, action::INFER, "bworker", outcome::OK, "");
+        assert!(r.resolve(&infer).unwrap().contains("owner bob"));
+        let forged = rec(client::RUNTIME, action::REFUSE, "bworker", outcome::OK, "");
+        assert!(r.resolve(&forged).is_err());
+        // Not started (attempt 0): resolves, with no owner.
+        let queued = Fields {
+            attempt: 0,
+            ..forged
+        };
+        assert!(r.resolve(&queued).unwrap().contains("not started"));
+        for c in [9, 10] {
+            let x = rec(c, action::INFER, "bworker", outcome::OK, "");
+            assert!(r.resolve(&x).is_err(), "client {c}");
+        }
+        assert!(
+            r.resolve(&rec(11, action::INFER, "x", outcome::OK, ""))
+                .is_err()
+        );
     }
 
     #[test]

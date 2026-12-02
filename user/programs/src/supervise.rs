@@ -136,8 +136,10 @@ mod tests {
             assert_eq!(store::namespace(ro), Some((files, true)), "{t}");
             assert_eq!(u32::from(audit::client::RUNTIMES[t]), b.audit, "{t}");
             // `trust` takes each tenant's runtime by its badge (#379); the
-            // knowledge service only tenant 0's reads.
+            // knowledge service each tenant's, in its own scopes only (#385):
+            // scope 0 is tenant 0's.
             assert_eq!(trust::RUNTIMES[t], b.trust, "{t}");
+            assert_eq!(knowledge::client::RUNTIMES[t], b.knowledge, "{t}");
             assert_eq!(trust::runtime_tenant(b.trust), Some(t as u8), "{t}");
             let get = knowledge::Request::Get {
                 scope: 0,

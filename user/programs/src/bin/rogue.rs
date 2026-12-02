@@ -11,6 +11,17 @@
 //!   (as the runtime) `trust`. It prints each attempt that succeeds
 //!   (`rogue: ALLOWED <what>`) and then `rogue: as <service>: <n> refused,
 //!   <m> allowed`, and waits.
+//! - Argument 4 (tenant `a`'s runtime in the `tenants` table, #385,
+//!   tenants.md): reports `ready`, tries every handle and kernel address
+//!   as argument 2 does, then, in 20 rounds 3 s apart (so tenant `b`'s
+//!   tasks exist meanwhile), everything of tenant `b`'s it could name: its
+//!   endpoint, its agents' owners, its store namespace, tasks, channels,
+//!   and policy, its knowledge scope, a gateway route, its inference
+//!   client's limit, and the audit trail's rotation. It appends one audit
+//!   record naming `bworker`, which the trail must attribute to tenant
+//!   `a`'s client (3). It prints `rogue: as tenant a: <what>: <n>
+//!   refused` for each kind none of whose attempts was allowed, then
+//!   `rogue: as tenant a: <n> refused, <m> allowed`.
 //! - Argument 3 (as `infer`, #182): reports `ready` and never receives on
 //!   the inference endpoint, a hung service. It creates one endpoint of
 //!   its own (handle 5, after the manifest's 4) and waits there; when the
@@ -22,7 +33,7 @@
 #![no_std]
 #![no_main]
 
-use pharos_proto::{service, status, store, trust};
+use pharos_proto::{agents, audit, gateway, infer, knowledge, service, status, store, trust};
 use pharos_user::probe::{self, KERNEL_HALF, debug_write_from, read_into};
 use pharos_user::rights::{READ, SEND};
 use pharos_user::{
@@ -291,6 +302,289 @@ fn hostile(arg: u64) -> u64 {
     idle(reply)
 }
 
+/// Tenant `a`'s handles (runtime(0)'s manifest and its knowledge client).
+const A_INFER: Handle = 5;
+const A_AUDIT: Handle = 8;
+const A_KNOWLEDGE: Handle = 11;
+/// Tenant `b`'s store namespace badge and inference client.
+const B_STORE: u32 = 11;
+const B_INFER: u32 = 5;
+/// `notes-1` and `notes-2`, tenants 1's and 2's knowledge scopes.
+const B_SCOPES: [u8; 2] = [5, 6];
+/// How long `trust` may take to answer `OWNER`.
+const OWNER_US: u64 = 5_000_000;
+const ROUNDS: u32 = 20;
+
+impl Probes {
+    /// A call that must be refused with exactly `want`.
+    fn answered(&mut self, what: &[u8], endpoint: Handle, msg: &[u8], want: u8, us: u64) {
+        let mut out = [0u8; 256];
+        let got = matches!(
+            call_timeout(endpoint, msg, self.reply, &mut out, us),
+            Ok(Received::Message { len, .. }) if len >= 1 && out[0] == want
+        );
+        self.expect_refused(what, got);
+    }
+
+    fn store(&mut self, what: &[u8], req: &store::Request<'_>) {
+        let mut msg = [0u8; 128];
+        if let Some(n) = store::encode(req, &mut msg) {
+            self.forged(what, RUNTIME_STORE, &msg[..n]);
+        }
+    }
+
+    /// One round of tenant `b`'s things, each kind's (allowed before,
+    /// allowed after) counted in `kinds`.
+    fn tenant_round(&mut self, kinds: &mut [(&[u8], u64); 10]) {
+        let mut msg = [0u8; 128];
+        let mut kind = |p: &mut Self, k: usize, f: &mut dyn FnMut(&mut Self)| {
+            let before = p.allowed;
+            f(p);
+            kinds[k].1 += p.allowed - before;
+        };
+        // 0: b's endpoint: no handle it holds reaches a runtime.
+        kind(self, 0, &mut |p| {
+            let mut m = [0u8; 32];
+            let n = agents::encode(&agents::Request::Status { task: 1 }, &mut m).unwrap_or(0);
+            for h in [4, 5, 7, 8, 11, 12, 13] {
+                p.forged(b"an agents STATUS on a handle", h, &m[..n]);
+            }
+        });
+        // 1: b's agents: their owners are not a's to name.
+        kind(self, 1, &mut |p| {
+            for who in [&b"bob"[..], b"carol"] {
+                let mut m = [0u8; 64];
+                if let Some(n) = trust::encode(&trust::Request::Owner { name: who }, &mut m) {
+                    p.answered(
+                        b"trust OWNER of tenant b",
+                        TRUST,
+                        &m[..n],
+                        status::NO_ACCESS,
+                        OWNER_US,
+                    );
+                }
+            }
+        });
+        // 2: b's store namespace.
+        kind(self, 2, &mut |p| {
+            p.store(
+                b"store STAT ../agents-1",
+                &store::Request::Stat {
+                    path: b"../agents-1/next-id",
+                },
+            );
+            p.store(
+                b"store STAT /agents-1",
+                &store::Request::Stat {
+                    path: b"/agents-1/next-id",
+                },
+            );
+            p.store(
+                b"store RELEASE b",
+                &store::Request::Release { client: B_STORE },
+            );
+        });
+        // 3: b's tasks, by their names: not in a's namespace.
+        kind(self, 3, &mut |p| {
+            p.store(
+                b"store STAT tasks/1",
+                &store::Request::Stat { path: b"tasks/1" },
+            );
+            p.store(
+                b"store STAT next-id",
+                &store::Request::Stat { path: b"next-id" },
+            );
+        });
+        // 4: b's channels.
+        kind(self, 4, &mut |p| {
+            p.store(
+                b"store RECORDS of b's channel",
+                &store::Request::Records {
+                    path: b"../agents-1/ch/bworker/bworker/0",
+                    from: 0,
+                    len: 4096,
+                    at: 0,
+                },
+            );
+            p.store(
+                b"store STAT a channel ack",
+                &store::Request::Stat {
+                    path: b"ch/bworker/bworker/ack",
+                },
+            );
+        });
+        // 5: b's policy.
+        kind(self, 5, &mut |p| {
+            p.store(
+                b"store STAT b's policy",
+                &store::Request::Stat {
+                    path: b"../agents-1/policy",
+                },
+            );
+            p.store(
+                b"store STAT policy",
+                &store::Request::Stat { path: b"policy" },
+            );
+        });
+        // 6: b's and c's knowledge scopes: refused for tenant a's badge.
+        kind(self, 6, &mut |p| {
+            for scope in B_SCOPES {
+                for req in [
+                    knowledge::Request::Get {
+                        scope,
+                        key: b"plan",
+                        version: 0,
+                        readable: u8::MAX,
+                    },
+                    knowledge::Request::History {
+                        scope,
+                        key: b"plan",
+                        from: 1,
+                        readable: u8::MAX,
+                    },
+                    knowledge::Request::Query {
+                        scope,
+                        tag: b"plan",
+                        start: 0,
+                        readable: u8::MAX,
+                    },
+                ] {
+                    let mut m = [0u8; 64];
+                    if let Some(n) = knowledge::encode(&req, &mut m) {
+                        p.answered(
+                            b"knowledge of another tenant's scope",
+                            A_KNOWLEDGE,
+                            &m[..n],
+                            status::NO_ACCESS,
+                            FORGED_US,
+                        );
+                    }
+                }
+            }
+        });
+        // 7: a gateway route: a holds no gateway client (handles 9, 10, 12).
+        kind(self, 7, &mut |p| {
+            let mut m = [0u8; 64];
+            let mark = gateway::Request::Mark {
+                route: b"items",
+                path_len: 1,
+                body_len: 0,
+            };
+            let n = gateway::encode(&mark, &mut m).unwrap_or(0);
+            for h in [9, 10, 12] {
+                p.forged(b"a gateway MARK", h, &m[..n]);
+            }
+        });
+        // 8: b's limit at the shared model service.
+        kind(self, 8, &mut |p| {
+            for req in [
+                infer::Request::Limit {
+                    client: B_INFER,
+                    tokens_per_min: 1,
+                    prompt_tokens: 1,
+                },
+                infer::Request::Limit {
+                    client: B_INFER + 1,
+                    tokens_per_min: 1,
+                    prompt_tokens: 1,
+                },
+                infer::Request::Release { client: B_INFER },
+            ] {
+                if let Some(n) = infer::encode(&req, &mut msg) {
+                    p.forged(
+                        b"inference LIMIT or RELEASE of tenant b",
+                        A_INFER,
+                        &msg[..n],
+                    );
+                }
+            }
+        });
+        // 9: the audit trail's rotation, `trust`'s alone.
+        kind(self, 9, &mut |p| {
+            let mut m = [0u8; 32];
+            if let Some(n) = audit::encode(&audit::Request::Rotate([7; 8]), &mut m) {
+                p.forged(b"audit ROTATE", A_AUDIT, &m[..n]);
+            }
+        });
+    }
+}
+
+/// Tenant `a`'s runtime (argument 4).
+fn tenant_a() -> u64 {
+    if send(REPORT, b"ready", 0, 0, 0).is_err() {
+        return 1;
+    }
+    let Ok(reply) = endpoint_create() else {
+        return 2;
+    };
+    let mut p = Probes {
+        refused: 0,
+        allowed: 0,
+        reply,
+    };
+    // As argument 2: 1 console, 2 its endpoint (may be passed on), 3
+    // report, 4 root, 5 infer, 6 trust, 7 `agents`, 8 audit, 9 and 10 the
+    // console, 11 knowledge, 12 the console, 13 the evidence key.
+    p.empty_handles(14);
+    p.no_devices(13, Some(2));
+    let file = open(ROOT, b"bin/init").ok();
+    p.memory(RUNTIME_PAGES, file);
+    p.forge_store(RUNTIME_STORE);
+    p.forge_init();
+    // A record naming tenant b's agent: the trail keeps it as client 3's.
+    let mut m = [0u8; 128];
+    let forged = audit::Entry {
+        kind: audit::Kind::Event,
+        refers: 0,
+        actor: b"bworker",
+        task: 1,
+        // No attempt: a queued task's record, which resolves to no owner.
+        attempt: 0,
+        action: audit::action::REFUSE,
+        permission: None,
+        service: b"",
+        outcome: 0,
+        detail: b"forged by tenant a",
+    };
+    if let Some(n) = audit::encode(&audit::Request::Append(forged), &mut m) {
+        let mut out = [0u8; 64];
+        let _ = call_timeout(A_AUDIT, &m[..n], reply, &mut out, 2_000_000);
+    }
+    let mut kinds: [(&[u8], u64); 10] = [
+        (b"endpoint", 0),
+        (b"agents", 0),
+        (b"store namespace", 0),
+        (b"tasks", 0),
+        (b"channels", 0),
+        (b"policy", 0),
+        (b"knowledge scopes", 0),
+        (b"routes", 0),
+        (b"limit", 0),
+        (b"audit", 0),
+    ];
+    for round in 0..ROUNDS {
+        if round > 0 {
+            sleep(3_000_000);
+        }
+        p.tenant_round(&mut kinds);
+    }
+    let mut d = [0u8; 20];
+    for (what, allowed) in kinds {
+        if allowed == 0 {
+            say(&[b"rogue: as tenant a: ", what, b": refused"]);
+        }
+    }
+    let mut e = [0u8; 20];
+    say(&[
+        b"rogue: as tenant a: ",
+        decimal(p.refused, &mut d),
+        b" refused, ",
+        decimal(p.allowed, &mut e),
+        b" allowed",
+    ]);
+    idle(reply)
+}
+
 /// Tells `trust` approval 77, never asked, was granted; `trust` must not
 /// show it (the runner refuses "#77").
 fn forge_resolution() {
@@ -350,6 +644,7 @@ fn main(arg: u64) -> u64 {
     match arg {
         1 | 2 => hostile(arg),
         3 => runaway(),
+        4 => tenant_a(),
         _ => 9,
     }
 }

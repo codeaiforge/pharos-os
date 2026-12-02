@@ -1,7 +1,8 @@
 //! `cargo xtask bench [<name>] [--runs <N>] [--check]` (#384, tenants.md):
 //! `ipc`, the IPC round trip under KVM against D-004's 2 µs budget (#81),
-//! and `infer`, scenario S1 through the inference service under KVM (#90)
-//! (`bench-ipc` and `bench-infer` are their old names). Each prints one
+//! `infer`, scenario S1 through the inference service under KVM (#90)
+//! (`bench-ipc` and `bench-infer` are their old names), and `tenants`, the
+//! `tenants` test kernel's three numbers under KVM (#385). Each prints one
 //! `bench <metric> <value> <unit>` line per metric of [`BUDGET`], D-042's
 //! table; a value past its ceiling fails. With `--check`, each is also
 //! compared with this CPU model's value in [`BASELINE_FILE`], which the
@@ -17,8 +18,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::{
-    KERNEL_PACKAGE, KERNEL_TARGET, MODEL_ENV, Paths, Result, STORE_IMAGE, TESTS_MARKER,
-    boot_headless, build_user_programs, evaluate_boot, image, run, store_image, test_modules,
+    KERNEL_PACKAGE, KERNEL_TARGET, MODEL_ENV, Paths, Result, STORE_BLOCKS, STORE_IMAGE,
+    TENANTS_REFUSED, TENANTS_SCRIPT, TENANTS_STOP_STEP, TESTS_MARKER, bench_value, boot_headless,
+    build_user_programs, console, evaluate_boot, image, kernel_modules, run, store_image,
+    tenants_files, tenants_store, test_modules,
 };
 
 /// Round trips per boot, set at build time in the `ipc` test kernel.
@@ -261,7 +264,58 @@ pub struct Metric {
     pub planned: Option<&'static str>,
 }
 
-const TENANTS_KERNEL: &str = "needs the `tenants` test kernel (#385)";
+/// The `tenants` kernel's three numbers under KVM (#385), each boot a
+/// fresh store: agents of tenants `b` and `c` failed by `BUSY` (the most
+/// of any run), the pages an added tenant's runtime holds once ready (the
+/// median), and `stop all`'s answer on the trusted console with every
+/// tenant loaded, by the runner's wall clock (the worst run, as D-042's
+/// "worst of 20").
+fn tenants(paths: &Paths, runs: u32) -> Result<Vec<(&'static str, f64)>> {
+    kvm()?;
+    let elf = release_kernel(paths, "tenants", ("PHAROS_BENCH_TENANTS", "1"))?;
+    let out = paths.runner_dir("bench-tenants");
+    std::fs::create_dir_all(&out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    let modules = kernel_modules(paths, &tenants_files(&build_user_programs(paths)?))?;
+    let iso = image(paths, Some(elf), &modules, &out, Some(""))?;
+    let qemu = ["-enable-kvm".into(), "-cpu".into(), "host".into()];
+    let timeout = crate::TENANTS_TIMEOUT;
+    let (mut busy, mut pages, mut stops) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 1..=runs {
+        let store = out.join(STORE_IMAGE);
+        store_image::fresh(&store, STORE_BLOCKS)?;
+        tenants_store(&store)?;
+        let log = out.join(format!("run-{i}.log"));
+        let _ = std::fs::remove_file(&log);
+        let base = console::fresh(&out, console::PIPE)?;
+        let script =
+            console::Script::start_looping(&base, None, Some(&log), TENANTS_SCRIPT, None, true)?;
+        let boot = boot_headless(&iso, &out.join("ovmf-vars.fd"), &log, false, timeout, &qemu)?;
+        let at = |e: String| format!("run {i}: {e} (log: {})", log.display());
+        evaluate_boot(&boot, TESTS_MARKER, timeout).map_err(at)?;
+        script.finish(TENANTS_REFUSED).map_err(at)?;
+        let stop = script
+            .took(TENANTS_STOP_STEP)
+            .ok_or_else(|| at("no stop all answer".to_owned()))?;
+        let value = |metric: &str| {
+            bench_value(&boot.log, metric).ok_or_else(|| at(format!("no bench {metric} line")))
+        };
+        let (b, p) = (value("agents_busy")?, value("tenant_memory")?);
+        let ms = stop.as_secs_f64() * 1e3;
+        println!(
+            "  run {i}: {b} agents failed by BUSY, {p} pages per added tenant, stop all answered in {ms:.1} ms (KVM)"
+        );
+        busy.push(b);
+        pages.push(p);
+        stops.push(ms);
+    }
+    let most = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
+    pages.sort_by(f64::total_cmp);
+    Ok(vec![
+        ("agents_busy", most(&busy)),
+        ("tenant_memory", pages[pages.len() / 2]),
+        ("stop_all_kvm", (most(&stops) * 10.0).round() / 10.0),
+    ])
+}
 
 /// D-042's budget: every row of tenants.md's table, measured or planned.
 /// `stop all` in every CI cell (TCG) is not here: the `exhaustion` runner
@@ -337,7 +391,7 @@ pub const BUDGET: &[Metric] = &[
         limit: Some(0.0),
         threshold: 0,
         budget: "8 agents across 2 tenants, none failed by BUSY",
-        planned: Some(TENANTS_KERNEL),
+        planned: None,
     },
     Metric {
         name: "tenant_memory",
@@ -347,7 +401,7 @@ pub const BUDGET: &[Metric] = &[
         limit: None,
         threshold: 10,
         budget: "the memory each added tenant costs, measured and stated",
-        planned: Some(TENANTS_KERNEL),
+        planned: None,
     },
     Metric {
         name: "stop_all_kvm",
@@ -357,7 +411,7 @@ pub const BUDGET: &[Metric] = &[
         limit: Some(100.0),
         threshold: 50,
         budget: "stop all under KVM with every tenant loaded, at most 100 ms",
-        planned: Some(TENANTS_KERNEL),
+        planned: None,
     },
     Metric {
         name: "boot_system_ready",
@@ -572,6 +626,7 @@ pub fn bench(paths: &Paths, benches: &[&str], runs: Option<u32>, check: bool) ->
         measured.extend(match b {
             "ipc" => ipc(paths, runs.unwrap_or(5))?,
             "infer" => infer(paths, runs.unwrap_or(3))?,
+            "tenants" => tenants(paths, runs.unwrap_or(3))?,
             other => return Err(format!("bench {other} has no runner")),
         });
     }
@@ -705,11 +760,12 @@ mod tests {
         ] {
             assert_eq!(row(n).threshold, t, "{n}");
         }
-        // Names are unique; what needs new code or the tenants kernel is
-        // planned, never measured; each runnable bench has a runner.
+        // Names are unique; what needs new code is planned, never
+        // measured; each runnable bench has a runner (the `tenants`
+        // kernel's since #385).
         for (i, m) in BUDGET.iter().enumerate() {
             assert!(BUDGET[..i].iter().all(|o| o.name != m.name), "{}", m.name);
-            let measured = matches!(m.bench, "ipc" | "infer");
+            let measured = matches!(m.bench, "ipc" | "infer" | "tenants");
             assert_eq!(m.planned.is_none(), measured, "{}", m.name);
         }
         for n in [
@@ -719,7 +775,10 @@ mod tests {
         ] {
             assert!(row(n).planned.is_some(), "{n}");
         }
-        assert!(row("stop_all_kvm").planned.unwrap().contains("#385"));
+        for n in ["agents_busy", "tenant_memory", "stop_all_kvm"] {
+            assert_eq!(row(n).bench, "tenants", "{n}");
+            assert!(row(n).planned.is_none(), "{n}");
+        }
     }
 
     #[test]
@@ -727,14 +786,23 @@ mod tests {
         assert_eq!(select(None), Ok(vec!["ipc"]));
         assert_eq!(select(Some("ipc")), Ok(vec!["ipc"]));
         assert_eq!(select(Some("infer")), Ok(vec!["infer"]));
-        let planned = select(Some("tenants")).unwrap_err();
-        assert!(
-            planned.contains("planned") && planned.contains("#385"),
-            "{planned}"
-        );
+        assert_eq!(select(Some("tenants")), Ok(vec!["tenants"]));
         assert!(select(Some("durable")).unwrap_err().contains("planned"));
         let unknown = select(Some("nope")).unwrap_err();
         assert!(unknown.contains("ipc, infer"), "{unknown}");
+        assert!(unknown.contains("tenants"), "{unknown}");
+    }
+
+    #[test]
+    fn reads_the_tenants_kernel_s_numbers() {
+        let log = "  bench agents_busy 0 failures\r\n  bench tenant_memory 412 pages\n";
+        assert_eq!(bench_value(log, "agents_busy"), Some(0.0));
+        assert_eq!(bench_value(log, "tenant_memory"), Some(412.0));
+        assert_eq!(bench_value(log, "stop_all_kvm"), None);
+        assert_eq!(
+            bench_value("bench agents_busy x failures", "agents_busy"),
+            None
+        );
     }
 
     const CPU: &str = "Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz";

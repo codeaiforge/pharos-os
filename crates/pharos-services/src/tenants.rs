@@ -51,12 +51,31 @@ pub const DEFAULT_TENANT: Tenant = Tenant {
 
 const ONE_TENANT: [Tenant; 1] = [DEFAULT_TENANT];
 
+/// The `tenants` kernel's three (#385): `a`, whose runtime is `rogue`
+/// under tenant 0's exact manifest, and `b` and `c`, each running 4 agents
+/// at once.
+pub const THREE_TENANTS: [Tenant; 3] = [
+    Tenant {
+        name: "a",
+        ..DEFAULT_TENANT
+    },
+    Tenant {
+        name: "b",
+        ..DEFAULT_TENANT
+    },
+    Tenant {
+        name: "c",
+        ..DEFAULT_TENANT
+    },
+];
+
 /// The tenants of the table `init` runs for its argument, beside its
-/// routes ([`crate::routes`]): `default` in every table with a runtime,
-/// none in the others.
+/// routes ([`crate::routes`]): `default` in every table with one runtime,
+/// [`THREE_TENANTS`] in the `tenants` kernel's, none in the others.
 pub fn tenants(arg: u64) -> &'static [Tenant] {
     match arg {
         0 | 5..=7 | 11..=15 => &ONE_TENANT,
+        16 => &THREE_TENANTS,
         _ => &[],
     }
 }
@@ -170,7 +189,7 @@ pub const fn arg_tenant(arg: u64) -> u8 {
 /// inference, `trust`, store, and audit badges, handles 9 to 12 empty
 /// (network, files, knowledge, and the gateway, which a table may give),
 /// and the `EvidenceHash` key (#350).
-const fn runtime_caps(t: usize) -> [Give; 13] {
+pub(crate) const fn runtime_caps(t: usize) -> [Give; 13] {
     let b = TENANT_BADGES[t];
     [
         CONSOLE,
@@ -424,7 +443,7 @@ mod tests {
 
     #[test]
     fn every_table_keeps_its_tenants() {
-        for n in 0..=15 {
+        for n in 0..=crate::LAST_TABLE {
             let t = table(n);
             assert_eq!(check_tenants(t, tenants(n)), Ok(()), "table {n}");
             let runtimes = t.iter().filter(|s| s.is_runtime()).count();
@@ -436,6 +455,50 @@ mod tests {
             ("default", 4)
         );
         assert_eq!(tenants(1), []);
+        // The `tenants` kernel's three (#385).
+        let names: Vec<&str> = tenants(16).iter().map(|t| t.name).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_tenants_table_gives_each_runtime_its_own_tenant_s() {
+        // #385, tenants.md "Testing": `a` is `rogue` under runtime(0)'s
+        // manifest and its knowledge client; `b` and `c` are runtime(1)
+        // and runtime(2) on policy table 8; each client holds only its
+        // own tenant's runtime.
+        let t = crate::TENANTS;
+        assert_eq!(check(t), Ok(()));
+        let rs: Vec<(usize, &Service)> = (t.iter().enumerate())
+            .filter(|(_, s)| s.is_runtime())
+            .collect();
+        assert_eq!(rs.len(), 3);
+        for (k, (_, r)) in rs.iter().enumerate() {
+            assert_eq!(r.runtime_tenant(), Some(k as u8));
+            assert_eq!(r.name, RUNTIME_NAMES[k]);
+        }
+        let a = rs[0].1;
+        assert_eq!((a.path, a.arg), (&b"bin/rogue"[..], 4));
+        assert_eq!(&a.caps[..10], &RUNTIME_CAPS[0][..10]);
+        assert_eq!(a.caps[10], send(Ep::Knowledge, TENANT_BADGES[0].knowledge));
+        for (k, (_, r)) in rs.iter().enumerate().skip(1) {
+            let want = runtime(k as u8, THREE_TENANTS[k]);
+            let fields = |s: &Service| (s.name, s.path, s.caps, s.after, s.limit, s.gains);
+            assert_eq!(fields(r), fields(&want));
+            assert_eq!(r.arg, with_policy(want.arg, 8));
+        }
+        for (k, client) in t
+            .iter()
+            .filter(|s| s.path == b"bin/agentclient")
+            .enumerate()
+        {
+            let agents: Vec<Ep> = (client.caps.iter())
+                .filter_map(|g| match g.object {
+                    Object::Endpoint(e @ Ep::Agents(_)) => Some(e),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(agents, [Ep::Agents(k as u8 + 1)], "{}", client.name);
+        }
     }
 
     #[test]

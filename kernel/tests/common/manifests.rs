@@ -176,6 +176,20 @@ impl<'a> Audit<'a> {
             .map(|(_, x)| x.clone())
     }
 
+    /// The live process `init` started from entry `index` of the table:
+    /// the child holding `SEND` on the report endpoint badged `index + 1`.
+    #[allow(dead_code)] // Used by the `tenants` kernel only.
+    pub fn process_of(&self, index: usize) -> Option<TaskId> {
+        let events = &self.eps[0].1;
+        children(self.init).into_iter().find(|&id| {
+            caps_of(id).iter().any(|(_, c)| {
+                endpoint(c).is_some_and(|x| Arc::ptr_eq(x, events))
+                    && c.rights() & cap::RECEIVE == 0
+                    && c.badge() as usize == index + 1
+            })
+        })
+    }
+
     fn ep(&self, e: &Arc<Endpoint>) -> Option<Ep> {
         self.eps
             .iter()

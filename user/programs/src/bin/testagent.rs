@@ -3119,6 +3119,15 @@ fn main(_: u64) -> u64 {
         },
         b"fail" => a.fail(b"asked to fail"),
         b"infer" => a.infer(),
+        // The `tenants` kernel's agents (#385): one short generation of the
+        // test model, failed `BUSY` if the runtime answered so (backpressure
+        // must pause it instead, #383).
+        b"tenant" => match a.generated(2, 8, b"hello hello") {
+            Ok(text) if !text.is_empty() => a.complete(b"tenant ok"),
+            Ok(_) => a.fail(b"no text"),
+            Err(status::BUSY) => a.fail(b"BUSY"),
+            Err(_) => a.fail(b"inference failed"),
+        },
         b"remote" => a.remote(),
         b"probe" => a.probe(),
         b"keys" => a.keys(),

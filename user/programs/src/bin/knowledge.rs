@@ -6,7 +6,8 @@
 //! Handles: 1 the console, 2 its endpoint (`RECEIVE`), 3 `init`'s report
 //! endpoint, 4 the storage service, badged for namespace `knowledge`
 //! (read-write). Clients are told apart by badge
-//! (`pharos_proto::knowledge::client`). A client's buffer is copied out
+//! (`pharos_proto::knowledge::client`); each tenant's runtime reads and
+//! writes only its tenant's scopes (#385). A client's buffer is copied out
 //! before anything in it is read, so a client changing it meanwhile
 //! changes nothing.
 

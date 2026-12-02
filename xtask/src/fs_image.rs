@@ -243,8 +243,8 @@ pub fn bad_programs(elf: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 /// kernel's two (#126, #127), the `injection` kernel's (#129), and the
 /// `channels` kernel's four (#133), the `groups` kernel's three (#134),
 /// the `knowledge_agents` kernel's two (#144), and the `poison` kernel's
-/// (#146).
-pub const TEST_MANIFESTS: [(&str, &str); 41] = [
+/// (#146), and the `tenants` kernel's two (#385).
+pub const TEST_MANIFESTS: [(&str, &str); 43] = [
     // The `vault` kernel's (#284): its routes but `other`, which is not
     // asked for; `once` (#382) is keyed.
     (
@@ -263,6 +263,18 @@ pub const TEST_MANIFESTS: [(&str, &str); 41] = [
         "agents/worker.manifest",
         "# The agents test kernel's worker.\nmanifest = 1\nname = worker\nprogram = bin/testagent\n\
          pages = 256\nmodels = 2\nattempts = 3\nprogress_ms = 2000\ntask_ms = 20000\ndata = none\nnet =\n",
+    ),
+    // The `tenants` kernel's (#385): one per tenant, each `worker`'s with
+    // one attempt and time to wait for the one inference session.
+    (
+        "agents/bworker.manifest",
+        "manifest = 1\nname = bworker\nprogram = bin/testagent\npages = 256\nmodels = 2\n\
+         attempts = 1\nprogress_ms = 120000\ntask_ms = 180000\ndata = none\nnet =\n",
+    ),
+    (
+        "agents/cworker.manifest",
+        "manifest = 1\nname = cworker\nprogram = bin/testagent\npages = 256\nmodels = 2\n\
+         attempts = 1\nprogress_ms = 120000\ntask_ms = 180000\ndata = none\nnet =\n",
     ),
     // The `broker` kernel's (#370): the test model, the remote models 32
     // to 34, and 40, which no table has; not 35.

@@ -12,7 +12,8 @@
 //! A mark: `["PKM", format, version (4), hash (32), boot (8), uptime (8)]`.
 //!
 //! The service's interface, version 1 (#143), `[version, op, …]`, by
-//! badge: [`client::RUNTIME`] puts and reads for agents, [`client::TRUST`]
+//! badge: each tenant's runtime ([`client::RUNTIMES`]) puts and reads for
+//! its agents, in its tenant's scopes only (#385), [`client::TRUST`]
 //! marks versions verified for the user. A scope is named by its number in
 //! [`SCOPES`], and a caller's readable scopes by a bit each. Bulk data goes
 //! through the caller's attached buffer (`ATTACH`, at least
@@ -43,7 +44,30 @@ pub const NAME: &[u8] = b"knowledge";
 pub const VERSION: u8 = 1;
 
 /// The scopes, by number (reviewed code, like the store's namespaces).
-pub const SCOPES: &[&[u8]] = &[b"notes", b"ops", b"hr", b"team", b"test"];
+/// Each is one tenant's ([`SCOPE_TENANTS`], #385, tenants.md): `notes` to
+/// `test` tenant 0's, `notes-1` tenant 1's, `notes-2` tenant 2's.
+pub const SCOPES: &[&[u8]] = &[
+    b"notes", b"ops", b"hr", b"team", b"test", b"notes-1", b"notes-2",
+];
+
+/// Each scope's tenant, by scope number: the service serves a scope only
+/// to its tenant's runtime ([`client::runtime_tenant`]).
+pub const SCOPE_TENANTS: &[u8] = &[0, 0, 0, 0, 0, 1, 2];
+
+// A tenant per scope, and a readable bit per scope in one byte.
+const _: () = assert!(SCOPE_TENANTS.len() == SCOPES.len() && SCOPES.len() <= 8);
+
+/// The readable bits of tenant `t`'s scopes.
+pub fn tenant_scopes(t: u8) -> u8 {
+    (SCOPE_TENANTS.iter().enumerate())
+        .filter(|(_, s)| **s == t)
+        .fold(0, |m, (i, _)| m | 1 << i)
+}
+
+/// Whether scope number `scope` is tenant `t`'s.
+pub fn scope_of(scope: u8, t: u8) -> bool {
+    SCOPE_TENANTS.get(usize::from(scope)) == Some(&t)
+}
 
 /// A scope's number.
 pub fn scope_number(name: &[u8]) -> Option<u8> {
@@ -61,8 +85,18 @@ pub mod op {
 
 /// Who calls, by badge.
 pub mod client {
+    /// Tenant 0's runtime.
     pub const RUNTIME: u32 = 1;
     pub const TRUST: u32 = 2;
+    /// Each tenant's runtime, by tenant (#385, tenants.md;
+    /// `pharos_services::TENANT_BADGES`' `knowledge`).
+    pub const RUNTIMES: [u32; 4] = [RUNTIME, 3, 4, 5];
+
+    /// The tenant whose runtime calls with `badge`, or `None` for any
+    /// other caller.
+    pub fn runtime_tenant(badge: u32) -> Option<u8> {
+        RUNTIMES.iter().position(|b| *b == badge).map(|t| t as u8)
+    }
 }
 
 /// The service's own status codes.
@@ -778,6 +812,24 @@ mod tests {
 
     const LONG: &[u8] = &[b'a'; 32];
 
+    #[test]
+    fn each_scope_is_one_tenant_s() {
+        // #385, tenants.md: tenant 0 keeps every scope it had; tenants 1
+        // and 2 have one each; the runtimes' badges are 1 and 3 to 5.
+        assert_eq!(tenant_scopes(0), 0b1_1111);
+        assert_eq!(tenant_scopes(1), 1 << 5);
+        assert_eq!(tenant_scopes(2), 1 << 6);
+        assert_eq!(tenant_scopes(3), 0);
+        assert!(scope_of(0, 0) && !scope_of(0, 1) && scope_of(5, 1) && !scope_of(7, 0));
+        assert_eq!(scope_number(b"notes-1"), Some(5));
+        for (t, b) in client::RUNTIMES.iter().enumerate() {
+            assert_eq!(client::runtime_tenant(*b), Some(t as u8));
+        }
+        for b in [0, client::TRUST, 6, u32::MAX] {
+            assert_eq!(client::runtime_tenant(b), None, "{b}");
+        }
+    }
+
     fn claim<'a>() -> Version<'a> {
         Version {
             scope: b"notes",
@@ -1164,7 +1216,7 @@ mod tests {
             ..small
         };
         for (why, bad) in [
-            ("unknown scope", Put { scope: 5, ..small }),
+            ("unknown scope", Put { scope: 7, ..small }),
             ("bad key", Put { key: b"", ..small }),
             (
                 "retraction of nothing",
