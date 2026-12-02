@@ -143,6 +143,10 @@ pub enum Kind {
     /// A gateway request again, as [`Kind::Https`]'s bytes, whose earlier
     /// sending's outcome is unknown (#382, tenants.md): the page says so.
     Retry = 4,
+    /// A [`Kind::Retry`] on a route whose server never receives the key
+    /// (no `key_header`): it cannot tell the retry from a new request and
+    /// may act twice, and the page says that too.
+    RetryNoKey = 5,
 }
 
 /// Longest `POLICY` line (#337): it fits `tell_trust`'s message.
@@ -680,6 +684,7 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
                     2 => Kind::Send,
                     3 => Kind::Policy,
                     4 => Kind::Retry,
+                    5 => Kind::RetryNoKey,
                     _ => return None,
                 },
                 approvers: r.u8().filter(|a| (1..=MAX_APPROVERS).contains(a))?,
@@ -1671,6 +1676,13 @@ mod tests {
                 ..
             })
         ));
+        assert!(matches!(
+            parse(&ask(5, 1, 5)),
+            Ok(Request::Ask {
+                kind: Kind::RetryNoKey,
+                ..
+            })
+        ));
         // A `POLICY` line: printable, 1 to MAX_POLICY_LINE bytes.
         let line = |text: &[u8]| [&[VERSION, op::POLICY, text.len() as u8][..], text].concat();
         assert!(parse(&line(b"refused version 3: not newer than 3")).is_ok());
@@ -1685,7 +1697,7 @@ mod tests {
         );
         for (bad, why) in [
             (ask(0, 1, 5), "kind 0"),
-            (ask(5, 1, 5), "kind 5"),
+            (ask(6, 1, 5), "kind 6"),
             (ask(2, 0, 5), "no approver"),
             (ask(2, 3, 5), "three approvers"),
             (ask(2, 1, 0), "empty"),

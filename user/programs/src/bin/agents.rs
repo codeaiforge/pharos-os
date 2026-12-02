@@ -4065,7 +4065,8 @@ impl Runtime {
         let raise = (limits.https[..limits.https_count].iter())
             .position(|n| *n == route)
             .map_or(0, |k| limits.https_approve[k]);
-        let (mark, keyed) = self.route_mark(route, &bytes, path_len)?;
+        let (mark, keys) = self.route_mark(route, &bytes, path_len)?;
+        let keyed = keys & gateway::KEYED != 0;
         let need = mark.max(raise);
         let (target, body) = bytes.split_at(usize::from(path_len));
         let approved = pharos_programs::gateway::approved_bytes(route, target, body);
@@ -4080,7 +4081,8 @@ impl Runtime {
         match pharos_programs::gateway::ask_first(need, keyed, retry) {
             // Asked, or still waiting: not sent, and the agent learns why
             // by repeating it.
-            Some((kind @ trust::Kind::Retry, n)) => {
+            Some((trust::Kind::Retry, n)) => {
+                let kind = pharos_programs::gateway::retry_kind(keys & gateway::KEY_SENT != 0);
                 let asked = self.approved_call(i, id, limits, p, kind, n, approved);
                 pharos_programs::gateway::retry_answer(asked)?;
             }
@@ -4178,7 +4180,7 @@ impl Runtime {
     /// How many people approve a request on `route` (#326), and whether
     /// its requests are keyed (#382): the gateway's `MARK`. No answer in
     /// [`MARK_US`] is `BUSY`: the request would not be served either.
-    fn route_mark(&self, route: &[u8], bytes: &[u8], path_len: u16) -> Result<(u8, bool), u8> {
+    fn route_mark(&self, route: &[u8], bytes: &[u8], path_len: u16) -> Result<(u8, u8), u8> {
         let gw = self.https.as_ref().ok_or(status::INTERNAL)?;
         // The request goes in our buffer first: the gateway checks it as
         // `REQUEST` would, so no one approves one it refuses (#332).
@@ -4197,7 +4199,7 @@ impl Runtime {
                 .call(GATEWAY, &msg[..n], gw.reply, &mut reply, MARK_US)
             {
                 Ok(Received::Message { len: 3, .. }) if reply[0] == gateway::OK => {
-                    Ok((reply[1].min(trust::MAX_APPROVERS), reply[2] != 0))
+                    Ok((reply[1].min(trust::MAX_APPROVERS), reply[2]))
                 }
                 Ok(Received::Message { len: 1, .. }) => Err(reply[0]),
                 _ => Err(status::BUSY),

@@ -1252,6 +1252,11 @@ export them first (cargo xtask store export)",
             trust::Kind::Retry => {
                 b" wants to retry an HTTPS request whose outcome is unknown, on route "
             }
+            // The server never receives the key: it cannot tell this from
+            // a new request, so it may act twice.
+            trust::Kind::RetryNoKey => {
+                b" wants to retry an HTTPS request of unknown outcome, and the server gets no key: it may act twice; route "
+            }
             trust::Kind::Policy => b"",
         };
         let mut line = [0u8; TX_BUFFER];
@@ -1420,7 +1425,7 @@ export them first (cargo xtask store export)",
         let digest = ask.digest;
         let (task, agent) = (ask.task, Name::new(&shown(t, ask.agent.get())));
         let route = match ask.kind {
-            trust::Kind::Https | trust::Kind::Retry => {
+            trust::Kind::Https | trust::Kind::Retry | trust::Kind::RetryNoKey => {
                 approval::parts(ask.kind, &ask.bytes).map(|(r, _, _)| Name::new(r))
             }
             trust::Kind::Send | trust::Kind::Policy => None,

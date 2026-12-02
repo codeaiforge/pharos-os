@@ -183,7 +183,7 @@ impl Gateway {
                         .status),
                 };
                 match status {
-                    Ok((m, keyed)) => answer(cap, &[OK, m, keyed.into()]),
+                    Ok((m, keyed)) => answer(cap, &[OK, m, keyed]),
                     Err(s) => answer(cap, &[s]),
                 }
             }
@@ -239,7 +239,8 @@ impl Gateway {
     }
 
     /// `MARK` from `client` (#326, #332): the route's mark for the
-    /// request in its buffer and whether it is keyed (#382), or the status
+    /// request in its buffer and whether it is keyed and its key sent to the
+    /// server (#382, [`pharos_proto::gateway::KEYED`], `KEY_SENT`), or the status
     /// `REQUEST` would refuse it with, recorded as that refusal is.
     fn mark(
         &mut self,
@@ -247,7 +248,7 @@ impl Gateway {
         name: &[u8],
         path_len: usize,
         body_len: usize,
-    ) -> Result<(u8, bool), u8> {
+    ) -> Result<(u8, u8), u8> {
         let route = self.routes.iter().find(|r| r.name.as_bytes() == name);
         let buffer = self.clients[usize::from(client) - 1].as_ref();
         let Some(b) = buffer.filter(|b| path_len + body_len <= b.len()) else {
@@ -257,7 +258,7 @@ impl Gateway {
         let mut target = vec![0u8; path_len];
         b.read_bytes(0, &mut target);
         match logic::check(route, client, &target, body_len) {
-            Ok(r) => Ok((r.approve.count(), r.keyed)),
+            Ok(r) => Ok((r.approve.count(), pharos_programs::gateway::mark_keys(r))),
             Err(s) => {
                 let d = logic::refusal_detail(client, name, s);
                 Err(self.refused(s, &d).status)

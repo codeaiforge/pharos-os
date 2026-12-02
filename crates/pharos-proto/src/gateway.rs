@@ -28,7 +28,9 @@
 //! Since #382 (tenants.md) `REQUEST` may end with the runtime's 16-byte
 //! idempotency key, which the gateway passes, in hex, in the route's
 //! `key_header` if it names one, and `MARK`'s answer is `[OK, approvers,
-//! keyed]`, `keyed` 1 for a route whose requests the runtime keys.
+//! keyed]`, `keyed` bit 0 ([`KEYED`]) for a route whose requests the
+//! runtime keys, and bit 1 ([`KEY_SENT`]) when the gateway also passes the
+//! key to the server in a header.
 //! A `REQUEST` reply is `[status, detail, http (u16), type length,
 //! answer length (u32), stripped, sent]`; a refusal before the request is
 //! sent is a bare status. `sent` is 1 once the request may have reached
@@ -38,6 +40,12 @@ use crate::{Reader, Refused, Writer, op as common, status};
 
 pub const NAME: &[u8] = b"gateway";
 pub const VERSION: u8 = 1;
+
+/// `MARK`'s third byte, bit 0 (#382): the runtime keys this route's requests.
+pub const KEYED: u8 = 1;
+/// `MARK`'s third byte, bit 1: the gateway passes the key to the server in a
+/// header, so a server that honours it can tell a retry from a new request.
+pub const KEY_SENT: u8 = 2;
 
 /// Operation codes.
 pub mod op {

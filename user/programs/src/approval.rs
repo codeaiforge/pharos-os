@@ -80,7 +80,7 @@ pub fn parts(kind: Kind, bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let printable = |b: &[u8]| !b.is_empty() && b.iter().all(|c| c.is_ascii_graphic());
     match kind {
         Kind::Send => printable(head).then_some((head, &[][..], rest)),
-        Kind::Https | Kind::Retry => {
+        Kind::Https | Kind::Retry | Kind::RetryNoKey => {
             let second = zero(rest)?;
             let (target, body) = (&rest[..second], &rest[second + 1..]);
             (pharos_proto::trust::valid_name(head)
@@ -200,7 +200,7 @@ pub fn ask_detail(ask: u16, kind: Kind, bytes: &[u8], approvers: u8) -> Vec<u8> 
         Kind::Https => b"https",
         Kind::Send => b"send",
         Kind::Policy => b"policy",
-        Kind::Retry => b"retry",
+        Kind::Retry | Kind::RetryNoKey => b"retry",
     };
     let mut d = Vec::with_capacity(48);
     d.extend_from_slice(b"ask #");

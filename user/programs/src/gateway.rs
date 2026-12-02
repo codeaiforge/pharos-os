@@ -343,6 +343,32 @@ pub fn ask_first(need: u8, keyed: bool, begun: bool) -> Option<(Kind, u8)> {
     }
 }
 
+/// `MARK`'s keys byte for `route` (#382): [`KEYED`](pharos_proto::gateway::KEYED)
+/// when the runtime keys its requests (keyed or marked), and
+/// [`KEY_SENT`](pharos_proto::gateway::KEY_SENT) when the gateway passes
+/// the key to the server in the route's header.
+pub fn mark_keys(route: &Route) -> u8 {
+    use pharos_proto::gateway::{KEY_SENT, KEYED};
+    let keyed = route.keyed || route.approve.count() > 0;
+    (if keyed { KEYED } else { 0 })
+        | (if keyed && route.key_header.is_some() {
+            KEY_SENT
+        } else {
+            0
+        })
+}
+
+/// The kind a retry is asked as (#382): [`Kind::RetryNoKey`] when the
+/// server never receives the key, so it cannot tell the retry from a new
+/// request and may act twice; the person is told so.
+pub fn retry_kind(key_sent: bool) -> Kind {
+    if key_sent {
+        Kind::Retry
+    } else {
+        Kind::RetryNoKey
+    }
+}
+
 /// The agent's answer while a retry's ask is open (#382): `UNKNOWN` in
 /// place of `PENDING`, as the request was not sent and its earlier
 /// outcome is still unknown; an approved retry goes on, and a refusal is
@@ -1037,5 +1063,29 @@ mod tests {
             }
         }
         assert!(accepted > 100, "only {accepted} fuzzed routes accepted");
+    }
+
+    #[test]
+    fn a_retry_says_when_the_server_gets_no_key() {
+        use pharos_proto::gateway::{KEY_SENT, KEYED};
+        // #382 follow-up: the gateway tells the runtime whether the key
+        // reaches the server, and a retry where it does not is asked as
+        // RetryNoKey, whose page warns that the server may act twice.
+        let routes = pharos_services::routes(13);
+        let once = routes.iter().find(|r| r.name == "once").unwrap();
+        assert_eq!(mark_keys(once), KEYED | KEY_SENT);
+        let blind = Route {
+            key_header: None,
+            ..*once
+        };
+        assert_eq!(mark_keys(&blind), KEYED);
+        let plain = Route {
+            keyed: false,
+            key_header: None,
+            ..*once
+        };
+        assert_eq!(mark_keys(&plain), 0);
+        assert_eq!(retry_kind(true), Kind::Retry);
+        assert_eq!(retry_kind(false), Kind::RetryNoKey);
     }
 }
