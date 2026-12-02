@@ -4062,18 +4062,35 @@ fn policy_audit(image: &Path) -> Result<()> {
         &lines,
         &[
             "outcome 1 ask #1 offered 3 69f4825b",
-            "trust outcome 1 ask #1 ",
             "outcome 1 ask #1 applied 3 69f4825b",
             "outcome 1 ask #2 offered 4 2a93ef11",
-            "trust outcome 1 ask #2 policy",
             "outcome 2 ask #2 refused 4 no",
             "outcome 1 ask #3 offered 4 2a93ef11",
             "outcome 2 ask #3 refused 4 no answer",
             "outcome 1 ask #4 offered 4 2a93ef11",
-            "trust outcome 1 ask #4 ",
             "outcome 1 ask #4 applied 4 2a93ef11",
         ],
     )?;
+    // `trust` records its answer after the runtime has taken it, and the
+    // runtime records the ask's end as it takes it: the two are separate
+    // clients, so either may come first (CI run 46911484705); each must
+    // follow the ask's opening.
+    for (open, answer) in [
+        (
+            "outcome 1 ask #1 offered 3 69f4825b",
+            "trust outcome 1 ask #1 ",
+        ),
+        (
+            "outcome 1 ask #2 offered 4 2a93ef11",
+            "trust outcome 1 ask #2 policy",
+        ),
+        (
+            "outcome 1 ask #4 offered 4 2a93ef11",
+            "trust outcome 1 ask #4 ",
+        ),
+    ] {
+        in_order(&lines, &[open, answer])?;
+    }
     // The next attempt after the fallback runs under the compiled table;
     // one stream (one boot), so the trail is in the kernel's order.
     let fallback = lines
@@ -4919,15 +4936,29 @@ fn permissions_audit(image: &Path) -> Result<()> {
         lines,
         &[
             "client 3 Event approve asker task 4/1 model 2  outcome 0 ask #1 permission for 2000 ms needs 1",
-            "client 2 Event approve admin task 0/0  trust outcome 1 #1",
             "client 3 Event approve asker task 4/1 model 2  outcome 1 ask #1 user",
             "client 3 Event approve asker task 4/1 data write  outcome 0 ask #2 permission needs 1",
-            "client 2 Event refuse admin task 0/0  trust outcome 1 #2",
             "client 3 Event refuse asker task 4/1 data write  outcome 2 ask #2 user",
             "client 3 Event approve asker task 4/1 data read  outcome 0 ask #3 permission needs 1",
             "client 3 Event expire asker task 4/1 data read  outcome 2 ask #3 no answer",
         ],
     )?;
+    // `trust` records its answer after the runtime has taken it, and the
+    // runtime records the ask's end as it takes it: the two are separate
+    // clients, so either may come first (CI run 46911484705); each must
+    // follow the ask's opening.
+    for (open, answer) in [
+        (
+            "client 3 Event approve asker task 4/1 model 2  outcome 0 ask #1 permission",
+            "client 2 Event approve admin task 0/0  trust outcome 1 #1",
+        ),
+        (
+            "client 3 Event approve asker task 4/1 data write  outcome 0 ask #2 permission",
+            "client 2 Event refuse admin task 0/0  trust outcome 1 #2",
+        ),
+    ] {
+        in_order(lines, &[open, answer])?;
+    }
     let seq = |l: &str| l.split(' ').next().map(str::to_owned);
     let unmatched: Vec<&String> = lines
         .iter()
@@ -5571,14 +5602,30 @@ fn approval_audit(image: &Path, server_log: &Path) -> Result<()> {
         &lines,
         &[
             "Event approve fetcher task 1/1 https two  outcome 0 ask #2 https ",
-            "Event approve admin task 1/0  trust outcome 2 ask #2 ",
-            "Event approve carol task 1/0  trust outcome 1 ask #2 53e4066c fetcher 2 of 2",
             "Event approve fetcher task 1/1 https two  outcome 1 ask #2 user",
             "Event approve fetcher task 1/1 https two  outcome 0 ask #3 https ",
             "Event expire fetcher task 1/1 https two  outcome 2 ask #3 no answer",
             "Event approve fetcher task 1/1 https approved  outcome 0 ask #6 https ",
-            "Event refuse admin task 1/0  trust outcome 1 ask #6 fetcher",
             "Event refuse fetcher task 1/1 https approved  outcome 2 ask #6 user",
+        ],
+    )?;
+    // `trust` records its answer after the runtime has taken it, and the
+    // runtime records the ask's end as it takes it: the two are separate
+    // clients, so either may come first (CI run 46911484705); each must
+    // follow the ask's opening.
+    in_order(
+        &lines,
+        &[
+            "Event approve fetcher task 1/1 https two  outcome 0 ask #2 https ",
+            "Event approve admin task 1/0  trust outcome 2 ask #2 ",
+            "Event approve carol task 1/0  trust outcome 1 ask #2 53e4066c fetcher 2 of 2",
+        ],
+    )?;
+    in_order(
+        &lines,
+        &[
+            "Event approve fetcher task 1/1 https approved  outcome 0 ask #6 https ",
+            "Event refuse admin task 1/0  trust outcome 1 ask #6 fetcher",
         ],
     )?;
     Ok(())
@@ -5867,13 +5914,27 @@ fn tools_audit(image: &Path) -> Result<()> {
         lines,
         &[
             "client 3 Event approve reader task 1/1 file notes.txt  outcome 0 ask #1 permission needs 1",
-            "client 2 Event approve admin task 0/0  trust outcome 1 #1",
             "client 3 Event approve reader task 1/1 file notes.txt  outcome 1 ask #1 user",
             "client 3 Event approve reader task 1/1 net 10.0.2.2:47000  outcome 0 ask #2 send ",
-            "client 2 Event approve admin task 1/0  trust outcome 1 ask #2 ",
             "client 3 Event approve reader task 1/1 net 10.0.2.2:47000  outcome 1 ask #2 user",
         ],
     )?;
+    // `trust` records its answer after the runtime has taken it, and the
+    // runtime records the ask's end as it takes it: the two are separate
+    // clients, so either may come first (CI run 46911484705); each must
+    // follow the ask's opening.
+    for (open, answer) in [
+        (
+            "client 3 Event approve reader task 1/1 file notes.txt  outcome 0 ask #1 permission",
+            "client 2 Event approve admin task 0/0  trust outcome 1 #1",
+        ),
+        (
+            "client 3 Event approve reader task 1/1 net 10.0.2.2:47000  outcome 0 ask #2 send ",
+            "client 2 Event approve admin task 1/0  trust outcome 1 ask #2 ",
+        ),
+    ] {
+        in_order(lines, &[open, answer])?;
+    }
     // Refused by the user, then ended by the revocation (#128), at once:
     // the agent repeats the call only 2 s later (M3.6 review F1).
     let time = |want: &str| {
