@@ -365,7 +365,7 @@ pub const TEST_MANIFESTS: [(&str, &str); 41] = [
     (
         "agents/outsider.manifest",
         "manifest = 1\nname = outsider\nprogram = bin/testagent\npages = 256\nmodels =\n\
-         attempts = 1\nprogress_ms = 10000\ntask_ms = 60000\ndata = none\nnet =\n",
+         attempts = 1\nprogress_ms = 10000\ntask_ms = 60000\ndata = none\nnet =\nchannels = spammer\n",
     ),
     (
         "agents/spammer.manifest",

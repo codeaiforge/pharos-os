@@ -56,6 +56,7 @@ What M3.5 builds on:
   - `data_kb`: the agent's stored files in total (across attempts and tasks, since they persist); whatever it is, an agent keeps at most 64 files (`agents::MAX_FILES`, D-046, #212), and a new file past them is `OVER_LIMIT`, recorded as `over data`;
   - `file_kb`: granted files read with `read_file` (#127, tools.md);
   - `messages`: messages sent to other agents (#133, coordination.md);
+  - `depth` (#381, M6.10, D-042; [tenants.md](tenants.md#correlation-causation-and-depth)), **implemented**: how deep a chain of messages and subtasks the attempt may extend, default 8 (`manifest::DEFAULT_DEPTH`), at most 32; a message or subtask past it is `OVER_LIMIT`, recorded as `over depth` with the trace refused, before anything is charged. Not a total: waiting cannot fix it, so it is never held;
   - `rate`: requests per second, with a burst of the same number;
   - `group`: the group's name.
 - **Pages are not a runtime budget:** the entry's `pages` already goes to `spawn`, and the kernel now carves it from the runtime's own limit (#115), so all agents together fit in the runtime's.

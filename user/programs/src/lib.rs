@@ -8,6 +8,7 @@ pub mod appends;
 pub mod approval;
 pub mod broker;
 pub mod budgets;
+pub mod chain;
 pub mod channels;
 pub mod evidence;
 pub mod fp;

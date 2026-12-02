@@ -309,9 +309,18 @@ pub struct Budget {
     /// Requests per second, with a burst of as many; one past it is held
     /// until the rate allows (#117).
     pub rate: u32,
+    /// How deep a chain of messages and subtasks its attempts may extend
+    /// (#381, `pharos_proto::trace`): a message or subtask past it is
+    /// refused. At most [`MAX_DEPTH`]; [`DEFAULT_DEPTH`] unless set.
+    pub depth: u32,
     /// The [`Group`] it belongs to; empty for none.
     pub group: &'static [u8],
 }
+
+/// A budget's `depth` unless an entry sets another (#381, D-042).
+pub const DEFAULT_DEPTH: u32 = 8;
+/// The deepest a budget's `depth` may be.
+pub const MAX_DEPTH: u32 = 32;
 
 impl Budget {
     /// No limit on anything, no group.
@@ -325,6 +334,7 @@ impl Budget {
         messages: u32::MAX,
         knowledge: u32::MAX,
         rate: u32::MAX,
+        depth: MAX_DEPTH,
         group: b"",
     };
 }

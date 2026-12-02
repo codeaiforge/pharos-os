@@ -16,6 +16,7 @@ use pharos_proto::agents::{
     KEY, MAX_CHECKPOINT, MAX_DEPS, MAX_INPUT, MAX_KEY_RESULT, MAX_KEYS, MAX_RESULT, MAX_TASKS,
     State,
 };
+use pharos_proto::manifest::MAX_DEPTH;
 use pharos_proto::permission::Permission;
 use pharos_proto::{Reader, Writer, trust};
 
@@ -38,9 +39,9 @@ pub const NEXT_ID: &[u8] = b"next-id";
 pub const DIR: &[u8] = b"tasks/";
 const MAGIC: &[u8; 4] = b"PTSK";
 /// Format 2 (#134) adds the parent task and delegated permissions, format
-/// 3 (#207) what was revoked from or refused to the task; older records
-/// are still read, without them.
-const FORMAT: u8 = 3;
+/// 3 (#207) what was revoked from or refused to the task, format 4 (#381)
+/// its correlation and depth; older records are still read, without them.
+const FORMAT: u8 = 4;
 /// Most permissions delegated to one subtask (#135).
 pub const MAX_DELEGATED: usize = 4;
 /// Most permissions revoked from, and refused to, one task (#207).
@@ -86,6 +87,12 @@ pub struct Task {
     pub revoked: Vec<Permission>,
     /// Refused to it when asked, so not asked again (#207).
     pub refused: Vec<Permission>,
+    /// The root task of its chain: its own ID for a root task, its
+    /// supervisor's correlation for a subtask (#381).
+    pub correlation: u32,
+    /// 0 for a root task; a subtask one more than its supervisor's attempt
+    /// had reached (#381). At most `manifest::MAX_DEPTH`.
+    pub depth: u32,
 }
 
 /// What `BEGIN` answers.
@@ -163,6 +170,8 @@ impl Task {
                 }
             }
         }
+        put_u32(&mut out, self.correlation);
+        out.push(self.depth.min(MAX_DEPTH) as u8);
         out
     }
 
@@ -234,7 +243,17 @@ impl Task {
             revoked = list(&mut r, MAX_CLOSED)?;
             refused = list(&mut r, MAX_CLOSED)?;
         }
+        // Before format 4: a root task is its own chain at 0, a subtask its
+        // parent's at 1 (subtasks did not nest).
+        let (mut correlation, mut depth) = if parent == 0 { (id, 0) } else { (parent, 1) };
+        if format >= 4 {
+            correlation = r.u32()?;
+            depth = u32::from(r.u8()?);
+            (depth <= MAX_DEPTH).then_some(())?;
+        }
         r.is_empty().then_some(Self {
+            correlation,
+            depth,
             parent,
             delegated,
             revoked,
@@ -339,7 +358,7 @@ impl Tasks {
         deps: &[u32],
         input: &[u8],
     ) -> Result<u32, Error> {
-        self.create(f, agent, deps, input, 0, &[])
+        self.create(f, agent, deps, input, (0, 0), &[])
     }
 
     /// A new pending task, written once: a subtask is never stored without
@@ -350,7 +369,7 @@ impl Tasks {
         agent: &[u8],
         deps: &[u32],
         input: &[u8],
-        parent: u32,
+        (parent, depth): (u32, u32),
         delegated: &[Permission],
     ) -> Result<u32, Error> {
         if self.list.len() >= MAX_TASKS || input.len() > MAX_INPUT as usize || deps.len() > MAX_DEPS
@@ -361,6 +380,11 @@ impl Tasks {
             return Err(Error::NotFound);
         }
         let id = self.next_id;
+        // A root task is its own chain; a subtask joins its parent's.
+        let correlation = match self.find(parent) {
+            Some(p) if parent != 0 => self.list[p].correlation,
+            _ => id,
+        };
         let next = id.checked_add(1).ok_or(Error::TooLarge)?;
         // The ID is used up before the task exists.
         f.write(NEXT_ID, &next.to_le_bytes())
@@ -380,25 +404,28 @@ impl Tasks {
             delegated: delegated.to_vec(),
             revoked: Vec::new(),
             refused: Vec::new(),
+            correlation,
+            depth,
         };
         self.save(f, None, task)?;
         Ok(id)
     }
 
     /// A new pending subtask of task `parent` (#134), with `delegated`
-    /// permissions (#135).
+    /// permissions (#135), at `depth` in its parent's chain (#381, the
+    /// runtime's `chain::Chain::subtask`).
     pub fn submit_child(
         &mut self,
         f: &mut impl Files,
         agent: &[u8],
-        parent: u32,
+        (parent, depth): (u32, u32),
         input: &[u8],
         delegated: &[Permission],
     ) -> Result<u32, Error> {
-        if self.find(parent).is_none() || delegated.len() > MAX_DELEGATED {
+        if self.find(parent).is_none() || delegated.len() > MAX_DELEGATED || depth > MAX_DEPTH {
             return Err(Error::NotFound);
         }
-        self.create(f, agent, &[], input, parent, delegated)
+        self.create(f, agent, &[], input, (parent, depth), delegated)
     }
 
     /// Subtasks not ended whose goal has ended or is gone (#136): no work
@@ -707,6 +734,8 @@ mod tests {
             ],
             revoked: std::vec![Permission::DataRead],
             refused: std::vec![Permission::Model(3), Permission::DataWrite],
+            correlation: 1,
+            depth: 2,
         }
     }
 
@@ -718,6 +747,13 @@ mod tests {
         t.revoked.clear();
         t.refused.clear();
         let mut b = t.encode();
+        // Format 3: no correlation or depth (#381): a root task is its own
+        // chain, at 0.
+        b[4] = 3;
+        b.truncate(b.len() - 5);
+        t.correlation = t.id;
+        t.depth = 0;
+        assert_eq!(Task::decode(&b), Some(t.clone()));
         // Format 2: nothing revoked or refused (#207).
         b[4] = 2;
         b.truncate(b.len() - 2);
@@ -726,8 +762,22 @@ mod tests {
         b[4] = 1;
         b.truncate(b.len() - 5);
         assert_eq!(Task::decode(&b), Some(t));
-        b[4] = 4;
+        b[4] = 5;
         assert_eq!(Task::decode(&b), None, "an unknown format");
+        // A subtask of format 3 joins its parent's chain at 1.
+        let mut sub = task();
+        let mut b = sub.encode();
+        b[4] = 3;
+        b.truncate(b.len() - 5);
+        (sub.correlation, sub.depth) = (3, 1);
+        assert_eq!(Task::decode(&b), Some(sub));
+        // Format 4 keeps both, and refuses a depth past 32.
+        let t = task();
+        let mut b = t.encode();
+        assert_eq!(Task::decode(&b), Some(t));
+        let last = b.len() - 1;
+        b[last] = 33;
+        assert_eq!(Task::decode(&b), None, "too deep");
     }
 
     #[test]
@@ -759,23 +809,50 @@ mod tests {
     }
 
     #[test]
+    fn a_subtask_joins_its_goals_chain() {
+        let mut f = Mem::default();
+        let (mut tasks, _) = load(&mut f);
+        let _ = tasks.submit(&mut f, b"worker", &[], b"other").unwrap();
+        let goal = tasks.submit(&mut f, b"worker", &[], b"goal").unwrap();
+        let sub = tasks
+            .submit_child(&mut f, b"worker", (goal, 3), b"a", &[])
+            .unwrap();
+        let subsub = tasks
+            .submit_child(&mut f, b"worker", (sub, 4), b"b", &[])
+            .unwrap();
+        assert_eq!(
+            tasks.submit_child(&mut f, b"worker", (goal, MAX_DEPTH + 1), b"c", &[]),
+            Err(Error::NotFound),
+            "too deep"
+        );
+        let (again, _) = load(&mut f);
+        let of = |id| {
+            let t = &again.list[again.find(id).unwrap()];
+            (t.correlation, t.depth)
+        };
+        assert_eq!(of(goal), (goal, 0), "a root task is its own chain");
+        assert_eq!(of(sub), (goal, 3));
+        assert_eq!(of(subsub), (goal, 4), "inherited through its supervisor");
+    }
+
+    #[test]
     fn subtasks_name_their_parent() {
         let mut f = Mem::default();
         let (mut tasks, _) = load(&mut f);
         let goal = tasks.submit(&mut f, b"worker", &[], b"goal").unwrap();
         let file = Permission::file(b"report.txt").unwrap();
         let a = tasks
-            .submit_child(&mut f, b"worker", goal, b"a", &[file])
+            .submit_child(&mut f, b"worker", (goal, 1), b"a", &[file])
             .unwrap();
         let b = tasks
-            .submit_child(&mut f, b"worker", goal, b"b", &[])
+            .submit_child(&mut f, b"worker", (goal, 1), b"b", &[])
             .unwrap();
         assert_eq!(
-            tasks.submit_child(&mut f, b"worker", 999, b"c", &[]),
+            tasks.submit_child(&mut f, b"worker", (999, 1), b"c", &[]),
             Err(Error::NotFound)
         );
         assert_eq!(
-            tasks.submit_child(&mut f, b"worker", goal, b"c", &[file; 5]),
+            tasks.submit_child(&mut f, b"worker", (goal, 1), b"c", &[file; 5]),
             Err(Error::NotFound)
         );
         assert_eq!(tasks.open_children(goal), 2);
@@ -810,7 +887,7 @@ mod tests {
             let (mut tasks, _) = load(&mut f);
             let goal = tasks.submit(&mut f, b"worker", &[], b"goal").unwrap();
             f.left = Some(cut);
-            let made = tasks.submit_child(&mut f, b"worker", goal, b"a", &[file.clone()]);
+            let made = tasks.submit_child(&mut f, b"worker", (goal, 1), b"a", &[file.clone()]);
             let (again, _) = load(&mut f.after_crash());
             let stored: Vec<_> = again.list.iter().filter(|t| t.id != goal).collect();
             for t in &stored {
@@ -830,15 +907,15 @@ mod tests {
         let (mut tasks, _) = load(&mut f);
         let other = tasks.submit(&mut f, b"worker", &[], b"other").unwrap();
         let c = tasks
-            .submit_child(&mut f, b"worker", other, b"c", &[])
+            .submit_child(&mut f, b"worker", (other, 1), b"c", &[])
             .unwrap();
         for state in [State::Done, State::Failed, State::Cancelled] {
             let goal = tasks.submit(&mut f, b"worker", &[], b"goal").unwrap();
             let a = tasks
-                .submit_child(&mut f, b"worker", goal, b"a", &[])
+                .submit_child(&mut f, b"worker", (goal, 1), b"a", &[])
                 .unwrap();
             let b = tasks
-                .submit_child(&mut f, b"worker", goal, b"b", &[])
+                .submit_child(&mut f, b"worker", (goal, 1), b"b", &[])
                 .unwrap();
             tasks
                 .finish(&mut f, tasks.find(b).unwrap(), State::Done, b"ok")

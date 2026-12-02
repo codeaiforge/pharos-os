@@ -16,11 +16,18 @@
 //! acknowledged. `load` finds the channels by listing `ch/`: what was not
 //! acknowledged comes again, with the same number (at least once, never
 //! exactly once), and the receiver discards a repeat by its number.
+//!
+//! A record of format 2 (#381) also carries the message's [`Link`]: its
+//! correlation, causation, and depth, and the audit sequence of its
+//! `message` intent, all set by the runtime. Format 1 records (#380) are
+//! still read, with none.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use pharos_proto::agents::MAX_MESSAGE;
+use pharos_proto::manifest::MAX_DEPTH;
+use pharos_proto::trace::{Cause, Trace};
 use pharos_proto::trust::valid_name;
 
 use crate::tasks::{Files, StoreFailed};
@@ -32,12 +39,17 @@ pub const SEGMENT: u64 = 64;
 /// Where the channels are, in the runtime's namespace.
 pub const DIR: &[u8] = b"ch/";
 const MAGIC: &[u8; 4] = b"PMSG";
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
+/// #380's records, without a [`Link`].
+const FORMAT_1: u8 = 1;
 const ACK_MAGIC: &[u8; 4] = b"PACK";
 const ACK_FORMAT: u8 = 1;
+/// A [`Link`] in a record: correlation, the cause's kind and value,
+/// depth, and the intent's sequence.
+const LINK: usize = 4 + 1 + 8 + 1 + 8;
 /// The largest message record: magic, format, a 32-byte name with its
-/// length, kind, length, and 1 KiB.
-pub const MAX_RECORD: usize = 4 + 1 + 1 + 32 + 1 + 4 + MAX_MESSAGE as usize;
+/// length, kind, its [`Link`], length, and 1 KiB.
+pub const MAX_RECORD: usize = 4 + 1 + 1 + 32 + 1 + LINK + 4 + MAX_MESSAGE as usize;
 
 /// Streams of records, beside whole files.
 pub trait Streams: Files {
@@ -50,6 +62,15 @@ pub trait Streams: Files {
     fn records(&mut self, path: &[u8], from: u64) -> Result<Vec<Vec<u8>>, StoreFailed>;
 }
 
+/// Where a message is in its chain (#381), as the runtime set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub trace: Trace,
+    /// The audit sequence of its `message` intent: the cause of what its
+    /// receiver sends next.
+    pub sequence: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
     /// Its number in its channel.
@@ -57,6 +78,8 @@ pub struct Message {
     pub from: Vec<u8>,
     pub kind: u8,
     pub bytes: Vec<u8>,
+    /// `None` for a format 1 record (#380).
+    pub link: Option<Link>,
 }
 
 /// Why a request was refused.
@@ -70,32 +93,80 @@ pub enum Error {
     Store,
 }
 
-/// A message record: `PMSG`, format, the sender's name (length first),
-/// kind, length (u32), and the bytes.
-pub fn encode(from: &[u8], kind: u8, bytes: &[u8]) -> Vec<u8> {
-    let mut r = Vec::with_capacity(11 + from.len() + bytes.len());
+/// A message record: `PMSG`, format 2, the sender's name (length
+/// first), kind, the [`Link`] (correlation u32, the cause's kind (0 none,
+/// 1 a task, 2 a message) and value u64, depth u8, the intent's sequence
+/// u64), length (u32), and the bytes.
+pub fn encode(from: &[u8], kind: u8, link: &Link, bytes: &[u8]) -> Vec<u8> {
+    let mut r = Vec::with_capacity(11 + LINK + from.len() + bytes.len());
     r.extend_from_slice(MAGIC);
     r.push(FORMAT);
     r.push(from.len() as u8);
     r.extend_from_slice(from);
     r.push(kind);
+    let t = &link.trace;
+    r.extend_from_slice(&t.correlation.to_le_bytes());
+    let (tag, cause) = match t.cause {
+        None => (0, 0),
+        Some(Cause::Task(id)) => (1, u64::from(id)),
+        Some(Cause::Message(seq)) => (2, seq),
+    };
+    r.push(tag);
+    r.extend_from_slice(&cause.to_le_bytes());
+    r.push(t.depth.min(MAX_DEPTH) as u8);
+    r.extend_from_slice(&link.sequence.to_le_bytes());
     r.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     r.extend_from_slice(bytes);
     r
 }
 
-/// The sender, kind, and bytes of a record, if it is exactly one.
-pub fn decode(record: &[u8]) -> Option<(Vec<u8>, u8, Vec<u8>)> {
+fn u64_of(b: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(b.try_into().ok()?))
+}
+
+/// A record's [`Link`] and what follows it.
+fn link(rest: &[u8]) -> Option<(Link, &[u8])> {
+    let b = rest.get(..LINK)?;
+    let correlation = u32::from_le_bytes(b[..4].try_into().ok()?);
+    let value = u64_of(&b[5..13])?;
+    let cause = match b[4] {
+        0 => None,
+        1 => Some(Cause::Task(u32::try_from(value).ok()?)),
+        2 => Some(Cause::Message(value)),
+        _ => return None,
+    };
+    let depth = u32::from(b[13]);
+    let sequence = u64_of(&b[14..22])?;
+    (depth <= MAX_DEPTH).then_some(())?;
+    let trace = Trace {
+        correlation,
+        cause,
+        depth,
+    };
+    Some((Link { trace, sequence }, &rest[LINK..]))
+}
+
+/// A decoded record: the sender, kind, link (none in format 1), and
+/// bytes.
+pub type Decoded = (Vec<u8>, u8, Option<Link>, Vec<u8>);
+
+/// What a record holds, if it is exactly one, of format 2 or 1.
+pub fn decode(record: &[u8]) -> Option<Decoded> {
     let rest = record.strip_prefix(MAGIC)?;
     let (&format, rest) = rest.split_first()?;
     let (&n, rest) = rest.split_first()?;
     let from = rest.get(..usize::from(n)).filter(|f| valid_name(f))?;
     let rest = &rest[usize::from(n)..];
     let (&kind, rest) = rest.split_first()?;
+    let (link, rest) = match format {
+        FORMAT => link(rest).map(|(l, rest)| (Some(l), rest))?,
+        FORMAT_1 => (None, rest),
+        _ => return None,
+    };
     let len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
     let bytes = &rest[4..];
-    (format == FORMAT && len <= MAX_MESSAGE && bytes.len() == len as usize)
-        .then(|| (from.to_vec(), kind, bytes.to_vec()))
+    (len <= MAX_MESSAGE && bytes.len() == len as usize)
+        .then(|| (from.to_vec(), kind, link, bytes.to_vec()))
 }
 
 fn base(from: &[u8], to: &[u8]) -> Vec<u8> {
@@ -223,12 +294,13 @@ impl Channel {
             for (k, r) in f.records(&path, start)?.into_iter().enumerate() {
                 let number = first + start + k as u64;
                 c.next = c.next.max(number + 1);
-                if let Some((from, kind, bytes)) = decode(&r) {
+                if let Some((from, kind, link, bytes)) = decode(&r) {
                     c.waiting.push_back(Message {
                         number,
                         from,
                         kind,
                         bytes,
+                        link,
                     });
                 }
             }
@@ -303,15 +375,17 @@ impl Channels {
         Ok(c.next - c.acked < MAX_UNACKED)
     }
 
-    /// Appends a message to the channel: its number. Nothing is kept if
-    /// the store refused; if its answer was lost the message may be there,
-    /// and is then delivered (at least once).
+    /// Appends a message to the channel, with its `link` (#381): its
+    /// number. Nothing is kept if the store refused; if its answer was
+    /// lost the message may be there, and is then delivered (at least
+    /// once).
     pub fn send(
         &mut self,
         f: &mut impl Streams,
         from: &[u8],
         to: &[u8],
         kind: u8,
+        link: Link,
         bytes: &[u8],
     ) -> Result<u64, Error> {
         let i = self.fresh(f, from, to)?;
@@ -320,7 +394,7 @@ impl Channels {
             return Err(Error::Full);
         }
         let segment = c.next / SEGMENT;
-        let record = encode(from, kind, bytes);
+        let record = encode(from, kind, &link, bytes);
         match f.append(&segment_path(from, to, segment), &record) {
             Ok(k) => {
                 let number = segment * SEGMENT + k;
@@ -332,6 +406,7 @@ impl Channels {
                     from: from.to_vec(),
                     kind,
                     bytes: bytes.to_vec(),
+                    link: Some(link),
                 });
                 Ok(number)
             }
@@ -413,6 +488,16 @@ impl Channels {
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+
+    /// A link the tests send with.
+    const L: Link = Link {
+        trace: Trace {
+            correlation: 3,
+            cause: Some(Cause::Task(3)),
+            depth: 1,
+        },
+        sequence: 40,
+    };
 
     /// Files and streams in memory. After `left` more writes, appends, or
     /// deletes, every one fails: the store "crashed" there.
@@ -500,30 +585,57 @@ mod tests {
     fn records_round_trip_and_fit_the_store() {
         let big = [7u8; MAX_MESSAGE as usize];
         let name = [b'a'; 32];
-        let r = encode(&name, 9, &big);
+        let r = encode(&name, 9, &L, &big);
         assert_eq!(r.len(), MAX_RECORD);
-        assert_eq!(decode(&r), Some((name.to_vec(), 9, big.to_vec())));
+        assert_eq!(decode(&r), Some((name.to_vec(), 9, Some(L), big.to_vec())));
         // `APPEND_BUFFER` takes the largest message record (#380).
         assert!(MAX_RECORD as u64 <= pharos_proto::store::MAX_RECORD);
         assert_eq!(
             pharos_proto::store::MAX_RECORD as usize,
             pharos_store::MAX_RECORD
         );
-        let r = encode(b"talker", 1, b"");
-        assert_eq!(decode(&r), Some((b"talker".to_vec(), 1, Vec::new())));
+        let r = encode(b"talker", 1, &L, b"");
+        assert_eq!(
+            decode(&r),
+            Some((b"talker".to_vec(), 1, Some(L), Vec::new()))
+        );
+        // Every cause and depth round trips.
+        for (cause, depth) in [
+            (None, 0),
+            (Some(Cause::Task(u32::MAX)), MAX_DEPTH),
+            (Some(Cause::Message(u64::MAX)), 5),
+        ] {
+            let l = Link {
+                trace: Trace {
+                    correlation: u32::MAX,
+                    cause,
+                    depth,
+                },
+                sequence: u64::MAX,
+            };
+            let r = encode(b"talker", 1, &l, b"x");
+            assert_eq!(decode(&r).and_then(|d| d.2), Some(l));
+        }
         // Cut at every byte, a byte more, another magic or format, a bad
-        // name, or over 1 KiB: refused.
-        let r = encode(b"talker", 1, b"hello");
+        // name, cause kind, depth, or task, or over 1 KiB: refused.
+        let r = encode(b"talker", 1, &L, b"hello");
         for n in 0..r.len() {
             assert_eq!(decode(&r[..n]), None, "cut at {n}");
         }
         assert_eq!(decode(&[&r[..], b"x"].concat()), None);
-        for (at, v) in [(0, b'X'), (4, 2), (6, b'.')] {
+        let task_cause = |b: &mut Vec<u8>| {
+            b[17] = 1;
+            b[22] = 1;
+        };
+        for (at, v) in [(0, b'X'), (4, 3), (4, 0), (6, b'.'), (17, 3), (26, 33)] {
             let mut bad = r.clone();
             bad[at] = v;
             assert_eq!(decode(&bad), None, "byte {at}");
         }
-        let over = encode(b"a", 1, &[0; MAX_MESSAGE as usize + 1]);
+        let mut bad = r.clone();
+        task_cause(&mut bad);
+        assert_eq!(decode(&bad), None, "a task past u32");
+        let over = encode(b"a", 1, &L, &[0; MAX_MESSAGE as usize + 1]);
         assert_eq!(decode(&over), None);
         // Fuzzed: changed and cut records never panic, and what decodes
         // holds its bounds.
@@ -538,8 +650,9 @@ mod tests {
                 b[i] = x as u8;
             }
             let cut = (x as usize >> 20) % (b.len() + 1);
-            if let Some((from, _, bytes)) = decode(&b[..cut]) {
+            if let Some((from, _, link, bytes)) = decode(&b[..cut]) {
                 assert!(valid_name(&from) && bytes.len() <= MAX_MESSAGE as usize);
+                assert!(link.is_none_or(|l| l.trace.depth <= MAX_DEPTH));
             }
         }
         assert_eq!(segment_path(b"a", b"b", 0), b"ch/a/b/0");
@@ -555,12 +668,60 @@ mod tests {
         );
     }
 
+    /// A format 1 record (#380): magic, format, sender, kind, length, and
+    /// the bytes.
+    fn format_1(from: &[u8], kind: u8, bytes: &[u8]) -> Vec<u8> {
+        [
+            &MAGIC[..],
+            &[FORMAT_1, from.len() as u8],
+            from,
+            &[kind],
+            &(bytes.len() as u32).to_le_bytes(),
+            bytes,
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn format_1_records_are_still_read() {
+        let r = format_1(b"talker", 4, b"old");
+        assert_eq!(
+            decode(&r),
+            Some((b"talker".to_vec(), 4, None, b"old".to_vec()))
+        );
+        for n in 0..r.len() {
+            assert_eq!(decode(&r[..n]), None, "cut at {n}");
+        }
+        // A channel #380 left on the store: its messages come, without a
+        // link, beside new ones, which carry theirs.
+        let mut f = Mem::default();
+        f.streams.insert(
+            segment_path(b"talker", b"hearer", 0),
+            alloc::vec![
+                format_1(b"talker", 1, b"one"),
+                format_1(b"talker", 2, b"two")
+            ],
+        );
+        let mut c = Channels::load(&mut f).unwrap();
+        assert_eq!(c.send(&mut f, b"talker", b"hearer", 3, L, b"new"), Ok(2));
+        let got: Vec<(u64, Option<Link>)> = core::iter::from_fn(|| c.receive(b"hearer"))
+            .map(|m| (m.number, m.link))
+            .collect();
+        assert_eq!(got, [(0, None), (1, None), (2, Some(L))]);
+        // And read again from the store after a restart.
+        let mut c = Channels::load(&mut f).unwrap();
+        let links: Vec<Option<Link>> = core::iter::from_fn(|| c.receive(b"hearer"))
+            .map(|m| m.link)
+            .collect();
+        assert_eq!(links, [None, None, Some(L)]);
+    }
+
     #[test]
     fn delivered_in_order_kept_until_acknowledged() {
         let (mut f, mut c) = (Mem::default(), Channels::default());
         for (k, t) in [(1, "one"), (2, "two"), (3, "three")] {
             assert!(
-                c.send(&mut f, b"talker", b"hearer", k, t.as_bytes())
+                c.send(&mut f, b"talker", b"hearer", k, L, t.as_bytes())
                     .is_ok()
             );
         }
@@ -594,13 +755,13 @@ mod tests {
         let (mut f, mut c) = (Mem::default(), Channels::default());
         for k in 0..MAX_UNACKED as u8 {
             assert_eq!(
-                c.send(&mut f, b"talker", b"hearer", k, b"x"),
+                c.send(&mut f, b"talker", b"hearer", k, L, b"x"),
                 Ok(u64::from(k))
             );
         }
         assert_eq!(c.has_room(&mut f, b"talker", b"hearer"), Ok(false));
         assert_eq!(
-            c.send(&mut f, b"talker", b"hearer", 99, b"x"),
+            c.send(&mut f, b"talker", b"hearer", 99, L, b"x"),
             Err(Error::Full)
         );
         assert_eq!(
@@ -612,11 +773,11 @@ mod tests {
         // Receiving makes no room; acknowledging does.
         assert_eq!(got(&mut c, b"hearer"), m(0, "talker", 0, "x"));
         assert_eq!(
-            c.send(&mut f, b"talker", b"hearer", 99, b"x"),
+            c.send(&mut f, b"talker", b"hearer", 99, L, b"x"),
             Err(Error::Full)
         );
         assert_eq!(c.ack(&mut f, b"talker", b"hearer", 0), Ok(()));
-        assert_eq!(c.send(&mut f, b"talker", b"hearer", 50, b"x"), Ok(8));
+        assert_eq!(c.send(&mut f, b"talker", b"hearer", 50, L, b"x"), Ok(8));
         let kinds: Vec<u8> = core::iter::from_fn(|| c.receive(b"hearer"))
             .map(|m| m.kind)
             .collect();
@@ -627,8 +788,8 @@ mod tests {
     fn a_receivers_channels_take_turns() {
         let (mut f, mut c) = (Mem::default(), Channels::default());
         for _ in 0..3 {
-            c.send(&mut f, b"a", b"r", 1, b"a").unwrap();
-            c.send(&mut f, b"b", b"r", 2, b"b").unwrap();
+            c.send(&mut f, b"a", b"r", 1, L, b"a").unwrap();
+            c.send(&mut f, b"b", b"r", 2, L, b"b").unwrap();
         }
         let from: Vec<Vec<u8>> = core::iter::from_fn(|| c.receive(b"r"))
             .map(|m| m.from)
@@ -647,7 +808,7 @@ mod tests {
         // Two and a half segments, never more than 8 waiting.
         while sent < 2 * SEGMENT + 32 {
             for _ in 0..MAX_UNACKED {
-                assert_eq!(c.send(&mut f, b"a", b"b", 0, b"m"), Ok(sent));
+                assert_eq!(c.send(&mut f, b"a", b"b", 0, L, b"m"), Ok(sent));
                 sent += 1;
             }
             let mut last = 0;
@@ -667,7 +828,7 @@ mod tests {
         assert!(!f.streams.contains_key(&seg(0)) && !f.streams.contains_key(&seg(1)));
         assert_eq!(f.streams[&seg(2)].len(), 32);
         // A segment is kept while one of its messages is not acknowledged.
-        c.send(&mut f, b"a", b"b", 0, b"m").unwrap();
+        c.send(&mut f, b"a", b"b", 0, L, b"m").unwrap();
         assert_eq!(f.streams[&seg(2)].len(), 33);
         let n = c.receive(b"b").unwrap().number;
         assert_eq!(n, 2 * SEGMENT + 32);
@@ -680,9 +841,9 @@ mod tests {
     fn a_restart_keeps_what_was_not_acknowledged() {
         let (mut f, mut c) = (Mem::default(), Channels::default());
         for k in 0..5 {
-            c.send(&mut f, b"talker", b"hearer", k, b"m").unwrap();
+            c.send(&mut f, b"talker", b"hearer", k, L, b"m").unwrap();
         }
-        c.send(&mut f, b"spammer", b"other", 9, b"s").unwrap();
+        c.send(&mut f, b"spammer", b"other", 9, L, b"s").unwrap();
         for _ in 0..3 {
             c.receive(b"hearer").unwrap();
         }
@@ -696,13 +857,13 @@ mod tests {
         }
         assert_eq!(got(&mut c, b"hearer"), None);
         assert_eq!(got(&mut c, b"other"), m(0, "spammer", 9, "s"));
-        assert_eq!(c.send(&mut f, b"talker", b"hearer", 5, b"m"), Ok(5));
+        assert_eq!(c.send(&mut f, b"talker", b"hearer", 5, L, b"m"), Ok(5));
         // Everything acknowledged and a segment gone: numbers go on.
         let mut f2 = Mem::default();
         let mut c = Channels::default();
         for _ in 0..SEGMENT / MAX_UNACKED {
             for _ in 0..MAX_UNACKED {
-                c.send(&mut f2, b"a", b"b", 0, b"m").unwrap();
+                c.send(&mut f2, b"a", b"b", 0, L, b"m").unwrap();
             }
             while c.receive(b"b").is_some() {}
             let last = c.list[0].delivered - 1;
@@ -710,7 +871,7 @@ mod tests {
         }
         assert!(f2.streams.is_empty(), "the whole segment acknowledged");
         let mut c = Channels::load(&mut f2).unwrap();
-        assert_eq!(c.send(&mut f2, b"a", b"b", 0, b"m"), Ok(SEGMENT));
+        assert_eq!(c.send(&mut f2, b"a", b"b", 0, L, b"m"), Ok(SEGMENT));
         assert_eq!(f2.streams[&segment_path(b"a", b"b", 1)].len(), 1);
     }
 
@@ -731,7 +892,7 @@ mod tests {
             let mut acked = 0;
             for round in 0..12u8 {
                 for _ in 0..3 {
-                    if let Ok(n) = c.send(&mut f, b"a", b"b", round, b"m") {
+                    if let Ok(n) = c.send(&mut f, b"a", b"b", round, L, b"m") {
                         confirmed.push(n);
                     }
                 }
@@ -768,7 +929,7 @@ mod tests {
             for s in kept {
                 assert!((s + 1) * SEGMENT > acked, "cut {cut}: segment {s} kept");
             }
-            let next = c.send(&mut f, b"a", b"b", 0, b"m").unwrap();
+            let next = c.send(&mut f, b"a", b"b", 0, L, b"m").unwrap();
             assert!(
                 confirmed.iter().all(|&n| n < next),
                 "cut {cut}: a number reused"
@@ -779,12 +940,12 @@ mod tests {
     #[test]
     fn a_send_whose_answer_was_lost_is_read_again() {
         let (mut f, mut c) = (Mem::default(), Channels::default());
-        c.send(&mut f, b"a", b"b", 1, b"one").unwrap();
+        c.send(&mut f, b"a", b"b", 1, L, b"one").unwrap();
         f.lose = true;
-        assert_eq!(c.send(&mut f, b"a", b"b", 2, b"two"), Err(Error::Store));
+        assert_eq!(c.send(&mut f, b"a", b"b", 2, L, b"two"), Err(Error::Store));
         // The store kept it: read again before the next send, it comes
         // (at least once), and the next number is past it.
-        assert_eq!(c.send(&mut f, b"a", b"b", 3, b"three"), Ok(2));
+        assert_eq!(c.send(&mut f, b"a", b"b", 3, L, b"three"), Ok(2));
         assert_eq!(got(&mut c, b"b"), m(0, "a", 1, "one"));
         assert_eq!(got(&mut c, b"b"), m(1, "a", 2, "two"));
         assert_eq!(got(&mut c, b"b"), m(2, "a", 3, "three"));
@@ -796,7 +957,7 @@ mod tests {
         let (mut f, mut c) = (Mem::default(), Channels::default());
         for _ in 0..SEGMENT / MAX_UNACKED {
             for _ in 0..MAX_UNACKED {
-                c.send(&mut f, b"a", b"b", 0, b"m").unwrap();
+                c.send(&mut f, b"a", b"b", 0, L, b"m").unwrap();
             }
             while c.receive(b"b").is_some() {}
             let last = c.list[0].delivered - 1;
@@ -811,7 +972,7 @@ mod tests {
         let mut c = Channels::load(&mut f).unwrap();
         assert!(f.streams.is_empty(), "deleted at load");
         assert_eq!(c.receive(b"b"), None);
-        assert_eq!(c.send(&mut f, b"a", b"b", 0, b"m"), Ok(SEGMENT));
+        assert_eq!(c.send(&mut f, b"a", b"b", 0, L, b"m"), Ok(SEGMENT));
     }
 
     #[test]
@@ -829,7 +990,7 @@ mod tests {
         f.files.insert(ack_path(b"a", b"b"), b"junk".to_vec());
         f.streams.insert(
             segment_path(b"a", b"b", 0),
-            alloc::vec![b"junk".to_vec(), encode(b"a", 1, b"ok")],
+            alloc::vec![b"junk".to_vec(), encode(b"a", 1, &L, b"ok")],
         );
         let mut c = Channels::load(&mut f).unwrap();
         // A bad `ack` acknowledges nothing; a record that does not decode

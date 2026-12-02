@@ -19,6 +19,8 @@ pub enum Over {
     Messages,
     /// Knowledge versions (#144).
     Knowledge,
+    /// A message or subtask past the budget's `depth` (#381).
+    Depth,
     GroupTokens,
     GroupNet,
 }
@@ -362,6 +364,7 @@ mod tests {
         messages: 2,
         knowledge: 1,
         rate: 2,
+        depth: 2,
         group: b"g",
     };
     const GROUP: Group = Group {

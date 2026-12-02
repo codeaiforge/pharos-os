@@ -18,6 +18,7 @@
 //! attempts = 3
 //! budget.cpu_ms = 5000
 //! budget.data_kb = 64
+//! budget.depth = 8
 //! budget.file_kb = 0
 //! budget.knowledge = 0
 //! budget.messages = 0
@@ -42,7 +43,8 @@
 //!
 //! Values are typed as in a manifest; `ask_*` as the key without `ask_`
 //! (`ask_knowledge` lists `read <scope>` or `write <scope>`), `budget.*` is
-//! a number from 0 to 4294967295, and `update` is `propose` or empty.
+//! a number from 0 to 4294967295 (`budget.depth` from 0 to
+//! [`manifest::MAX_DEPTH`], #381), and `update` is `propose` or empty.
 //! `program`, `owner`, `guest`, and the budget's group are not keys: they
 //! stay the compiled entry's. An agent with no section does not run.
 //!
@@ -56,9 +58,9 @@
 
 use crate::Writer;
 use crate::manifest::{
-    self, Data, Dest, Files, MAX_ATTEMPTS, MAX_PAGES, MAX_PROGRESS_MS, MAX_ROUTES, MAX_TASK_MS,
-    Net, Refusal, Why, approve_fits, approvers, approves, channels, decimal, destinations, files,
-    list, models, number, routes, tools, trim,
+    self, Data, Dest, Files, MAX_ATTEMPTS, MAX_DEPTH, MAX_PAGES, MAX_PROGRESS_MS, MAX_ROUTES,
+    MAX_TASK_MS, Net, Refusal, Why, approve_fits, approvers, approves, channels, decimal,
+    destinations, files, list, models, number, routes, tools, trim,
 };
 use crate::permission::Permission;
 use crate::trust::valid_name;
@@ -70,7 +72,7 @@ pub const MAX_SIZE: usize = 64 * 1024;
 pub const MAX_AGENTS: usize = 32;
 
 /// The keys of a section, sorted, so the diff's lines are too.
-pub const KEYS: [&[u8]; 29] = [
+pub const KEYS: [&[u8]; 30] = [
     b"approve",
     b"ask_data",
     b"ask_files",
@@ -80,6 +82,7 @@ pub const KEYS: [&[u8]; 29] = [
     b"attempts",
     b"budget.cpu_ms",
     b"budget.data_kb",
+    b"budget.depth",
     b"budget.file_kb",
     b"budget.knowledge",
     b"budget.messages",
@@ -116,6 +119,8 @@ pub struct Budget {
     pub messages: u32,
     pub knowledge: u32,
     pub rate: u32,
+    /// At most [`manifest::MAX_DEPTH`] (#381).
+    pub depth: u32,
 }
 
 /// One agent's section: a whole `manifest::Entry` but its program, owner,
@@ -233,6 +238,7 @@ fn section<'a>(name: &'a [u8], text: &'a [u8], first: usize) -> Result<Entry<'a>
         attempts,
         cpu_ms,
         data_kb,
+        depth,
         file_kb,
         knowledge,
         messages,
@@ -286,6 +292,10 @@ fn section<'a>(name: &'a [u8], text: &'a [u8], first: usize) -> Result<Entry<'a>
             messages: budget(messages)?,
             knowledge: budget(knowledge)?,
             rate: budget(rate)?,
+            depth: match depth.0 {
+                b"0" => 0,
+                v => number(v, MAX_DEPTH).ok_or(bad(depth))?,
+            },
         },
         tools: tools(tool_list.0).ok_or(bad(tool_list))?,
         files: files(file_list.0).ok_or(bad(file_list))?,
@@ -559,6 +569,7 @@ impl<'a> Entry<'a> {
             Num(u32::from(self.attempts)),
             Num(b.cpu_ms),
             Num(b.data_kb),
+            Num(b.depth),
             Num(b.file_kb),
             Num(b.knowledge),
             Num(b.messages),
@@ -608,6 +619,7 @@ fn compiled_values(c: &manifest::Entry) -> [Value<'_>; N] {
         Num(u32::from(c.attempts)),
         Num(b.cpu_ms),
         Num(b.data_kb),
+        Num(b.depth),
         Num(b.file_kb),
         Num(b.knowledge),
         Num(b.messages),

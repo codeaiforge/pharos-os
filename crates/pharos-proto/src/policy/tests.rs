@@ -27,6 +27,7 @@ const C: manifest::Entry = manifest::Entry {
         messages: 2,
         knowledge: 1,
         rate: 20,
+        depth: 5,
         group: b"g",
     },
     tools: 1 << 1,
@@ -48,7 +49,7 @@ const W: manifest::Entry = manifest::Entry {
 const TABLE: &[manifest::Entry] = &[C, W];
 
 /// `C` as a section: every key at its ceiling.
-const BASE: [(&str, &str); 29] = [
+const BASE: [(&str, &str); 30] = [
     ("approve", ""),
     ("ask_data", "read"),
     ("ask_files", "big.txt"),
@@ -58,6 +59,7 @@ const BASE: [(&str, &str); 29] = [
     ("attempts", "3"),
     ("budget.cpu_ms", "5000"),
     ("budget.data_kb", "64"),
+    ("budget.depth", "5"),
     ("budget.file_kb", "8"),
     ("budget.knowledge", "1"),
     ("budget.messages", "2"),
@@ -150,6 +152,7 @@ fn every_field_parses() {
                 messages: 2,
                 knowledge: 1,
                 rate: 20,
+                depth: 5,
             },
             tools: 1 << 1,
             files: Files::new(&[&b"report.txt"[..]]).unwrap(),
@@ -186,6 +189,15 @@ fn every_field_parses() {
             .tokens,
         0
     );
+    // `budget.depth` from 0 to 32 (#381).
+    for (v, n) in [("0", 0), ("1", 1), ("32", 32)] {
+        let p = one("budget.depth", v);
+        let e = parse(p.as_bytes()).unwrap().get(b"fetcher").unwrap();
+        assert_eq!(e.budget.depth, n);
+    }
+    for v in ["33", "01", "-1", "", "4294967295"] {
+        assert_eq!(why(&one("budget.depth", v)), Some(Why::BadValue), "{v:?}");
+    }
     let p = one("budget.rate", "4294967295");
     let e = parse(p.as_bytes()).unwrap().get(b"fetcher").unwrap();
     assert_eq!(e.budget.rate, u32::MAX);
@@ -231,9 +243,9 @@ fn every_refusal() {
     assert_eq!(at("policy = 1\npolicy = 1\n"), r(2, Why::RepeatedKey));
     // In a section: the line it happened on.
     let text = format!("{}colour = red\n", one("pages", "1"));
-    assert_eq!(at(&text), r(32, Why::UnknownKey));
+    assert_eq!(at(&text), r(33, Why::UnknownKey));
     let text = format!("{}pages = 1\n", one("pages", "1"));
-    assert_eq!(at(&text), r(32, Why::RepeatedKey));
+    assert_eq!(at(&text), r(33, Why::RepeatedKey));
     assert_eq!(
         why(&format!("{}program = bin/x\n", one("pages", "1"))),
         Some(Why::UnknownKey)
@@ -248,7 +260,7 @@ fn every_refusal() {
     );
     assert_eq!(
         at(&format!("{}x\n", one("pages", "1"))),
-        r(32, Why::BadLine)
+        r(33, Why::BadLine)
     );
     // Every key is required, refused at the agent's line.
     for key in KEYS {
@@ -257,7 +269,7 @@ fn every_refusal() {
             section_text("fetcher", &[]),
             section_text("worker", &[(key, None)]),
         ]);
-        assert_eq!(at(&text), r(32, Why::MissingKey), "{key}");
+        assert_eq!(at(&text), r(33, Why::MissingKey), "{key}");
     }
     // Agents: a valid name, each once, at most MAX_AGENTS.
     for name in ["", "a b", "a.b", &"n".repeat(33)] {
@@ -265,13 +277,13 @@ fn every_refusal() {
         assert_eq!(at(&text), r(2, Why::BadValue), "{name:?}");
     }
     let twice = bundle(&[section_text("fetcher", &[]), section_text("fetcher", &[])]);
-    assert_eq!(at(&twice), r(32, Why::RepeatedKey));
+    assert_eq!(at(&twice), r(33, Why::RepeatedKey));
     let many: Vec<String> = (0..=MAX_AGENTS)
         .map(|i| section_text(&format!("a{i}"), &[]))
         .collect();
     assert_eq!(
         at(&bundle(&many)),
-        r(1 + 30 * MAX_AGENTS + 1, Why::TooLarge)
+        r(1 + 31 * MAX_AGENTS + 1, Why::TooLarge)
     );
     assert!(parse(bundle(&many[..MAX_AGENTS]).as_bytes()).is_ok());
     // Values, at their own line.
@@ -356,6 +368,7 @@ fn held_to_the_compiled_ceilings() {
         ("attempts", "4"),
         ("budget.cpu_ms", "5001"),
         ("budget.data_kb", "65"),
+        ("budget.depth", "6"),
         ("budget.file_kb", "9"),
         ("budget.knowledge", "2"),
         ("budget.messages", "3"),

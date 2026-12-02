@@ -146,6 +146,12 @@
 //! - `redeliver` (agent `outsider`, after the restart): gets `kept` again
 //!   as record 2, acknowledges it, and then nothing more comes; completes
 //!   with `redelivered ok`.
+//! - `relay` (agent `spammer`, #381): one message `relay` (kind 11) to
+//!   `outsider`; completes with `relay sent`.
+//! - `chain` (agent `outsider`, `depth` 1, #381): a message `first` (kind
+//!   10) to `spammer` at depth 1, within its budget; receives `relay`
+//!   (depth 1) as record 3 and acknowledges it; another message is then at
+//!   depth 2, `OVER_LIMIT`; completes with `chain ok`.
 //!
 //! Every other case acknowledges each message as it receives it.
 //! - `lead` (agent `boss`, the `groups` kernel, #134): gives `helper` and
@@ -1453,6 +1459,25 @@ impl Agent {
             return self.fail(b"a message came after the acknowledgement");
         }
         self.complete(b"redelivered ok")
+    }
+
+    /// `chain` (#381): at its `depth` of 1, a message from the root task is
+    /// sent, and one after receiving a message (depth 1) is refused.
+    fn chain(&self) -> u64 {
+        if self.message(b"spammer", 10, b"first") != status::OK {
+            return self.fail(b"a message at the depth budget was refused");
+        }
+        match self.receive_kept_wait(10) {
+            Ok((from, 11, text, 3)) if from == b"spammer" && text == b"relay" => {}
+            _ => return self.fail(b"relay did not come as record 3"),
+        }
+        if self.ack(b"spammer", 3) != status::OK {
+            return self.fail(b"relay was not acknowledged");
+        }
+        if self.message(b"spammer", 10, b"again") != status::OVER_LIMIT {
+            return self.fail(b"a message past the depth budget was not refused");
+        }
+        self.complete(b"chain ok")
     }
 
     fn spam(&self) -> u64 {
@@ -3109,6 +3134,9 @@ fn main(_: u64) -> u64 {
         b"keep" => a.keep(),
         b"unacked" => a.unacked(),
         b"redeliver" => a.redeliver(),
+        b"relay" if a.message(b"outsider", 11, b"relay") == status::OK => a.complete(b"relay sent"),
+        b"relay" => a.fail(b"relay was not sent"),
+        b"chain" => a.chain(),
         b"tools-plain"
             if a.read_file("report.txt").0 == status::NO_ACCESS
                 && a.propose(b"image").0 == status::NO_ACCESS =>

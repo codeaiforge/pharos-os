@@ -23,7 +23,8 @@
 //! `hearer`, `talker`, `outsider`, and `spammer` tasks at once; then
 //! (#380) `spammer` `keep`, `outsider` `unacked` (the kernel replaces the
 //! runtime once it logs `ready to stop`), and after it `outsider`
-//! `redeliver`. Argument
+//! `redeliver`; then (#381) `spammer` `relay` and `outsider` `chain`.
+//! Argument
 //! 11: the `groups` kernel (#134): a `boss` task. Argument 12: the
 //! `deputy` kernel (#138): three `boss` goals, one after the other.
 //! Argument 13: the `knowledge_agents` kernel (#144): a `scribe` task,
@@ -444,6 +445,27 @@ fn main(arg: u64) -> u64 {
             "a message kept across a runtime restart is delivered again until acknowledged",
             again,
         );
+        // The depth budget (#381): `outsider`, at `depth` 1, sends from its
+        // root task, then receives `spammer`'s `relay` and is refused the
+        // next message.
+        let relayed = c
+            .submit(b"spammer", b"relay")
+            .ok()
+            .and_then(|t| c.wait(t, 60))
+            .is_some_and(|(s, r)| s.state == State::Done && r == b"relay sent");
+        let cut = relayed
+            && c.submit(b"outsider", b"chain")
+                .ok()
+                .and_then(|t| c.wait(t, 60))
+                .is_some_and(|(s, r)| {
+                    if r != b"chain ok" {
+                        let mut line = Vec::from(&b"channels kernel result: "[..]);
+                        line.extend_from_slice(&r[..r.len().min(200)]);
+                        let _ = debug_write(CONSOLE, &line);
+                    }
+                    s.state == State::Done && r == b"chain ok"
+                });
+        c.step("a chain past its depth budget is refused", cut);
         let _ = send(REPORT, b"done", 0, 0, 0);
         return c.failed;
     }

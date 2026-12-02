@@ -8,6 +8,10 @@
 //! (#380) `outsider` receives a message from `spammer` without
 //! acknowledging it, and the kernel replaces the runtime under it: the new
 //! runtime delivers it again, with its record number, until acknowledged.
+//! Then (#381) `outsider`, at a `depth` budget of 1, is refused a message
+//! after receiving one from `spammer`; `cargo xtask` checks that every
+//! message record carries its correlation, causation, and depth, and that
+//! the refusal names the chain it cut.
 //! Runs under UEFI (D-009).
 
 #![no_std]
@@ -88,6 +92,7 @@ fn run(t: &mut TestRun) {
     for step in [
         "agents talk only on granted channels, in order, within their budgets",
         "a message kept across a runtime restart is delivered again until acknowledged",
+        "a chain past its depth budget is refused",
     ] {
         let want = alloc::format!("ok {step}");
         t.check(step, passed.iter().any(|l| l == want.as_bytes()));

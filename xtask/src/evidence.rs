@@ -13,6 +13,7 @@ use pharos_image::head::{Head, LEN};
 use pharos_proto::audit::{Kind, Record, action, client, outcome};
 use pharos_proto::infer::RemoteEvent;
 use pharos_proto::permission::{Permission, TEXT};
+use pharos_proto::trace::{Cause, Trace};
 
 use crate::Result;
 
@@ -177,6 +178,18 @@ fn log_record(bytes: &[u8]) -> Option<String> {
                 attrs.push(attr_int("pharos.remote.fallback", f.into()));
             }
         }
+    }
+    // A message's or subtask's chain (#381), and the refusal that cut one:
+    // the runtime's own trace at the end of the detail.
+    let traced = matches!(e.action, action::MESSAGE | action::SUBMIT | action::REFUSE);
+    if let Some((_, t)) = Trace::split(e.detail).filter(|_| traced && r.client == client::RUNTIME) {
+        attrs.push(attr_int("pharos.correlation", t.correlation.into()));
+        match t.cause {
+            Some(Cause::Task(task)) => attrs.push(attr_int("pharos.causation.task", task.into())),
+            Some(Cause::Message(seq)) => attrs.push(attr_int("pharos.causation.sequence", seq)),
+            None => {}
+        }
+        attrs.push(attr_int("pharos.depth", t.depth.into()));
     }
     let body = format!(
         "{} {} {} {}",
@@ -618,6 +631,75 @@ mod tests {
         assert!(json.contains("over \\\"budget\\\""), "escaped");
         assert!(json.contains("pharos.boot_measurement"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn otlp_carries_correlation_causation_and_depth() {
+        let int =
+            |k: &str, v: u64| format!("{{\"key\":\"{k}\",\"value\":{{\"intValue\":\"{v}\"}}}}");
+        let records = [
+            rec(
+                0,
+                action::MESSAGE,
+                Kind::Intent,
+                "talker",
+                None,
+                outcome::NONE,
+                "kind 1 len 3 c4 s#4 d1",
+            ),
+            rec(
+                1,
+                action::MESSAGE,
+                Kind::Intent,
+                "hearer",
+                None,
+                outcome::NONE,
+                "kind 2 len 0 c9 s0 d2",
+            ),
+            rec(
+                2,
+                action::SUBMIT,
+                Kind::Intent,
+                "boss",
+                None,
+                outcome::NONE,
+                "helper 7 c4 d3",
+            ),
+            rec(
+                3,
+                action::REFUSE,
+                Kind::Event,
+                "boss",
+                None,
+                outcome::REFUSED,
+                "over depth c4 s1 d9",
+            ),
+            // From before #381: no trace, no attributes.
+            rec(
+                4,
+                action::MESSAGE,
+                Kind::Intent,
+                "old",
+                None,
+                outcome::NONE,
+                "kind 1 len 3",
+            ),
+        ];
+        let lines: Vec<String> = records.iter().map(|r| log_record(r).unwrap()).collect();
+        assert!(lines[0].contains(&int("pharos.correlation", 4)));
+        assert!(lines[0].contains(&int("pharos.causation.task", 4)));
+        assert!(lines[0].contains(&int("pharos.depth", 1)));
+        assert!(lines[1].contains(&int("pharos.causation.sequence", 0)));
+        assert!(lines[1].contains(&int("pharos.depth", 2)));
+        assert!(lines[2].contains(&int("pharos.correlation", 4)));
+        assert!(
+            !lines[2].contains("pharos.causation"),
+            "a subtask records none"
+        );
+        assert!(lines[2].contains(&int("pharos.depth", 3)));
+        assert!(lines[3].contains(&int("pharos.depth", 9)));
+        assert!(!lines[4].contains("pharos.correlation"));
+        assert!(!lines[4].contains("pharos.depth"));
     }
 
     #[test]

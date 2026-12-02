@@ -154,7 +154,8 @@ use alloc::vec::Vec;
 
 use pharos_programs::approval;
 use pharos_programs::budgets::{self, Bucket, GroupUse, Over, Usage};
-use pharos_programs::channels::{self, Channels, Streams};
+use pharos_programs::chain::{self, Chain};
+use pharos_programs::channels::{self, Channels, Link, Streams};
 use pharos_programs::grants::{self, Grants, Kept};
 use pharos_programs::groups;
 use pharos_programs::tasks::{self, Begin, Files, StoreFailed, Tasks};
@@ -176,6 +177,7 @@ use pharos_proto::net::{self, Request as NetRequest};
 use pharos_proto::permission::Permission;
 use pharos_proto::policy;
 use pharos_proto::store::{self, Request as StoreRequest, Status as StoreStatus};
+use pharos_proto::trace::{self, Trace};
 use pharos_proto::{Info, refusal, status, tool, trust};
 use pharos_user::Limits as SpawnLimits;
 use pharos_user::rights::{GRANT, READ, SEND, STOP, WAIT, WRITE};
@@ -265,6 +267,8 @@ mod refusal {
     /// A guest attempt's operation the bridge does not pass, or a second
     /// `ATTACH` (#303, M6.3 review R-5).
     pub const NOT_PASSED: u32 = 131_072;
+    /// A message or subtask past the attempt's `depth` (#381).
+    pub const OVER_DEPTH: u32 = 262_144;
 }
 /// How often the runtime reads a running agent's CPU time, at most.
 const CPU_CHECK_US: u64 = 100_000;
@@ -378,6 +382,7 @@ const SPEND: Budget = Budget {
     messages: u32::MAX,
     knowledge: u32::MAX,
     rate: u32::MAX,
+    depth: manifest::DEFAULT_DEPTH,
     group: b"spend",
 };
 
@@ -1011,7 +1016,11 @@ const TEST: &[Entry] = &[
         ask_data: Data::None,
         net: &[],
         ask_net: &[],
-        budget: Budget::UNLIMITED,
+        // A chain one message deep (#381): `chain` is refused its second.
+        budget: Budget {
+            depth: 1,
+            ..Budget::UNLIMITED
+        },
         tools: 0,
         files: &[],
         ask_files: &[],
@@ -1022,7 +1031,7 @@ const TEST: &[Entry] = &[
         https: &[],
         guest: false,
         owner: TEST_OWNER,
-        channels: &[],
+        channels: &[b"spammer"],
     },
     Entry {
         name: b"spammer",
@@ -1723,6 +1732,8 @@ struct Slot {
     noted: u32,
     /// What this attempt has used (#116).
     usage: Usage,
+    /// Where it is in its chain of messages and subtasks (#381).
+    chain: Chain,
     /// Its requests over time, and the one held past its rate with its
     /// reply capability (#117).
     bucket: Bucket,
@@ -1940,6 +1951,7 @@ fn policy_entry(c: &'static Entry, p: &policy::Entry<'static>) -> &'static Entry
             messages: b.messages,
             knowledge: b.knowledge,
             rate: b.rate,
+            depth: b.depth,
             group: c.budget.group,
         },
         tools: p.tools,
@@ -2535,6 +2547,12 @@ impl Runtime {
             .is_some_and(|n| send(TRUST, &msg[..n], process, STOP | WAIT, 0).is_ok());
         let now = uptime();
         let mut g = self.grants_of(id, &limits);
+        // The task's chain (#381): set when it was submitted, never by its
+        // agent.
+        let chain = self.tasks.find(id).map_or(Chain::start(id, id, 0), |t| {
+            let t = &self.tasks.list[t];
+            Chain::start(id, t.correlation, t.depth)
+        });
         self.slots[slot] = Some(Slot {
             task: id,
             limits,
@@ -2555,6 +2573,7 @@ impl Runtime {
             refused: 0,
             noted: 0,
             usage: Usage::default(),
+            chain,
             bucket: Bucket::full(limits.entry.budget.rate, now),
             held: None,
             requests: 0,
@@ -3338,21 +3357,36 @@ impl Runtime {
                     b.read_bytes(0, &mut bytes);
                 }
                 let budget = limits.entry.budget;
+                // Its place in the chain, set here (#381): past `depth`,
+                // refused before anything is charged.
+                let t = self.slots[i].as_ref().ok_or(NO_SESSION)?.chain.message();
+                self.within_depth(i, &budget, Some(p), &t)?;
                 self.charge(i, &budget, Some(p), |u, _| u.message(&budget))?;
-                // Kind and length only: the content is never recorded.
+                // Kind, length, and chain only: the content is never
+                // recorded.
                 let mut d = [[0u8; 20]; 2];
                 let [k, l] = &mut d;
+                let mut suffix = [0u8; trace::MAX_SUFFIX];
+                let n = t.write(&mut suffix);
                 let detail = [
                     &b"kind "[..],
                     decimal(u64::from(kind), k),
                     b" len ",
                     decimal(u64::from(len), l),
+                    &suffix[..n],
                 ]
                 .concat();
                 let seq = self.intent(agent, id, action::MESSAGE, Some(p), NAME, &detail)?;
                 // One store commit: the record number is the message's
-                // identity (#380).
-                let sent = self.channels.send(&mut self.store, agent, to, kind, &bytes);
+                // identity (#380); the intent's sequence is the cause of
+                // what its receiver sends next (#381).
+                let link = Link {
+                    trace: t,
+                    sequence: seq,
+                };
+                let sent = self
+                    .channels
+                    .send(&mut self.store, agent, to, kind, link, &bytes);
                 self.outcome(seq, agent, id, action::MESSAGE, sent.is_ok(), &detail);
                 match sent {
                     Ok(_) => Ok(done(out)),
@@ -3407,14 +3441,31 @@ impl Runtime {
                 if let Some(b) = buffer {
                     b.read_bytes(0, &mut input);
                 }
-                let seq = self.intent(agent, id, action::SUBMIT, None, NAME, worker)?;
-                let submitted =
-                    self.tasks
-                        .submit_child(&mut self.store, worker, id, &input, &delegated);
+                // One deeper in the supervisor's chain (#381).
+                let t = self.slots[i].as_ref().ok_or(NO_SESSION)?.chain.subtask();
+                self.within_depth(i, &limits.entry.budget, None, &t)?;
+                let mut suffix = [0u8; trace::MAX_SUFFIX];
+                let n = t.write(&mut suffix);
+                let suffix = &suffix[..n];
+                let seq = self.intent(
+                    agent,
+                    id,
+                    action::SUBMIT,
+                    None,
+                    NAME,
+                    &[worker, suffix].concat(),
+                )?;
+                let submitted = self.tasks.submit_child(
+                    &mut self.store,
+                    worker,
+                    (id, t.depth),
+                    &input,
+                    &delegated,
+                );
                 let mut d = [0u8; 20];
                 let detail = match &submitted {
-                    Ok(t) => [worker, b" ", decimal(u64::from(*t), &mut d)].concat(),
-                    Err(_) => worker.to_vec(),
+                    Ok(task) => [worker, b" ", decimal(u64::from(*task), &mut d), suffix].concat(),
+                    Err(_) => [worker, suffix].concat(),
                 };
                 self.outcome(seq, agent, id, action::SUBMIT, submitted.is_ok(), &detail);
                 let t = submitted.map_err(store_error)?;
@@ -3450,8 +3501,13 @@ impl Runtime {
                     .channels
                     .receive(limits.entry.name)
                     .ok_or(status::NOT_FOUND)?;
-                if let Some(b) = self.slots[i].as_ref().and_then(|s| s.buffer.as_ref()) {
-                    b.write_bytes(0, &m.bytes);
+                if let Some(s) = self.slots[i].as_mut() {
+                    // The receiver's chain follows the message's (#381).
+                    s.chain
+                        .received(m.link.map(|l| l.trace.depth), m.link.map(|l| l.sequence));
+                    if let Some(b) = s.buffer.as_ref() {
+                        b.write_bytes(0, &m.bytes);
+                    }
                 }
                 agents::Message {
                     from: &m.from,
@@ -4187,15 +4243,6 @@ impl Runtime {
     /// Counts a refused request from slot `i`; the first of its `kind` this
     /// attempt is recorded (best effort, as other refusals).
     fn note(&mut self, i: usize, kind: u32, p: Option<Permission>) {
-        let Some(s) = self.slots[i].as_mut() else {
-            return;
-        };
-        s.refused = s.refused.saturating_add(1);
-        if s.noted & kind != 0 {
-            return;
-        }
-        s.noted |= kind;
-        let task = s.task;
         let why: &[u8] = match kind {
             refusal::MALFORMED => b"malformed",
             refusal::NO_GRANT => b"no grant",
@@ -4214,10 +4261,45 @@ impl Runtime {
             refusal::OVER_SUBTASKS => b"over subtasks",
             refusal::OVER_KNOWLEDGE => b"over knowledge",
             refusal::NOT_PASSED => b"not passed",
+            refusal::OVER_DEPTH => b"over depth",
             _ => b"not in group",
         };
+        self.note_as(i, kind, p, why);
+    }
+
+    /// [`Self::note`], recorded with `detail`.
+    fn note_as(&mut self, i: usize, kind: u32, p: Option<Permission>, detail: &[u8]) {
+        let Some(s) = self.slots[i].as_mut() else {
+            return;
+        };
+        s.refused = s.refused.saturating_add(1);
+        if s.noted & kind != 0 {
+            return;
+        }
+        s.noted |= kind;
+        let task = s.task;
         let agent = self.agent_of(task);
-        self.refusal_event(&agent, task, p, why);
+        self.refusal_event(&agent, task, p, detail);
+    }
+
+    /// Checks a message or subtask of slot `i` at `trace` against the
+    /// attempt's `depth` (#381): past it, refused with `OVER_LIMIT` and
+    /// noted as `over depth` with the trace refused.
+    fn within_depth(
+        &mut self,
+        i: usize,
+        budget: &Budget,
+        p: Option<Permission>,
+        t: &Trace,
+    ) -> Result<(), u8> {
+        if chain::within(t, budget).is_ok() {
+            return Ok(());
+        }
+        let mut suffix = [0u8; trace::MAX_SUFFIX];
+        let n = t.write(&mut suffix);
+        let detail = [&b"over depth"[..], &suffix[..n]].concat();
+        self.note_as(i, refusal::OVER_DEPTH, p, &detail);
+        Err(status::OVER_LIMIT)
     }
 
     /// Charges slot `i`'s attempt and its group with `f` (D-022, #116); over
@@ -4251,6 +4333,7 @@ impl Runtime {
             Over::Files => refusal::OVER_FILES,
             Over::Messages => refusal::OVER_MESSAGES,
             Over::Knowledge => refusal::OVER_KNOWLEDGE,
+            Over::Depth => refusal::OVER_DEPTH,
         };
         self.note(i, kind, p);
         Err(status::OVER_LIMIT)

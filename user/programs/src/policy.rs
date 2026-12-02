@@ -287,7 +287,7 @@ mod tests {
         std::format!(
             "policy = 1\nagent = worker\napprove =\nask_data = none\nask_files =\n\
 ask_knowledge =\nask_models =\nask_net =\nattempts = 3\nbudget.cpu_ms = 4294967295\n\
-budget.data_kb = 4294967295\nbudget.file_kb = 4294967295\nbudget.knowledge = 4294967295\n\
+budget.data_kb = 4294967295\nbudget.depth = 32\nbudget.file_kb = 4294967295\nbudget.knowledge = 4294967295\n\
 budget.messages = 4294967295\nbudget.net_bytes = 4294967295\nbudget.net_sends = 4294967295\n\
 budget.rate = 4294967295\nbudget.tokens = 4294967295\nchannels =\ndata = none\nfiles =\n\
 https =\nknowledge_read =\nknowledge_write =\nmodels = 2\nnet =\npages = {pages}\n\

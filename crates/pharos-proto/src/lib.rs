@@ -35,6 +35,7 @@ pub mod service;
 pub mod store;
 pub mod tls;
 pub mod tool;
+pub mod trace;
 pub mod trust;
 pub mod vault;
 

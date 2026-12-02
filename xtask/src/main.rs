@@ -3886,7 +3886,7 @@ fn policy_body(worker_pages: u32, tokens: u32, spare_pages: u32) -> String {
         format!(
             "agent = {name}\napprove =\nask_data = none\nask_files =\nask_knowledge =\n\
              ask_models =\nask_net =\nattempts = 3\nbudget.cpu_ms = 4294967295\n\
-             budget.data_kb = 1000\nbudget.file_kb = 1000\n\
+             budget.data_kb = 1000\nbudget.depth = 32\nbudget.file_kb = 1000\n\
              budget.knowledge = 1000\nbudget.messages = 1000\n\
              budget.net_bytes = 1000\nbudget.net_sends = 1000\n\
              budget.rate = 4294967295\nbudget.tokens = {tokens}\nchannels =\ndata = none\n\
@@ -3962,7 +3962,7 @@ const POLICY_SCRIPT: &[console::Step] = &[
     ),
     (">serial: policy: staged 3", "policy\n"),
     (
-        ">ask #1: load policy version 3 (sha256 4f0ab411), now compiled; 0 widen, 14 narrow, 1 approver",
+        ">ask #1: load policy version 3 (sha256 69f4825b), now compiled; 0 widen, 14 narrow, 1 approver",
         "policy\n",
     ),
     // The kernel stages bundle 8 once the runtime refused this `policy`.
@@ -3970,11 +3970,11 @@ const POLICY_SCRIPT: &[console::Step] = &[
     (">serial: policy: staged 8", "show 1\n"),
     // A yes before the last page is refused.
     (">#1: page 1 of 3; more 1", "more 1\n"),
-    (">#1: page 2 of 3; more 1", "yes 1 73e967a2\n"),
+    (">#1: page 2 of 3; more 1", "yes 1 7f73eb55\n"),
     (">ask #1: read it to its last page first", "more 1\n"),
     (
-        ">#1: 653 bytes, sha256 73e967a2; yes 1 73e967a2 / no 1",
-        "yes 1 73e967a2\n",
+        ">#1: 653 bytes, sha256 7f73eb55; yes 1 7f73eb55 / no 1",
+        "yes 1 7f73eb55\n",
     ),
     (
         ">policy: version 3 applied; from each agent's next attempt",
@@ -3987,30 +3987,30 @@ const POLICY_SCRIPT: &[console::Step] = &[
     (">\npolicy: refused version 2: not newer than 3", ""),
     (">serial: policy: staged 5", "policy\n"),
     (
-        ">ask #2: load policy version 4 (sha256 a3448557), now version 3; 1 widen, 0 narrow, 1 approver",
+        ">ask #2: load policy version 4 (sha256 2a93ef11), now version 3; 1 widen, 0 narrow, 1 approver",
         "",
     ),
     (
-        ">#2: 87 bytes, sha256 8142087c; yes 2 8142087c / no 2",
+        ">#2: 87 bytes, sha256 938c9b38; yes 2 938c9b38 / no 2",
         "no 2\n",
     ),
     (">\npolicy: version 4 not applied; no", "policy\n"),
     (
-        ">ask #3: load policy version 4 (sha256 a3448557), now version 3; 1 widen, 0 narrow, 1 approver",
+        ">ask #3: load policy version 4 (sha256 2a93ef11), now version 3; 1 widen, 0 narrow, 1 approver",
         "",
     ),
     (">\npolicy: version 4 not applied; no answer", "policy\n"),
     (
-        ">ask #4: load policy version 4 (sha256 a3448557), now version 3; 1 widen, 0 narrow, 1 approver",
+        ">ask #4: load policy version 4 (sha256 2a93ef11), now version 3; 1 widen, 0 narrow, 1 approver",
         "",
     ),
     (
-        ">#4: 87 bytes, sha256 8142087c; yes 4 8142087c / no 4",
+        ">#4: 87 bytes, sha256 938c9b38; yes 4 938c9b38 / no 4",
         "show 4\n",
     ),
     (
-        ">#4: 87 bytes, sha256 8142087c; yes 4 8142087c / no 4",
-        "yes 4 8142087c\n",
+        ">#4: 87 bytes, sha256 938c9b38; yes 4 938c9b38 / no 4",
+        "yes 4 938c9b38\n",
     ),
     (
         ">policy: version 4 applied; from each agent's next attempt",
@@ -4037,13 +4037,13 @@ fn policy_audit(image: &Path) -> Result<()> {
     for want in [
         "refused: bad signature",
         "refused version 3: worker pages over its ceiling",
-        "offered 3 4f0ab411",
-        "applied 3 4f0ab411",
+        "offered 3 69f4825b",
+        "applied 3 69f4825b",
         "owner admin policy 3",
         "refused version 2: not newer than 3",
         "refused 4 no",
         "refused 4 no answer",
-        "applied 4 a3448557",
+        "applied 4 2a93ef11",
         "compiled SHA-256 does not match",
         "refused version 3: not newer than 4",
     ] {
@@ -4061,17 +4061,17 @@ fn policy_audit(image: &Path) -> Result<()> {
     in_order(
         &lines,
         &[
-            "outcome 1 ask #1 offered 3 4f0ab411",
+            "outcome 1 ask #1 offered 3 69f4825b",
             "trust outcome 1 ask #1 ",
-            "outcome 1 ask #1 applied 3 4f0ab411",
-            "outcome 1 ask #2 offered 4 a3448557",
+            "outcome 1 ask #1 applied 3 69f4825b",
+            "outcome 1 ask #2 offered 4 2a93ef11",
             "trust outcome 1 ask #2 policy",
             "outcome 2 ask #2 refused 4 no",
-            "outcome 1 ask #3 offered 4 a3448557",
+            "outcome 1 ask #3 offered 4 2a93ef11",
             "outcome 2 ask #3 refused 4 no answer",
-            "outcome 1 ask #4 offered 4 a3448557",
+            "outcome 1 ask #4 offered 4 2a93ef11",
             "trust outcome 1 ask #4 ",
-            "outcome 1 ask #4 applied 4 a3448557",
+            "outcome 1 ask #4 applied 4 2a93ef11",
         ],
     )?;
     // The next attempt after the fallback runs under the compiled table;
@@ -5930,6 +5930,72 @@ fn injection_audit(image: &Path) -> Result<()> {
 /// once; the revocation recorded. The message kept across the runtime's
 /// restart (#380) recorded once, as it was sent, and its acknowledgement
 /// not at all; its channel's `ack` file holds the count acknowledged.
+/// Correlation, causation, and depth in the `channels` kernel's trail
+/// (#381): every message intent ends in its trace, each from a root task
+/// that had received nothing (its own chain, caused by itself, depth 1);
+/// `outsider`'s `chain` (task 9, `depth` 1) sends at depth 1 and is
+/// refused depth 2, the refusal naming the cause, `spammer`'s `relay`
+/// (task 8) intent.
+fn channels_depth_audit(lines: &[String]) -> Result<()> {
+    use pharos_proto::trace::{Cause, Trace};
+    let mut intents = 0;
+    for l in lines.iter().filter(|l| l.contains(" Intent message ")) {
+        let task = l
+            .split(" task ")
+            .nth(1)
+            .and_then(|t| t.split('/').next())
+            .and_then(|t| t.parse::<u32>().ok());
+        let want = task.map(|t| Trace {
+            correlation: t,
+            cause: Some(Cause::Task(t)),
+            depth: 1,
+        });
+        match (Trace::split(l.as_bytes()), want) {
+            (Some((_, got)), Some(want)) if got == want => intents += 1,
+            _ => return Err(format!("a message record without its trace: {l:?}")),
+        }
+    }
+    if intents < 10 {
+        return Err(format!("{intents} message intents, expected at least 10"));
+    }
+    let relay = "client 3 Intent message spammer task 8/1 channel outsider agents outcome 0 \
+                 kind 11 len 5 c8 s#8 d1";
+    let seq = match lines
+        .iter()
+        .filter(|l| l.contains(relay))
+        .collect::<Vec<_>>()[..]
+    {
+        [l] => l
+            .split(' ')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('#'),
+        _ => return Err(format!("expected one record like {relay:?}")),
+    };
+    for (want, n) in [
+        (
+            "client 3 Intent message outsider task 9/1 channel spammer agents outcome 0 \
+             kind 10 len 5 c9 s#9 d1"
+                .to_owned(),
+            1,
+        ),
+        (
+            format!(
+                "client 3 Event refuse outsider task 9/1 channel spammer  outcome 2 \
+                 over depth c9 s{seq} d2"
+            ),
+            1,
+        ),
+        ("over depth".to_owned(), 1),
+    ] {
+        let found = lines.iter().filter(|l| l.contains(want.as_str())).count();
+        if found != n {
+            return Err(format!("{found} records like {want:?}, expected {n}"));
+        }
+    }
+    Ok(())
+}
+
 fn channels_audit(image: &Path) -> Result<()> {
     let streams = store_image::audit(image)?;
     let [(_, lines)] = streams.as_slice() else {
@@ -5994,18 +6060,19 @@ fn channels_audit(image: &Path) -> Result<()> {
         }
     }
     // Acknowledgements write no audit record (#380): every message record
-    // is talker's or spammer's sending, never outsider's or hearer's.
-    let receivers = lines
-        .iter()
-        .filter(|l| l.contains(" message outsider ") || l.contains(" message hearer "))
-        .count();
-    if receivers != 0 {
-        return Err(format!("{receivers} message records by a receiver"));
-    }
-    let ack = store_image::read(image, b"agents/ch/spammer/outsider/ack")?;
-    if ack.as_deref() != Some(&b"PACK\x01\x03\0\0\0\0\0\0\0"[..]) {
+    // is a sending, never hearer's, and outsider's only its one `first`
+    // (#381), an intent and its outcome.
+    let receivers = count(" message hearer ") + count(" message outsider ");
+    if receivers != 2 {
         return Err(format!(
-            "spammer's channel to outsider acknowledged {ack:?}, expected 3"
+            "{receivers} message records by a receiver, expected outsider's 2"
+        ));
+    }
+    channels_depth_audit(lines)?;
+    let ack = store_image::read(image, b"agents/ch/spammer/outsider/ack")?;
+    if ack.as_deref() != Some(&b"PACK\x01\x04\0\0\0\0\0\0\0"[..]) {
+        return Err(format!(
+            "spammer's channel to outsider acknowledged {ack:?}, expected 4"
         ));
     }
     let outcomes = lines

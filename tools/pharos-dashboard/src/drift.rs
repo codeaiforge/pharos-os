@@ -272,7 +272,7 @@ mod tests {
         format!(
             "policy = 1\nagent = worker\napprove =\nask_data = none\nask_files =\nask_knowledge =\n\
              ask_models =\nask_net =\nattempts = 3\nbudget.cpu_ms = 4294967295\n\
-             budget.data_kb = 4294967295\nbudget.file_kb = 4294967295\n\
+             budget.data_kb = 4294967295\nbudget.depth = 32\nbudget.file_kb = 4294967295\n\
              budget.knowledge = 4294967295\nbudget.messages = 4294967295\n\
              budget.net_bytes = 4294967295\nbudget.net_sends = 4294967295\n\
              budget.rate = 4294967295\nbudget.tokens = 1000\nchannels =\ndata = {data}\n\

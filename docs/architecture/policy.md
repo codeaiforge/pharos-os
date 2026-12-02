@@ -35,7 +35,7 @@ The runtime does the checks because it holds the compiled tables, the ceilings; 
 - **Body:** text, at most 64 KiB (16 slots of 4 KiB), the first line `policy = 1`. Then one section per agent, each starting `agent = <name>`, in the manifest's syntax (`key = value`, `#` comments, blank lines ignored).
 - **Keys:** every manifest v1 key except `name` (the section's) and `program`, which must equal the compiled entry's, so it is not written; and the keys a manifest cannot have:
   - `ask_models`, `ask_data`, `ask_net`, `ask_files`, `ask_knowledge`, typed as the corresponding v1 keys;
-  - `budget.cpu_ms`, `budget.tokens`, `budget.net_sends`, `budget.net_bytes`, `budget.data_kb`, `budget.file_kb`, `budget.messages`, `budget.knowledge`, `budget.rate`;
+  - `budget.cpu_ms`, `budget.tokens`, `budget.net_sends`, `budget.net_bytes`, `budget.data_kb`, `budget.file_kb`, `budget.messages`, `budget.knowledge`, `budget.rate`, and since #381 `budget.depth` (0 to 32, [resources.md](resources.md); a bundle from before #381 lacks it and is refused, `missing key`);
   - `approve`, as in v1, a mark per route.
   Every key is required in each section, so a section is a whole entry and the diff compares like with like. `owner`, `guest`, and `budget.group` are not keys: they stay the compiled entry's (an owner is D-038's record, and a group is code).
 - **Agents:** the bundle lists exactly the agents that may run. Each must have a compiled entry; one with none is refused. An agent with a compiled entry but no section does not run under this policy (a narrowing, shown in the diff as `- <name>`).
