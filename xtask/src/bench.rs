@@ -261,7 +261,9 @@ pub struct Metric {
     /// D-042's ceiling (a floor for [`Worse::Lower`]); `None`: measured and
     /// stated, no ceiling.
     pub limit: Option<f64>,
-    /// How far past this CPU model's baseline fails, in percent.
+    /// How far past this CPU model's baseline fails, in percent of it;
+    /// for a metric in `%`, which may be zero or negative, in percentage
+    /// points instead.
     pub threshold: u32,
     /// What D-042 asks, for the printout.
     pub budget: &'static str,
@@ -580,7 +582,7 @@ pub const BUDGET: &[Metric] = &[
 
 /// The benchmarks `bench` runs with no name: those that need only KVM
 /// (the weekly `kvm` cell's).
-pub const DEFAULT: &[&str] = &["ipc"];
+pub const DEFAULT: &[&str] = &["ipc", "tenants", "durable", "boot", "remote"];
 
 /// The benchmarks `name` selects (`None`: [`DEFAULT`]), or why not.
 pub fn select(name: Option<&str>) -> Result<Vec<&'static str>> {
@@ -618,8 +620,8 @@ pub struct Baseline {
 /// Parses [`BASELINE_FILE`]: `<metric> <value> <cpu model>` per line, the
 /// CPU model as `/proc/cpuinfo`'s `model name` gives it; `#` starts a
 /// comment line. A metric not in [`BUDGET`], a planned one, a value that is
-/// not a positive number, or a second value for one metric and model is
-/// refused, with its line number.
+/// not a number (negative only for a metric in `%`), or a second value for
+/// one metric and model is refused, with its line number.
 pub fn parse_baselines(text: &str) -> Result<Vec<Baseline>> {
     let mut out: Vec<Baseline> = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -641,8 +643,8 @@ pub fn parse_baselines(text: &str) -> Result<Vec<Baseline>> {
         let value: f64 = value
             .parse()
             .ok()
-            .filter(|v: &f64| v.is_finite() && *v > 0.0)
-            .ok_or_else(|| at(format!("'{value}' is not a positive number")))?;
+            .filter(|v: &f64| v.is_finite() && (*v >= 0.0 || metric.unit == "%"))
+            .ok_or_else(|| at(format!("'{value}' is not a number of {}", metric.unit)))?;
         if cpu.is_empty() {
             return Err(at("no CPU model after the value".to_owned()));
         }
@@ -711,10 +713,14 @@ pub fn judge(metric: &Metric, value: f64, baseline: Option<f64>) -> Verdict {
     let Some(baseline) = baseline else {
         return Verdict::NoBaseline;
     };
-    let t = f64::from(metric.threshold) / 100.0;
-    let bound = match metric.worse {
-        Worse::Higher => baseline * (1.0 + t),
-        Worse::Lower => baseline * (1.0 - t),
+    // A metric in `%` (the broker's overhead) sits near zero, either side,
+    // so its threshold is in percentage points, not a share of it.
+    let t = f64::from(metric.threshold);
+    let bound = match (metric.unit == "%", metric.worse) {
+        (true, Worse::Higher) => baseline + t,
+        (true, Worse::Lower) => baseline - t,
+        (false, Worse::Higher) => baseline * (1.0 + t / 100.0),
+        (false, Worse::Lower) => baseline * (1.0 - t / 100.0),
     };
     if past(value, bound) {
         Verdict::Regressed { baseline, bound }
@@ -947,7 +953,12 @@ mod tests {
 
     #[test]
     fn selects_a_benchmark_or_says_why_not() {
-        assert_eq!(select(None), Ok(vec!["ipc"]));
+        // No name: every benchmark that needs only KVM (the weekly `kvm`
+        // cell's); `infer` and `broker` need the model file.
+        assert_eq!(
+            select(None),
+            Ok(vec!["ipc", "tenants", "durable", "boot", "remote"])
+        );
         assert_eq!(select(Some("ipc")), Ok(vec!["ipc"]));
         assert_eq!(select(Some("infer")), Ok(vec!["infer"]));
         assert_eq!(select(Some("tenants")), Ok(vec!["tenants"]));
@@ -1032,13 +1043,20 @@ mod tests {
             ]
         );
         assert_eq!(parse_baselines("# only comments\n"), Ok(Vec::new()));
+        // A count may be 0 (no agent failed by BUSY), and only a metric in
+        // `%` may be negative (the broker faster than direct, within noise).
+        let signed = parse_baselines(&format!(
+            "agents_busy 0 {CPU}\nbroker_first_token_overhead -0.2 {CPU}\n"
+        ))
+        .unwrap();
+        assert_eq!((signed[0].value, signed[1].value), (0.0, -0.2));
         // The committed file parses.
         parse_baselines(include_str!("../bench-baseline.txt")).unwrap();
         for bad in [
             format!("nope 1 {CPU}"),
             format!("ipc_round_trip x {CPU}"),
-            format!("ipc_round_trip 0 {CPU}"),
             format!("ipc_round_trip -5 {CPU}"),
+            format!("agents_busy -1 {CPU}"),
             format!("ipc_round_trip NaN {CPU}"),
             "ipc_round_trip 1888".to_owned(),
             format!("ipc_round_trip 1888 {CPU}\nipc_round_trip 1900 {CPU}"),
@@ -1080,6 +1098,22 @@ mod tests {
         assert!(!judge(rate, 12.6, Some(13.9)).fails());
         assert!(judge(rate, 12.4, Some(13.9)).fails());
         assert_eq!(judge(rate, 4.9, None), Verdict::OverLimit(5.0));
+        // A metric in `%` regresses by percentage points, not a share: a
+        // baseline of -0.2 % with 10 points fails past 9.8 %, and the 5 %
+        // ceiling still fails first.
+        let overhead = row("broker_first_token_overhead");
+        assert_eq!(
+            judge(overhead, 3.0, Some(-0.2)),
+            Verdict::Within {
+                baseline: -0.2,
+                bound: 9.8
+            }
+        );
+        assert_eq!(judge(overhead, 5.1, Some(-0.2)), Verdict::OverLimit(5.0));
+        // A count with a 0 baseline and threshold fails at the first one.
+        let busy = row("agents_busy");
+        assert!(!judge(busy, 0.0, Some(0.0)).fails());
+        assert!(judge(busy, 1.0, Some(0.0)).fails());
         // A row with no ceiling only regresses.
         let boot = row("boot_system_ready");
         assert_eq!(judge(boot, 1e9, None), Verdict::NoBaseline);

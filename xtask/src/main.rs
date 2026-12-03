@@ -8262,10 +8262,10 @@ mod tests {
                 check,
             })
         };
-        assert_eq!(parse(args(&["bench"])), bench(&["ipc"], None, false));
+        assert_eq!(parse(args(&["bench"])), bench(bench::DEFAULT, None, false));
         assert_eq!(
             parse(args(&["bench", "--check"])),
-            bench(&["ipc"], None, true)
+            bench(bench::DEFAULT, None, true)
         );
         assert_eq!(
             parse(args(&["bench", "ipc", "--check", "--runs", "15"])),

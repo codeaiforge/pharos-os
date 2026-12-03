@@ -47,7 +47,9 @@ jobs:
       CARGO_INCREMENTAL: "0"
     # A repeat share boots each of its kernels 3 times; the soak runs 60
     # minutes and its limit past them (SOAK_SLACK).
-    timeout-minutes: ${{ matrix.pass == 'soak' && 75 || matrix.pass == 'repeat' && 60 || 30 }}
+    # The kvm cell's first share also runs the benchmarks (below), so it
+    # gets longer.
+    timeout-minutes: ${{ matrix.pass == 'soak' && 75 || matrix.pass == 'repeat' && 60 || (matrix.cell == 'kvm' && matrix.pass == 'once' && matrix.shard == 1) && 120 || 30 }}
     # The steps up to the test step are ci.yml's QEMU job's; keep them in step.
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -155,11 +157,13 @@ jobs:
       - name: Boot check and test kernels in the cell
         run: ${{ matrix.pass == 'soak' && 'cargo xtask soak --minutes 60' || matrix.pass == 's1' && 'cargo xtask s1' || format('cargo xtask matrix {0} --shard {1}/4 {2}', matrix.cell, matrix.shard, matrix.pass == 'repeat' && '--repeat 3' || '') }}
 
-      # D-042's budget (#384, tenants.md): the benchmarks that need only KVM,
+      # D-042's budget (#384, #387, tenants.md): the benchmarks that need only
+      # KVM (ipc, tenants, durable, boot, remote; about 30 minutes),
       # 15 boots each, against this runner CPU model's committed baseline in
       # xtask/bench-baseline.txt (a model with none prints and passes; a
       # ceiling breach always fails). CI never writes the baseline. It runs
       # even if the cell's kernels failed, so a run still gives its numbers.
       - name: Benchmarks against the baseline
         if: ${{ !cancelled() && matrix.cell == 'kvm' && matrix.pass == 'once' && matrix.shard == 1 }}
+        timeout-minutes: 90
         run: cargo xtask bench --check --runs 15

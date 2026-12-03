@@ -10,8 +10,18 @@
 # this file. Metrics, units, thresholds, and ceilings: `BUDGET` in
 # xtask/src/bench.rs.
 
-# The reference host (D-044), measured 2026-12-02 at 87dff05 plus #384's
-# change by the maintainer's assistant: `cargo xtask bench ipc`, 5 runs,
-# median 1846 ns (min 1812, max 1940). Five runs, not 15: replace it with a
-# median of 15 or more before relying on it.
-ipc_round_trip 1846 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
+# The reference host (D-044), measured 2026-12-03 at 08de6ce plus this
+# change by the maintainer's assistant, the host otherwise idle: each
+# `cargo xtask bench <name> --runs 15` under KVM, the median of 15 boots
+# (stop_all_kvm and agents_busy: the worst of 15, as `bench tenants`
+# reports them; broker_first_token_overhead with PHAROS_MODEL set to
+# qwen2.5-0.5b-instruct-q8_0.gguf). remote_request is over its 100 ms
+# ceiling (#389): its line tracks regressions until that is fixed.
+ipc_round_trip 1849 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
+agents_busy 0 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
+tenant_memory 188 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
+stop_all_kvm 20.3 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
+durable_message 5.3 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
+boot_system_ready 2293.7 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
+remote_request 113.1 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
+broker_first_token_overhead -0.1 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
