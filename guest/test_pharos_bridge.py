@@ -7,6 +7,7 @@ import struct
 import sys
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pharos_bridge as pb  # noqa: E402
@@ -211,6 +212,76 @@ class ChatModel(unittest.TestCase):
         m = pb.PharosChatModel(bridge=g, model=2, max_new=20)
         self.assertEqual(m.invoke([HumanMessage("hi")]).content, "hello")
         self.assertEqual(g.prompts, [(2, "human: hi\nai: ", 20)])
+
+
+class Clock:
+    """A stand-in for `time.monotonic` and `time.sleep`: sleeping moves it."""
+
+    def __init__(self):
+        self.now, self.slept = 100.0, []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.now += s
+
+
+class ApprovalWait(unittest.TestCase):
+    """#392: a request answered PENDING (agents::PENDING) is repeated, its
+    bytes unchanged, until the runtime answers otherwise or the deadline
+    passes."""
+
+    def setUp(self):
+        self.clock = Clock()
+        patcher = mock.patch.multiple(pb.time, monotonic=self.clock.monotonic, sleep=self.clock.sleep)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake(self, answers):
+        f = Fake(b"", answers)
+        self.addCleanup(f.pharos.close)
+        self.addCleanup(f.guest.close)
+        return f
+
+    def test_pending_then_approved_repeats_the_same_bytes(self):
+        answered = struct.pack("<BBHBIBB", 0, 0, 200, 4, 2, 0, 1)
+        pending = reply(bytes([pb.PENDING_STATUS]))
+        f = self.fake([pending, pending, reply(answered, b"text{}")])
+        a = f.bridge.request("approved", "/items", b'{"a":1}', pause=0.25)
+        self.assertEqual((a.http, a.body), (200, b"{}"))
+        reqs = f.requests()
+        self.assertEqual(len(reqs), 3)
+        self.assertEqual(reqs, [reqs[0]] * 3)
+        self.assertEqual(reqs[0][1], b'/items{"a":1}')
+        self.assertEqual(self.clock.slept, [0.25, 0.25])
+
+    def test_pending_to_the_deadline_raises_unsent(self):
+        pending = reply(bytes([pb.PENDING_STATUS]))
+        f = self.fake([pending] * 4)
+        with self.assertRaisesRegex(pb.PharosError, "no answer to the approval in 1.0 s") as e:
+            f.bridge.request("approved", "/items", b"x", deadline=1.0, pause=0.4)
+        self.assertEqual((e.exception.status, e.exception.sent), (pb.PENDING_STATUS, False))
+        reqs = f.requests()
+        self.assertEqual(reqs, [reqs[0]] * 4)
+        # Never past the deadline: the last pause is what was left.
+        self.assertEqual([round(s, 6) for s in self.clock.slept], [0.4, 0.4, 0.2])
+
+    def test_refused_stops_at_once(self):
+        f = self.fake([reply(bytes([pb.PENDING_STATUS])), reply(bytes([pb.APPROVAL_REFUSED]))])
+        with self.assertRaises(pb.PharosError) as e:
+            f.bridge.request("approved", "/items")
+        self.assertEqual(e.exception.status, pb.APPROVAL_REFUSED)
+        self.assertEqual(len(f.requests()), 2)
+        self.assertEqual(self.clock.slept, [0.5])
+
+    def test_the_default_deadline_outlasts_the_runtimes_longest_approval(self):
+        # pharos_programs::approval::timeout_us: two approvers, 600 s.
+        self.assertGreater(pb.APPROVAL_WAIT, 600)
+        guest, pharos = socket.socketpair()
+        with guest, pharos, self.assertRaises(ValueError):
+            pb.Bridge(fd=guest.fileno()).request("approved", "/items", pause=0)
 
 
 class Refusals(unittest.TestCase):

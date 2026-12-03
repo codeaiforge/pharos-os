@@ -6,7 +6,9 @@ call into one agents v1 request in a REQUEST frame, waiting for the REPLY.
 Everything the guest does is checked by the Pharos runtime as the guest
 agent's own request: grants, budgets, approvals, and records apply as for
 any agent. The guest holds no credential; `request` names a gateway route,
-and the gateway adds the route's secret outside the guest.
+and the gateway adds the route's secret outside the guest. On a route
+marked for approval, `request` repeats the identical request while the
+runtime answers PENDING, to its deadline (#392).
 
 Frames: b"PB", version 1, kind (1 HELLO, 2 REQUEST, 3 REPLY, 4 ERROR), the
 payload's length (u32, little-endian), then the payload. A REQUEST's and a
@@ -27,6 +29,7 @@ import json
 import os
 import select
 import struct
+import time
 
 PORT = "/dev/virtio-ports/org.pharos.bridge"
 
@@ -45,6 +48,18 @@ INFO = 0xF0
 # inference session).
 OK, BAD_REQUEST, NO_ACCESS = 0, 1, 3
 NO_SESSION = 32
+# A request held for a person's approval (#326, approval.md): PENDING while
+# it waits, the same request repeated; REFUSED for a no, no answer in the
+# approval's time, or `trust` unreachable (agents::PENDING and REFUSED).
+PENDING_STATUS, APPROVAL_REFUSED = 34, 35
+# How long `request` repeats a PENDING request by default, in seconds: past
+# the runtime's longest approval wait, two approvers' 600 s
+# (pharos_programs::approval::timeout_us; one approver's is 60 s), so the
+# runtime's own answer, REFUSED at its deadline, comes first.
+APPROVAL_WAIT = 620
+# The pause between repeats, in seconds, as a Tier 1 agent's (testagent:
+# 200 ms); each repeat is one call through the bridge.
+APPROVAL_PAUSE = 0.5
 # Inference limits (pharos_proto::infer): the longest prompt, the most new
 # tokens, and the most text one NEXT returns.
 MAX_PROMPT = 64 << 10
@@ -194,17 +209,35 @@ class Bridge:
     def checkpoint(self, data):
         self.call(bytes([VERSION, CHECKPOINT]) + struct.pack("<I", len(data)), data)
 
-    def request(self, route, path, body=b""):
-        """An HTTPS request on gateway route `route` (needs `https <route>`)."""
+    def request(self, route, path, body=b"", deadline=APPROVAL_WAIT, pause=APPROVAL_PAUSE):
+        """An HTTPS request on gateway route `route` (needs `https <route>`).
+
+        On a route marked for approval (#326) the runtime answers PENDING
+        until a person approves these very bytes on `trust`: the same
+        request is sent again every `pause` seconds, its bytes unchanged
+        so the approved digest matches, until another answer comes or
+        `deadline` seconds pass, which raises PENDING_STATUS, not sent
+        (#392). A refusal (APPROVAL_REFUSED) raises at once."""
+        if deadline < 0 or not pause > 0:
+            raise ValueError("deadline must be 0 or more, and pause more than 0")
         path = path.encode() if isinstance(path, str) else path
         body = body.encode() if isinstance(body, str) else body
         name = _name(route)
         msg = bytes([VERSION, HTTPS]) + name + struct.pack("<HI", len(path), len(body))
-        try:
-            reply, data = self.call(msg, path + body)
-        except PharosError as e:
-            e.sent = len(e.reply) == 11 and e.reply[10] == 1
-            raise
+        end = time.monotonic() + deadline
+        while True:
+            try:
+                reply, data = self.call(msg, path + body)
+                break
+            except PharosError as e:
+                if e.status == PENDING_STATUS:
+                    left = end - time.monotonic()
+                    if left > 0:
+                        time.sleep(min(pause, left))
+                        continue
+                    e = PharosError(e.status, f"no answer to the approval in {deadline} s", e.reply)
+                e.sent = len(e.reply) == 11 and e.reply[10] == 1
+                raise e from None
         if len(reply) != 11:
             raise PharosError(None, "a bad gateway reply")
         _, _, http, type_len, answer_len, stripped, _ = struct.unpack("<BBHBIBB", reply)
