@@ -1,7 +1,9 @@
 """The guest's agent (#299, #300, bridge.md): an unmodified LangGraph graph
 that uses Pharos through two tools, `pharos_log` and `pharos_https`, and
-never sees a socket, a header, or a secret. The model is scripted (fixed
-answers that call the tools) until the model broker (M6.9).
+never sees a socket, a header, or a secret. The `agent` case's model is
+scripted (fixed answers that call the tools); the `model` case's is
+`PharosChatModel`, which calls the runtime's INFER through the bridge
+(#391), on the test model the bridge kernel grants (model 2).
 
 It prints what it checks to the guest's serial console, which the host
 keeps as a file. First what the guest can reach: Python, LangGraph, the
@@ -23,7 +25,12 @@ case its task's input names:
   the test kernel then kills the runtime, and the guest's next request,
   through the capability the killed runtime minted, must be refused. On
   its second attempt, its checkpoint is back and the buffer between its
-  input and the checkpoint is zero.
+  input and the checkpoint is zero;
+- `model` (#391): a model not granted refused; NEXT and CANCEL_INFER with
+  no session refused while the attempt goes on; a session cancelled after
+  its first NEXT; then a LangGraph graph whose chat model is
+  `PharosChatModel`, answering through the runtime and the inference
+  service.
 """
 
 import time
@@ -40,7 +47,7 @@ from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
 import pharos_bridge as pb
-from pharos_bridge import Bridge, PharosError
+from pharos_bridge import Bridge, PharosChatModel, PharosError
 
 
 def say(*words):
@@ -120,6 +127,52 @@ def agent(task):
     bridge.checkpoint(b"graph done")
     say("checkpointed")
     return out["messages"][-1].content
+
+
+# The test model (manifest model 2) has a 64-token context: a short prompt
+# and 20 new tokens fit it.
+MODEL, MAX_NEW = 2, 20
+chat = PharosChatModel(bridge=bridge, model=MODEL, max_new=MAX_NEW).bind_tools([pharos_log])
+
+
+def chat_node(state: MessagesState):
+    return {"messages": [chat.invoke(state["messages"])]}
+
+
+m = StateGraph(MessagesState)
+m.add_node("model", chat_node)
+m.add_node("tools", ToolNode([pharos_log]))
+m.add_edge(START, "model")
+m.add_conditional_edges("model", tools_condition)
+m.add_edge("tools", "model")
+model_graph = m.compile()
+
+
+def model_case(task):
+    got = {
+        "a model not granted": status(bridge.infer, 3, "hello", MAX_NEW),
+        "next with no session": status(bridge.next),
+        "cancel with no session": status(bridge.cancel_infer),
+    }
+    want = {
+        "a model not granted": pb.NO_ACCESS,
+        "next with no session": pb.NO_SESSION,
+        "cancel with no session": pb.NO_SESSION,
+    }
+    for what in want:
+        say(f"model: refused {what}: status {got[what]}")
+    # A session cancelled after its first text.
+    bridge.infer(MODEL, "hello hello", MAX_NEW)
+    stop, _ = bridge.next()
+    bridge.cancel_infer()
+    cancelled = status(bridge.next)
+    say(f"model: first stop {stop}, then cancelled: next status {cancelled}")
+    out = model_graph.invoke({"messages": [HumanMessage("hello hello")]})
+    answer = out["messages"][-1]
+    say(f"model: the chat model answered {len(answer.content)} characters through pharos")
+    if got != want or stop != 0 or cancelled != pb.NO_SESSION or not isinstance(answer, AIMessage):
+        return None
+    return "model ok"
 
 
 def status(f, *args):
@@ -230,7 +283,13 @@ while True:
             bridge.log("holding")
             say("case hold: holding attempt 1")
             continue
-        result = {"agent": agent, "refusals": refusals, "again": lambda t: "again ok", "hold": lambda t: "held ok"}.get(case, lambda t: None)(task)
+        result = {
+            "agent": agent,
+            "refusals": refusals,
+            "model": model_case,
+            "again": lambda t: "again ok",
+            "hold": lambda t: "held ok",
+        }.get(case, lambda t: None)(task)
         if result is None:
             bridge.fail(f"case {case} failed")
             say(f"case {case}: failed")

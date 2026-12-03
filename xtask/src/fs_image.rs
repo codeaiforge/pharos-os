@@ -255,8 +255,8 @@ pub const TEST_MANIFESTS: [(&str, &str); 43] = [
     ),
     (
         "agents/guest.manifest",
-        "# The bridge kernel's Tier 3 guest agent (#298, #300).\nmanifest = 1\nname = guest\n\
-         program = guest/agent\npages = 1\nmodels =\nattempts = 2\nprogress_ms = 60000\n\
+        "# The bridge kernel's Tier 3 guest agent (#298, #300), model 2 since #391.\nmanifest = 1\nname = guest\n\
+         program = guest/agent\npages = 1\nmodels = 2\nattempts = 2\nprogress_ms = 60000\n\
          task_ms = 120000\ndata = none\nnet =\nhttps = items\n",
     ),
     (

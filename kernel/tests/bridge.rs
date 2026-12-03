@@ -22,7 +22,11 @@
 //! `restart`, during whose first attempt the kernel kills the runtime: the
 //! guest's next request, through the capability the killed runtime
 //! minted, is refused by the new one, and the retried attempt completes
-//! with its checkpoint and no earlier bytes in its buffer (M6.3 review).
+//! with its checkpoint and no earlier bytes in its buffer (M6.3 review);
+//! then `model` (#391), whose LangGraph chat model calls the runtime's
+//! `INFER` and `NEXT` through the bridge on the test model, granted model
+//! 2, after a model not granted is refused and `NEXT` and `CANCEL_INFER`
+//! with no session are refused while its attempt goes on.
 //! The bridge runs with argument 1: each `BIND` follows one whose reply no
 //! one takes, which the runtime must undo (`bind not taken`), so only
 //! `hold`'s first attempt is ended by a `BIND` (#302, M6.3 review R-3).
@@ -204,10 +208,17 @@ fn run(t: &mut TestRun) {
         "the bridge ended the attempt the restarted runtime refused",
         count(b"bridge: refused by the runtime") == 1,
     );
+    // #391: the guest's model calls went through the runtime, and their
+    // `NO_SESSION` with no session did not end the attempt (that is the
+    // one refusal counted just above).
+    t.check(
+        "the guest's chat model answered through the runtime's INFER",
+        case("model"),
+    );
     // One bind and one revocation per attempt, but the killed bridge's
     // last, which its successor's BIND ended, and the killed runtime's,
     // which the next refused.
-    let attempts = HOSTILE.len() + 7;
+    let attempts = HOSTILE.len() + 8;
     t.check(
         "every attempt bound, and its capability revoked as it ended",
         count(b"bridge: bound") == attempts && count(b"bridge: unbound") == attempts - 2,

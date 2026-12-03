@@ -109,6 +109,110 @@ class Operations(unittest.TestCase):
         self.assertEqual(reqs[2][0], bytes([1, pb.ASK, 10, 5]) + b"items" + struct.pack("<I", 5000))
 
 
+def tokens(stop, text):
+    return bytes([0, stop, len(text)]) + text
+
+
+class Inference(unittest.TestCase):
+    """#391: INFER, NEXT, and CANCEL_INFER through the bridge."""
+
+    def test_generate_sends_the_prompt_and_gathers_the_text(self):
+        started = struct.pack("<BII", 0, 9, 4)
+        f = Fake(b"", [reply(started), reply(tokens(0, b"hel")), reply(tokens(pb.END_OF_TEXT, b"lo"))])
+        self.assertEqual(f.bridge.generate(2, "hi there", 20), "hello")
+        reqs = f.requests()
+        self.assertEqual(reqs[0], (bytes([1, pb.INFER, 2]) + struct.pack("<HI", 20, 8), b"hi there"))
+        self.assertEqual(reqs[1:], [(bytes([1, pb.NEXT]), b"")] * 2)
+
+    def test_a_refused_next_cancels_and_raises(self):
+        started = struct.pack("<BII", 0, 9, 4)
+        f = Fake(b"", [reply(started), reply(b"\x03"), reply(bytes([pb.NO_SESSION]))])
+        with self.assertRaises(pb.PharosError) as e:
+            f.bridge.generate(2, "hi", 20)
+        self.assertEqual(e.exception.status, 3)
+        self.assertEqual(f.requests()[2], (bytes([1, pb.CANCEL_INFER]), b""))
+
+    def test_a_refused_infer_raises_with_its_status(self):
+        f = Fake(b"", [reply(b"\x03")])
+        with self.assertRaises(pb.PharosError) as e:
+            f.bridge.infer(3, "hi", 20)
+        self.assertEqual(e.exception.status, pb.NO_ACCESS)
+
+    def test_bad_inference_arguments_and_replies(self):
+        f = Fake(b"", [reply(b"\x00\x01"), reply(bytes([0, 0, 5]) + b"abc")])
+        for model, prompt, max_new in [(256, "x", 1), (2, "x", 0), (2, "x", pb.MAX_NEW + 1), (2, b"x" * (pb.MAX_PROMPT + 1), 1)]:
+            with self.assertRaises(ValueError):
+                f.bridge.infer(model, prompt, max_new)
+        with self.assertRaisesRegex(pb.PharosError, "bad INFER reply"):
+            f.bridge.infer(2, "x", 1)
+        with self.assertRaisesRegex(pb.PharosError, "bad NEXT reply"):
+            f.bridge.next()
+
+    def test_the_wait_outlasts_the_bridges(self):
+        # pharos_proto::bridge::CALL_US, 129.25 s since #391.
+        guest, pharos = socket.socketpair()
+        with guest, pharos:
+            self.assertGreater(pb.Bridge(fd=guest.fileno()).timeout, 129.25)
+
+
+class Message:
+    def __init__(self, type, content, tool_calls=None):
+        self.type, self.content, self.tool_calls = type, content, tool_calls
+
+
+class ChatHelpers(unittest.TestCase):
+    """#391: what PharosChatModel is built on, without LangChain."""
+
+    def test_the_prompt_lists_tools_and_messages(self):
+        call = {"name": "pharos_log", "args": {"text": "x"}, "id": "c", "type": "tool_call"}
+        msgs = [Message("human", "hello"), Message("ai", "", [call]), Message("tool", "logged")]
+        self.assertEqual(
+            pb.chat_prompt(msgs, ["pharos_log"]),
+            'tools: pharos_log\nhuman: hello\nai: {"name": "pharos_log", "arguments": {"text": "x"}}\n'
+            "tool: logged\nai: ",
+        )
+        self.assertEqual(pb.chat_prompt([Message("human", "hi")]), "human: hi\nai: ")
+
+    def test_only_one_whole_call_of_a_bound_tool_is_a_tool_call(self):
+        tools = ["pharos_https"]
+        call = pb.tool_call(' {"name": "pharos_https", "arguments": {"route": "items", "n": 2}} ', tools)
+        self.assertEqual((call["name"], call["args"], call["type"]), ("pharos_https", {"route": "items", "n": 2}, "tool_call"))
+        for text in [
+            "",
+            "an answer",
+            '{"name": "pharos_https"}',
+            '{"name": "other", "arguments": {}}',
+            '{"name": "pharos_https", "arguments": {"a": {"b": 1}}}',
+            '{"name": "pharos_https", "arguments": {"a": true}}',
+            '{"name": "pharos_https", "arguments": {}, "x": 1}',
+            '{"name": "pharos_https", "arguments": {}} and more',
+            'say {"name": "pharos_https", "arguments": {}}',
+            '{"name": "pharos_https", "arguments": {"a": "' + "x" * pb.MAX_CALL + '"}}',
+            '["pharos_https"]',
+        ]:
+            self.assertIsNone(pb.tool_call(text, tools), text)
+        self.assertIsNone(pb.tool_call('{"name": "pharos_https", "arguments": {}}', []))
+
+
+@unittest.skipIf(pb.BaseChatModel is None, "langchain_core is not installed (the guest image has it)")
+class ChatModel(unittest.TestCase):
+    def test_a_call_is_one_generation(self):
+        from langchain_core.messages import HumanMessage
+
+        class Generator:
+            def __init__(self, text):
+                self.text, self.prompts = text, []
+
+            def generate(self, model, prompt, max_new):
+                self.prompts.append((model, prompt, max_new))
+                return self.text
+
+        g = Generator("hello")
+        m = pb.PharosChatModel(bridge=g, model=2, max_new=20)
+        self.assertEqual(m.invoke([HumanMessage("hi")]).content, "hello")
+        self.assertEqual(g.prompts, [(2, "human: hi\nai: ", 20)])
+
+
 class Refusals(unittest.TestCase):
     def test_a_refused_status_raises_with_it(self):
         f = Fake(b"", [reply(b"\x03")])

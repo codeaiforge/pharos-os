@@ -651,7 +651,7 @@ Rules for every planned milestone below: nothing moves into the kernel (each com
 
 ## Phase 6 — Authority broker and demo engine (Tier 3)
 
-**Status: Current** (the Phase 6 gate; D-033). M6.0–M6.10 done. M6.5 came before M6.4, which needs it. The gate's plan, **accepted** on 2026-12-03, is [phase-6-gate.md](phase-6-gate.md) (#390); its issues are #391–#399 and #333.
+**Status: Current** (the Phase 6 gate; D-033). M6.0–M6.10 done. M6.5 came before M6.4, which needs it. The gate's plan, **accepted** on 2026-12-03, is [phase-6-gate.md](phase-6-gate.md) (#390); its issues are #391–#399 and #333. Implemented: the guest's model through the runtime and the broker (#391).
 
 - **Objective and scope:** Pharos brokers all authority for foreign agents in a Linux microVM, reaches real services over TLS without agents ever holding credentials, and produces evidence an auditor can read. The phase ends with a recorded five-beat demo: (1) a real Python agent does useful work; (2) it is attacked or makes a mistake (prompt injection, a malicious tool, a destructive command); (3) Pharos refuses the action; (4) a human approves the legitimate action after seeing its full payload, then pulls the kill switch; (5) Pharos produces a one-page evidence report.
 - **Deliverables:** M6.0–M6.10.

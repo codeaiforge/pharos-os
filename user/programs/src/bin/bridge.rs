@@ -21,8 +21,14 @@
 //! (`attempt ended`), and the bridge binds again.
 //!
 //! A request waits [`bridge::CALL_US`] for the runtime, past the
-//! runtime's longest (#302). A reply over 255 bytes does not fit a frame:
-//! the attempt fails with [`bridge::REPLY_TOO_LONG`] (#307).
+//! runtime's longest (#302; an `INFER` since #391). A reply over 255
+//! bytes does not fit a frame: the attempt fails with
+//! [`bridge::REPLY_TOO_LONG`] (#307).
+//!
+//! The runtime's `NO_SESSION` ends the attempt, except to `INFER`, `NEXT`,
+//! or `CANCEL_INFER` (#391), where it may only mean no inference session:
+//! then the bridge sends `INFO` on the attempt's capability, and passes
+//! the reply on if the runtime answers it ([`bridge::Served`]).
 //!
 //! `bridge: ready` on the console says it holds the device: until then
 //! the host keeps the guest off the socket (the firmware drives every
@@ -41,7 +47,7 @@ use alloc::vec::Vec;
 
 use pharos_programs::virtio_console::{Console, Sizes};
 use pharos_proto::agents::{self, Bound, MAX_BUFFER, Request};
-use pharos_proto::bridge::{self, Bad, Decoder, Hello, MAX_PAYLOAD, Step, kind};
+use pharos_proto::bridge::{self, Bad, Decoder, Hello, MAX_PAYLOAD, Served, Step, kind};
 use pharos_proto::status;
 use pharos_user::rights::{READ, SEND, WRITE};
 use pharos_user::{
@@ -204,7 +210,12 @@ impl Bridge {
         let reply = &reply[..len.min(256)];
         // The runtime no longer serves this attempt's badge: it ended, or
         // the runtime restarted and never minted it (#301, M6.3 review).
-        if reply == [agents::NO_SESSION] {
+        let served = match bridge::served(&call.req, reply) {
+            Served::Yes => true,
+            Served::No => false,
+            Served::Ask => self.still_served(slot),
+        };
+        if !served {
             self.error(status::CANCELLED, b"attempt ended");
             return Err(REFUSED);
         }
@@ -222,6 +233,20 @@ impl Bridge {
         let ended = matches!(call.req, Request::Complete { .. } | Request::Fail { .. })
             && reply.first() == Some(&status::OK);
         Ok(!ended)
+    }
+
+    /// Whether the runtime still serves the attempt on `slot`, asked with
+    /// `INFO` after an inference request's `NO_SESSION` (#391).
+    fn still_served(&self, slot: Handle) -> bool {
+        let mut msg = [0u8; 8];
+        let Some(n) = agents::encode(&Request::Info, &mut msg) else {
+            return false;
+        };
+        let mut reply = [0u8; 256];
+        match call_timeout(slot, &msg[..n], self.reply, &mut reply, CALL_US) {
+            Ok(Received::Message { len, .. }) => bridge::info_served(&reply[..len.min(256)]),
+            _ => false,
+        }
     }
 
     /// Nothing bound: for `us`, what the guest says is no attempt's, and

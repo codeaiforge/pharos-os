@@ -347,6 +347,20 @@ pub const REQUEST_US: u64 = 2 * (PROBE_US + AUDIT_US)
     + GATEWAY_INFO_US
     + crate::gateway::WAIT_US;
 const _: () = assert!(REQUEST_US >= 2 * (crate::gateway::WAIT_US + AUDIT_US));
+/// How long the runtime waits for the inference service to take its
+/// prompt buffer (M4.6, #182): a hung service must not hold it.
+pub const PROMPT_ATTACH_US: u64 = 100_000;
+/// The longest the runtime takes over one agent's `INFER` (#391): the
+/// intent record, the inference service's (or the model broker's)
+/// `GENERATE`, at most one attach and second try after `NO_BUFFER`, and
+/// the outcome record, each wait perhaps after a probe of a stalled
+/// service. Not counted: time held while another agent's session runs
+/// (#383), as for every request queued behind another (bridge.md).
+pub const INFER_LONGEST_US: u64 = 2 * (PROBE_US + AUDIT_US)
+    + (PROBE_US + crate::infer::GENERATE_US)
+    + PROMPT_ATTACH_US
+    + crate::infer::GENERATE_US;
+const _: () = assert!(INFER_LONGEST_US >= 2 * (crate::infer::GENERATE_US + AUDIT_US));
 
 /// The tasks a submitted task depends on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

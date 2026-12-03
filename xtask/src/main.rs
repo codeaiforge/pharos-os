@@ -1092,6 +1092,12 @@ fn bridge_checks(guest_log: &Path) -> Result<()> {
         "guest: completed held ok",
         "guest: case restart: stale request refused, status 8",
         "guest: case restart: checkpoint b'before', gap zero True",
+        // #391: the guest's model through the bridge.
+        "guest: model: refused a model not granted: status 3",
+        "guest: model: refused next with no session: status 32",
+        "guest: model: refused cancel with no session: status 32",
+        "guest: model: first stop 0, then cancelled: next status 32",
+        "guest: completed model ok",
     ]
     .map(String::from)
     .to_vec();
@@ -1102,6 +1108,15 @@ fn bridge_checks(guest_log: &Path) -> Result<()> {
         if !text.lines().any(|l| l.trim_end() == want) {
             return Err(format!("the guest's log lacks '{want}'"));
         }
+    }
+    let answered = "guest: model: the chat model answered ";
+    if !text
+        .lines()
+        .any(|l| l.starts_with(answered) && l.trim_end().ends_with(" characters through pharos"))
+    {
+        return Err(format!(
+            "the guest's log lacks '{answered}<n> characters through pharos'"
+        ));
     }
     Ok(())
 }
@@ -5832,7 +5847,9 @@ fn once_key(seen: &str) -> Result<String> {
 /// 2 its refusals; tasks 3 to 11 the hostile cases, each attempt unbound
 /// with the bridge's reason as the task's failure; task 12 again; task 13
 /// `hold`, its first attempt ended by the restarted bridge's `BIND`; task
-/// 14 `restart`, its second attempt bound by the restarted runtime. Every
+/// 14 `restart`, its second attempt bound by the restarted runtime; task
+/// 15 `model` (#391), its model not granted refused and its inference
+/// recorded as any agent's (its intent and outcome). Every
 /// attempt bound and unbound; the binds the bridge did not take undone
 /// (`not taken`, #302), and no attempt but `hold`'s first ended by a
 /// `BIND`; the secret's value in neither the trail nor the console.
@@ -5875,7 +5892,14 @@ fn bridge_audit(image: &Path, log: &str) -> Result<()> {
     want.push(" client 3 Event bind guest task 14/1  bridge outcome 1 ".into());
     want.push(" client 3 Event bind guest task 14/2  bridge outcome 1 ".into());
     want.push(" client 3 Event unbind guest task 14/2  bridge outcome 1 attempt ended".into());
-    for task in [1, 2, 12] {
+    // Task 15: the guest's model through the runtime (#391).
+    want.push(" client 3 Event bind guest task 15/1  bridge outcome 1 ".into());
+    want.push(" client 3 Event refuse guest task 15/1 model 3  outcome 2 no grant".into());
+    want.push(" client 3 Intent infer guest task 15/1 model 2 infer".into());
+    // Its outcome, an `Outcome of #<intent>` (the `infer` event needs the
+    // evidence key, which table 12's runtime does not hold).
+    want.push(" infer guest task 15/1   outcome 1".into());
+    for task in [1, 2, 12, 15] {
         want.push(format!(
             " client 3 Event unbind guest task {task}/1  bridge outcome 1 attempt ended"
         ));
@@ -7215,6 +7239,8 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         POLICY_TEST,
         EVIDENCE_TEST,
         BROKER_TEST,
+        // The guest agent's model (#391).
+        BRIDGE_TEST,
     ];
     if service_store.contains(&name.as_str()) {
         store_image::service(&out.join(STORE_IMAGE))?;

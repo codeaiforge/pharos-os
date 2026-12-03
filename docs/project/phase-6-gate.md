@@ -3,7 +3,7 @@
 ## 1. Status
 
 - **Plan:** **Accepted**: approved by the maintainer on 2026-12-03, with each open question decided as recommended (section 7) (#390).
-- **Implementation:** **planned**. Everything this document proposes is planned. What it names as existing is marked **implemented** and was checked against the code at `032967c` on 2026-12-03.
+- **Implementation:** **planned**, but for issue 2 (#391): `INFER`, `NEXT`, and `CANCEL_INFER` passed for a guest slot and `PharosChatModel` in `pharos_bridge.py` are **implemented** ([bridge.md](../architecture/bridge.md), section 3). Everything else this document proposes is planned. What it names as existing is marked **implemented** and was checked against the code at `032967c` on 2026-12-03.
 
 ## 2. Context
 
@@ -181,7 +181,7 @@ To fix with item 4 (the threat model) or in the change that touches each documen
 Opened 2026-12-03, under the GitHub milestone "Phase 6 gate":
 
 1. **The Phase 6 gate plan** (this document): approved under #390.
-2. **The guest's model through the broker:** (#391) `INFER`, `NEXT`, and `CANCEL_INFER` passed for a guest slot, a LangGraph chat model in `pharos_bridge.py`, bridge.md amended, host tests and fuzz seeds. Depends on 1.
+2. **The guest's model through the broker:** (#391) `INFER`, `NEXT`, and `CANCEL_INFER` passed for a guest slot, a LangGraph chat model in `pharos_bridge.py`, bridge.md amended, host tests and fuzz seeds. Depends on 1. **Implemented**: the frame limits hold for `INFER` (a 9-byte message, the 64 KiB prompt within the 68 KiB buffer, `NEXT`'s reply at most 243 bytes); the bridge now asks the runtime with `INFO` before ending an attempt on an inference request's `NO_SESSION`, and waits 129.25 s, past the runtime's longest `INFER`; the `bridge` kernel's `model` case runs a LangGraph graph with `PharosChatModel` on the local test model (granted model 2). The remote model through the broker in a Tier 3 run comes with the `demo` table (#393).
 3. **The guest client's approval wait:** (#392) `request` repeating on `PENDING` to its deadline. Depends on 1.
 4. **The `demo` table:** (#393) argument 17, its routes and policy table, the worst-case mock model, `check`. Depends on 2.
 5. **The `demo` scenario and kernel:** (#394) the five beats, the runner's checks, the report's length, the approval budget, CI's push run and the `kvm` cell, and the throwaway branch. Depends on 3 and 4.

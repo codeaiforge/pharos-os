@@ -428,13 +428,15 @@ const HTTPS_TABLE: &[Entry] = &[Entry {
 }];
 
 /// The `bridge` kernel's policy table (#298, #300): `guest`, a Tier 3
-/// guest agent, which the bridge speaks for, granted the `items` route.
-/// Its program names the guest's, which the runtime never opens.
+/// guest agent, which the bridge speaks for, granted the `items` route
+/// and, since #391, model 2 (the inference service's test model), which
+/// its LangGraph chat model calls through the bridge. Its program names
+/// the guest's, which the runtime never opens.
 const GUEST_TABLE: &[Entry] = &[Entry {
     name: b"guest",
     program: b"guest/agent",
     pages: 1,
-    models: 0,
+    models: 1 << 2,
     attempts: 2,
     progress_ms: 60_000,
     task_ms: 120_000,
@@ -5846,7 +5848,7 @@ fn needed(req: &Request<'_>) -> Option<Permission> {
 
 /// How long the runtime waits for the inference service to take its
 /// prompt buffer (M4.6, #182): a hung service must not hold it.
-const ATTACH_US: u64 = 100_000;
+const ATTACH_US: u64 = agents::PROMPT_ATTACH_US;
 
 /// Attaches the prompt buffer at the inference service: at start, and
 /// again after the service restarted and lost it (#100). Never blocks

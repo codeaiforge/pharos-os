@@ -868,7 +868,7 @@ fn guest(c: Client) -> u64 {
         return 1;
     }
     say(b"ok bridge: a control client's BIND is refused");
-    let cases: [(&[u8], State, &[u8]); 14] = [
+    let cases: [(&[u8], State, &[u8]); 15] = [
         (b"agent", State::Done, b"hello from the guest"),
         (b"refusals", State::Done, b"refusals ok"),
         (b"magic", State::Failed, b"guest protocol: bad magic"),
@@ -891,6 +891,8 @@ fn guest(c: Client) -> u64 {
         (b"again", State::Done, b"again ok"),
         (b"hold", State::Done, b"held ok"),
         (b"restart", State::Done, b"restarted ok"),
+        // The guest's chat model through the runtime's INFER (#391).
+        (b"model", State::Done, b"model ok"),
     ];
     let mut failed = 0;
     for (case, state, want) in cases {

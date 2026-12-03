@@ -11,8 +11,19 @@ and the gateway adds the route's secret outside the guest.
 Frames: b"PB", version 1, kind (1 HELLO, 2 REQUEST, 3 REPLY, 4 ERROR), the
 payload's length (u32, little-endian), then the payload. A REQUEST's and a
 REPLY's message has a one-byte length, so at most 255 bytes (#307).
+
+The model (#391): `infer`, `next`, and `cancel_infer` are the runtime's
+INFER, NEXT, and CANCEL_INFER, checked against the agent's model grants
+and token budget, and sent to the inference service or, for a remote
+model, the model broker, as any agent's. `generate` runs one to its end.
+`PharosChatModel` is a LangChain chat model over `generate`, defined when
+`langchain_core` is installed (the guest image has it; the host's tests
+use the functions it is built on). What a model writes is untrusted:
+`tool_call` accepts only one JSON object naming a bound tool.
 """
 
+import itertools
+import json
 import os
 import select
 import struct
@@ -27,10 +38,22 @@ MAX_MESSAGE = 255
 VERSION = 1  # agents v1
 # Operations (pharos_proto::agents::op).
 TASK, CHECKPOINT, COMPLETE, FAIL, LOG = 1, 2, 5, 6, 10
+INFER, NEXT, CANCEL_INFER = 7, 8, 9
 DATA_PUT, DATA_GET, ASK, HTTPS = 11, 12, 13, 34
 INFO = 0xF0
-# Statuses (pharos_proto::status).
+# Statuses (pharos_proto::status, and agents::NO_SESSION: no task or
+# inference session).
 OK, BAD_REQUEST, NO_ACCESS = 0, 1, 3
+NO_SESSION = 32
+# Inference limits (pharos_proto::infer): the longest prompt, the most new
+# tokens, and the most text one NEXT returns.
+MAX_PROMPT = 64 << 10
+MAX_NEW = 2048
+MAX_NEXT_TEXT = 240
+# NEXT's stop reasons (pharos_proto::infer::Stop).
+END_OF_TEXT, TOKEN_LIMIT, CANCELLED = 1, 2, 3
+# A tool call's longest text (pharos_proto::tool::MAX_CALL).
+MAX_CALL = 1024
 CHECKPOINT_AT = 4096
 MAX_TEXT = 200
 # Permission kinds on the wire (pharos_proto::permission::kind).
@@ -94,9 +117,10 @@ class Answer:
 
 class Bridge:
     """The channel. `fd` is the open port (a socket in tests); `timeout`
-    bounds each wait for Pharos, in seconds."""
+    bounds each wait for Pharos, in seconds: longer than the bridge's own
+    wait for the runtime's longest request, an INFER (129.25 s, #391)."""
 
-    def __init__(self, fd=None, timeout=120):
+    def __init__(self, fd=None, timeout=150):
         self.fd = os.open(PORT, os.O_RDWR) if fd is None else fd
         self.timeout = timeout
         self.task_id = None
@@ -207,3 +231,139 @@ class Bridge:
 
     def fail(self, reason):
         self.call(bytes([VERSION, FAIL]) + _text(reason))
+
+    def infer(self, model, prompt, max_new):
+        """Starts the agent's one inference session (needs `model <model>`):
+        the session number and the prompt's tokens. `prompt` is text or
+        bytes, at most 64 KiB."""
+        prompt = prompt.encode() if isinstance(prompt, str) else bytes(prompt)
+        if not 0 <= model <= 255 or not 1 <= max_new <= MAX_NEW:
+            raise ValueError(f"a model is 0 to 255, and max_new 1 to {MAX_NEW}")
+        if len(prompt) > MAX_PROMPT:
+            raise ValueError(f"a prompt is at most {MAX_PROMPT} bytes")
+        msg = bytes([VERSION, INFER, model]) + struct.pack("<HI", max_new, len(prompt))
+        reply, _ = self.call(msg, prompt)
+        if len(reply) != 9:
+            raise PharosError(None, "a bad INFER reply")
+        session, prompt_tokens = struct.unpack("<II", reply[1:9])
+        return session, prompt_tokens
+
+    def next(self):
+        """The session's next text: (stop, bytes). `stop` is 0 while more
+        follows, else END_OF_TEXT, TOKEN_LIMIT, or CANCELLED, and the
+        session is over."""
+        reply, _ = self.call(bytes([VERSION, NEXT]))
+        if len(reply) < 3 or len(reply) != 3 + reply[2] or reply[2] > MAX_NEXT_TEXT:
+            raise PharosError(None, "a bad NEXT reply")
+        return reply[1], bytes(reply[3:])
+
+    def cancel_infer(self):
+        self.call(bytes([VERSION, CANCEL_INFER]))
+
+    def generate(self, model, prompt, max_new):
+        """One generation to its end: the text (invalid UTF-8 replaced).
+        Cancelled if anything but its end stops it."""
+        self.infer(model, prompt, max_new)
+        text = b""
+        done = False
+        try:
+            while not done:
+                stop, chunk = self.next()
+                text += chunk
+                done = stop != 0
+        finally:
+            if not done:
+                try:
+                    self.cancel_infer()
+                except PharosError:
+                    pass
+        return text.decode(errors="replace")
+
+
+# --- the chat model (#391) ------------------------------------------------
+
+
+def chat_prompt(messages, tools=()):
+    """The prompt for a chat: the bound tools' names, then one line per
+    message (`<type>: <text>`, newlines kept), then `ai: `. Each message
+    needs `type` and `content` (LangChain's messages have both); a tool
+    call the model made is written as its JSON."""
+    lines = []
+    if tools:
+        lines.append("tools: " + ", ".join(tools))
+    for m in messages:
+        content = m.content if isinstance(m.content, str) else json.dumps(m.content)
+        for c in getattr(m, "tool_calls", None) or []:
+            content += json.dumps({"name": c["name"], "arguments": c["args"]})
+        lines.append(f"{m.type}: {content}")
+    lines.append("ai: ")
+    return "\n".join(lines)
+
+
+_calls = itertools.count(1)
+
+
+def tool_call(text, tools):
+    """The tool call in a model's `text`, or None: the whole text (spaces
+    around it aside) one JSON object, `{"name": ..., "arguments": {...}}`,
+    naming one of `tools`, its arguments strings and integers only, as
+    pharos_proto::tool takes. Anything else is an answer, never run."""
+    text = text.strip()
+    if not text.startswith("{") or len(text.encode()) > MAX_CALL:
+        return None
+    try:
+        call = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(call, dict) or set(call) != {"name", "arguments"}:
+        return None
+    name, args = call["name"], call["arguments"]
+    if name not in tools or not isinstance(args, dict):
+        return None
+    if not all(
+        isinstance(v, str) or (isinstance(v, int) and not isinstance(v, bool)) for v in args.values()
+    ):
+        return None
+    return {"name": name, "args": args, "id": f"call-{next(_calls)}", "type": "tool_call"}
+
+
+try:
+    from typing import Any
+
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+except ImportError:  # the host's tests run without LangChain
+    BaseChatModel = None
+
+if BaseChatModel is not None:
+
+    class PharosChatModel(BaseChatModel):
+        """A LangChain chat model whose every call is the guest agent's
+        INFER through Pharos: `model` is the manifest's model number, and
+        `max_new` the most tokens one call generates. `bind_tools` names
+        the tools the prompt lists; an answer that is exactly one call of
+        one of them becomes the message's tool call (`tool_call`)."""
+
+        bridge: Any
+        model: int
+        max_new: int = 256
+
+        @property
+        def _llm_type(self):
+            return "pharos"
+
+        def bind_tools(self, tools, **kwargs):
+            names = [convert_to_openai_tool(t)["function"]["name"] for t in tools]
+            return self.bind(tools=names, **kwargs)
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            tools = kwargs.get("tools") or []
+            text = self.bridge.generate(self.model, chat_prompt(messages, tools), self.max_new)
+            call = tool_call(text, tools)
+            if call is None:
+                message = AIMessage(content=text)
+            else:
+                message = AIMessage(content="", tool_calls=[call])
+            return ChatResult(generations=[ChatGeneration(message=message)])

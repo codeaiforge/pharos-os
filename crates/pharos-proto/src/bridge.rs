@@ -15,6 +15,13 @@
 //!   ([`reply_len`]). A reply over 255 bytes is not framed: the bridge
 //!   fails the attempt with [`REPLY_TOO_LONG`]. No passed operation's
 //!   reply comes near it.
+//!
+//! Since #391 (the Phase 6 gate) `INFER`, `NEXT`, and `CANCEL_INFER` are
+//! passed: `INFER`'s prompt is the first bytes of the buffer, and its
+//! reply and `NEXT`'s text are in the reply message (at most 243 bytes).
+//! Their `NO_SESSION` (no inference session) is the same byte as the
+//! runtime's answer to an attempt it no longer serves, so the bridge asks
+//! which with `INFO` ([`Served`]).
 //! - `ERROR` (bridge to guest): a status byte and a reason; the bridge
 //!   then ends the attempt.
 //!
@@ -41,18 +48,25 @@ pub const HEADER: usize = 8;
 pub const MAX_PAYLOAD: usize = 70_000;
 /// Largest agents v1 message in a frame, either way: what the length byte
 /// holds (#307, M6.3 review). The kernel carries 256 bytes, but no
-/// operation in [`PASSED`] comes near: a `LOG` or `FAIL` of
+/// operation in [`PASSED`] needs more: a `LOG` or `FAIL` of
 /// [`agents::MAX_TEXT`] is 202 bytes, and the runtime's longest reply to
-/// one, `TASK`'s, is 14 (tested below).
+/// one, since #391 `NEXT`'s with [`crate::infer::MAX_TEXT`] bytes of
+/// text, is 243 (tested below).
 pub const MAX_MESSAGE: usize = u8::MAX as usize;
 /// Why the bridge fails an attempt whose reply does not fit a frame.
 pub const REPLY_TOO_LONG: &[u8] = b"bridge: reply over 255 bytes";
 /// How long the bridge waits for the runtime's reply to a guest's request
-/// (#302, M6.3 review R-3): the runtime's longest, an HTTPS `REQUEST`
+/// (#302, M6.3 review R-3): the runtime's longest, since #391 an `INFER`
+/// ([`agents::INFER_LONGEST_US`]) rather than an HTTPS `REQUEST`
 /// ([`agents::REQUEST_US`]), and a margin, so the guest is never told the
 /// attempt ended while its request goes on and takes effect.
-pub const CALL_US: u64 = agents::REQUEST_US + 5_000_000;
+pub const CALL_US: u64 = max(agents::REQUEST_US, agents::INFER_LONGEST_US) + 5_000_000;
 const _: () = assert!(CALL_US >= agents::REQUEST_US + 2_000_000);
+const _: () = assert!(CALL_US >= agents::INFER_LONGEST_US + 2_000_000);
+
+const fn max(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
 /// Largest buffer data in a frame: the agent buffer.
 pub const MAX_DATA: usize = agents::MAX_BUFFER as usize;
 /// Bytes discarded looking for the guest's `HELLO` before the attempt
@@ -61,8 +75,9 @@ pub const RESYNC: usize = 64 << 10;
 
 const _: () = assert!(1 + MAX_MESSAGE + MAX_DATA <= MAX_PAYLOAD);
 
-/// The operations a guest may send (bridge.md, decided open question 2).
-pub const PASSED: [u8; 12] = [
+/// The operations a guest may send (bridge.md, decided open question 2;
+/// inference since #391, the Phase 6 gate's open question 1).
+pub const PASSED: [u8; 15] = [
     op::TASK,
     op::LOG,
     op::CHECKPOINT,
@@ -74,6 +89,9 @@ pub const PASSED: [u8; 12] = [
     op::DATA_PUT,
     op::DATA_GET,
     op::ASK,
+    op::INFER,
+    op::NEXT,
+    op::CANCEL_INFER,
     crate::op::INFO,
 ];
 
@@ -296,6 +314,7 @@ fn reads(req: &Request<'_>) -> (usize, usize) {
     match *req {
         Request::Checkpoint { len } => (CHECKPOINT_AT as usize, len as usize),
         Request::Complete { len } | Request::DataPut { len, .. } => (0, len as usize),
+        Request::Infer { prompt_len, .. } => (0, prompt_len as usize),
         Request::Request {
             path_len, body_len, ..
         } => (0, usize::from(path_len) + body_len as usize),
@@ -361,6 +380,38 @@ pub fn reply_len(req: &Request<'_>, reply: &[u8]) -> usize {
     n.min(MAX_DATA)
 }
 
+/// Whether the runtime still serves the attempt, from its reply to a
+/// guest's request (#391).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Served {
+    Yes,
+    /// `NO_SESSION` to an operation that only gets it when the attempt is
+    /// over (#301): the bridge ends it.
+    No,
+    /// `NO_SESSION` to `INFER`, `NEXT`, or `CANCEL_INFER`, which also get
+    /// it (or the inference service's `NoModel`, the same byte) while the
+    /// attempt goes on: the bridge sends `INFO` on the attempt's
+    /// capability and decides by [`info_served`].
+    Ask,
+}
+
+/// What the runtime's `reply` to `req` says of the attempt.
+pub fn served(req: &Request<'_>, reply: &[u8]) -> Served {
+    if reply != [agents::NO_SESSION] {
+        return Served::Yes;
+    }
+    match req {
+        Request::Infer { .. } | Request::Next | Request::CancelInfer => Served::Ask,
+        _ => Served::No,
+    }
+}
+
+/// Whether the runtime's `reply` to the bridge's `INFO` ([`Served::Ask`])
+/// says it serves the attempt: its own `INFO` answer, never `NO_SESSION`.
+pub fn info_served(reply: &[u8]) -> bool {
+    crate::Info::parse(reply).is_some_and(|i| i.name == agents::NAME)
+}
+
 /// A `REPLY` payload's start: the reply message's length and the message;
 /// the buffer bytes follow.
 pub fn reply_head(reply: &[u8], out: &mut [u8; 1 + MAX_MESSAGE]) -> Option<usize> {
@@ -418,7 +469,6 @@ mod tests {
         }
         // What a compromised bridge could otherwise send (M6.3 review R-5).
         for o in [
-            op::INFER,
             op::TOOL,
             op::SUBTASK,
             op::SEND_TO,
@@ -432,6 +482,11 @@ mod tests {
             op::STOP_GUEST,
         ] {
             assert!(!runtime_serves(guest, o, false), "{o}");
+        }
+        // Inference since #391, checked against the slot's grants as for
+        // a Tier 1 agent.
+        for o in [op::INFER, op::NEXT, op::CANCEL_INFER] {
+            assert!(runtime_serves(guest, o, true), "{o}");
         }
         // The bridge's one ATTACH, then no second.
         assert!(runtime_serves(guest, crate::op::ATTACH, false));
@@ -581,9 +636,8 @@ mod tests {
         });
         assert_eq!(check(&req, b"/xbody", &mut out), Err(Bad::Data));
         assert_eq!(check(&req, b"/xbod", &mut out), Ok((0, 5)));
-        // Not passed: inference, tools, messages, control requests.
+        // Not passed: tools, messages, control requests.
         for r in [
-            Request::Next,
             Request::MessageReceive,
             Request::Status { task: 1 },
             Request::Cancel { task: 1 },
@@ -603,6 +657,124 @@ mod tests {
         assert_eq!(parse_request(&[1, agents::VERSION]), Err(Bad::Message));
         let long = std::vec![1u8; 257];
         assert_eq!(encode_request(&long, b"", &mut out), None);
+    }
+
+    /// #391: `INFER` carries exactly its prompt, from the buffer's start;
+    /// `NEXT` and `CANCEL_INFER` carry nothing; the largest prompt the
+    /// inference service takes fits the buffer and a frame.
+    #[test]
+    fn inference_requests_carry_exactly_the_prompt() {
+        let mut out = std::vec![0u8; MAX_PAYLOAD];
+        let check = |m: &[u8], data: &[u8], out: &mut [u8]| {
+            let n = encode_request(m, data, out).unwrap();
+            parse_request(&out[..n]).map(|c| (c.at, c.data.len()))
+        };
+        let infer = |prompt_len| {
+            msg(&Request::Infer {
+                model: 2,
+                max_new: 16,
+                prompt_len,
+            })
+        };
+        assert_eq!(check(&infer(5), b"hello", &mut out), Ok((0, 5)));
+        assert_eq!(check(&infer(5), b"hell", &mut out), Err(Bad::Data));
+        assert_eq!(check(&infer(5), b"hello!", &mut out), Err(Bad::Data));
+        assert_eq!(check(&infer(0), b"", &mut out), Ok((0, 0)));
+        let max = crate::infer::MAX_PROMPT;
+        let prompt = std::vec![b'p'; max as usize];
+        assert_eq!(check(&infer(max), &prompt, &mut out), Ok((0, max as usize)));
+        // Past the buffer: refused at the bridge, never copied.
+        let over = std::vec![b'p'; MAX_DATA + 1];
+        assert_eq!(
+            check(&infer(over.len() as u32), &over, &mut out),
+            Err(Bad::Data)
+        );
+        for r in [Request::Next, Request::CancelInfer] {
+            assert_eq!(check(&msg(&r), b"", &mut out), Ok((0, 0)), "{r:?}");
+            assert_eq!(check(&msg(&r), b"x", &mut out), Err(Bad::Data), "{r:?}");
+        }
+        // The messages fit the length byte.
+        assert_eq!(infer(max).len(), 9);
+        assert!(MAX_DATA >= max as usize);
+    }
+
+    /// #391: inference replies are whole in the reply message; nothing is
+    /// copied from the buffer, which the runtime does not write for them.
+    #[test]
+    fn inference_replies_fit_the_reply_message() {
+        let mut r = [0u8; 256];
+        let started = crate::infer::Started {
+            session: u32::MAX,
+            prompt_tokens: u32::MAX,
+        }
+        .encode(&mut r)
+        .unwrap();
+        let text = [b'x'; crate::infer::MAX_TEXT];
+        let tokens = crate::infer::Tokens {
+            stop: None,
+            text: &text,
+        }
+        .encode(&mut r)
+        .unwrap();
+        assert_eq!((started, tokens), (9, 243));
+        assert!(tokens <= MAX_MESSAGE);
+        let infer = Request::Infer {
+            model: 2,
+            max_new: 16,
+            prompt_len: 5,
+        };
+        for req in [infer, Request::Next, Request::CancelInfer] {
+            assert_eq!(reply_len(&req, &r[..tokens]), 0, "{req:?}");
+        }
+    }
+
+    /// #391: `NO_SESSION` ends the attempt at once for every operation but
+    /// inference's, where it may only mean no inference session (or the
+    /// inference service's `NoModel`): the bridge asks with `INFO`.
+    #[test]
+    fn no_session_to_inference_is_asked_about() {
+        let none = [agents::NO_SESSION];
+        let infer = Request::Infer {
+            model: 2,
+            max_new: 1,
+            prompt_len: 0,
+        };
+        for req in [infer, Request::Next, Request::CancelInfer] {
+            assert_eq!(served(&req, &none), Served::Ask, "{req:?}");
+            assert_eq!(served(&req, &[status::OK]), Served::Yes, "{req:?}");
+            assert_eq!(served(&req, &[agents::NO_SESSION, 0]), Served::Yes);
+        }
+        assert_eq!(crate::infer::Status::NoModel as u8, agents::NO_SESSION);
+        for req in [
+            Request::Task,
+            Request::Log { text: b"x" },
+            Request::Complete { len: 0 },
+            Request::Info,
+        ] {
+            assert_eq!(served(&req, &none), Served::No, "{req:?}");
+            assert_eq!(served(&req, &[status::NO_ACCESS]), Served::Yes);
+        }
+        let mut r = [0u8; 64];
+        let n = crate::Info {
+            name: agents::NAME,
+            low: agents::VERSION,
+            high: agents::VERSION,
+            details: &[0; 2],
+        }
+        .encode(&mut r)
+        .unwrap();
+        assert!(info_served(&r[..n]));
+        assert!(!info_served(&none));
+        assert!(!info_served(&[]));
+        let n = crate::Info {
+            name: b"other",
+            low: 1,
+            high: 1,
+            details: &[],
+        }
+        .encode(&mut r)
+        .unwrap();
+        assert!(!info_served(&r[..n]));
     }
 
     #[test]
@@ -716,13 +888,17 @@ mod tests {
     }
 
     /// #302 (M6.3 review R-3): the bridge waits out the runtime's longest
-    /// request, two gateway tries of 35 s and both records of 2 s, with
-    /// 5 s to spare (the compile-time asserts hold the relations).
+    /// request with 5 s to spare (the compile-time asserts hold the
+    /// relations): since #391 an `INFER`, two `GENERATE` waits of 60 s,
+    /// the prompt's attach, and both records of 2 s, longer than an HTTPS
+    /// request's two gateway tries of 35 s.
     #[test]
     fn the_bridge_waits_out_the_runtimes_longest_request() {
         assert_eq!(gateway::WAIT_US, 35_000_000);
         assert_eq!(agents::REQUEST_US, 74_250_000);
-        assert_eq!(CALL_US, 79_250_000);
+        assert_eq!(crate::infer::GENERATE_US, 60_000_000);
+        assert_eq!(agents::INFER_LONGEST_US, 124_250_000);
+        assert_eq!(CALL_US, 129_250_000);
     }
 
     #[test]
@@ -738,7 +914,16 @@ mod tests {
             let op = PASSED[usize::from(m.first().copied().unwrap_or(0)) % PASSED.len()];
             let mut p = std::vec![2 + extra as u8, agents::VERSION, op];
             p.extend_from_slice(&m[..extra]);
-            for p in [&p[..], m] {
+            // A well-formed INFER of the fuzz bytes as its prompt (#391).
+            let infer = msg(&Request::Infer {
+                model: m.first().copied().unwrap_or(0),
+                max_new: 16,
+                prompt_len: (m.len() / 2) as u32,
+            });
+            let mut q = std::vec![infer.len() as u8];
+            q.extend_from_slice(&infer);
+            q.extend_from_slice(&m[..m.len() / 2]);
+            for p in [&p[..], m, &q[..]] {
                 if let Ok(c) = parse_request(p) {
                     parsed += 1;
                     assert!(c.at + c.data.len() <= MAX_DATA);
