@@ -86,6 +86,9 @@ jobs:
       - name: Test the guest client library
         run: python3 -m unittest -q guest/test_pharos_bridge.py
 
+      - name: Test the demo's worst-case mock model
+        run: python3 -m unittest -q scripts/test_vault_test_server.py
+
   msrv:
     name: minimum supported Rust (1.91)
     runs-on: ubuntu-latest

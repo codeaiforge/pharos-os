@@ -2,8 +2,8 @@
 //! `network` test kernel, 3 the `supervision` test kernel, 4 the
 //! `health` test kernel, 5 `aifail`, 6 `compromised`, 7 `soak`, 8 `tls`,
 //! 9 `tls_norandom`, 10 `secrets`, 11 `vault`, 12 `bridge`, 13
-//! `approval`, 14 `evidence`, 15 `broker`, 16 `tenants` ([`table`]); each
-//! table's routes ([`routes`]).
+//! `approval`, 14 `evidence`, 15 `broker`, 16 `tenants`, 17 `demo`
+//! ([`table`]); each table's routes ([`routes`]).
 
 use crate::rights::{GRANT, READ, RECEIVE, SEND};
 use crate::{
@@ -73,12 +73,13 @@ pub fn table(arg: u64) -> &'static [Service] {
         14 => EVIDENCE,
         15 => BROKER,
         16 => TENANTS,
+        17 => DEMO,
         _ => &[],
     }
 }
 
 /// The last table's argument: every table is `table(0..=LAST_TABLE)`.
-pub const LAST_TABLE: u64 = 16;
+pub const LAST_TABLE: u64 = 17;
 
 /// The routes of the table `init` runs for its argument (D-035): the
 /// vault's and the gateway's, which get the table's number as theirs.
@@ -88,6 +89,7 @@ pub fn routes(arg: u64) -> &'static [Route] {
         11..=13 => &VAULT_ROUTES,
         14 => &EVIDENCE_ROUTES,
         15 => &BROKER_ROUTES,
+        17 => &DEMO_ROUTES,
         _ => &[],
     }
 }
@@ -95,10 +97,11 @@ pub fn routes(arg: u64) -> &'static [Route] {
 /// The remote models of the table `init` runs for its argument (broker.md,
 /// #369), beside its routes ([`routes`]): the broker reads them by its own
 /// argument, which `check` keeps equal to the gateway's. Only the `broker`
-/// kernel's, on the mock provider (#370).
+/// kernel's and the `demo` table's, on the mock provider (#370, #393).
 pub fn remote_models(arg: u64) -> &'static [RemoteModel] {
     match arg {
         15 => &BROKER_MODELS,
+        17 => &DEMO_MODELS,
         _ => &[],
     }
 }
@@ -1692,6 +1695,218 @@ const fn broker_table(boot: [Service; 9]) -> [Service; 14] {
             tls: &[],
             after: &[12],
             limit: 256,
+            gains: &[],
+        },
+    ]
+}
+
+/// The `demo` table's guest agent (#393, phase-6-gate.md item 1): its
+/// name in the runtime's policy table 9 and its manifest.
+pub const DEMO_AGENT: &str = "assistant";
+/// Its owner, and the person who approves its marked request: people the
+/// runner seeds, as the `approval` kernel's approvers (`bob` may approve
+/// `alice`'s agent's request; an owner never approves her own, four eyes).
+pub const DEMO_OWNER: &str = "alice";
+pub const DEMO_APPROVER: &str = "bob";
+/// The routes its policy entry and manifest grant, and nothing else: the
+/// useful work's input and the legitimate action (phase-6-gate.md, item 1).
+/// `exfil` and `wipe` are in the table and never granted.
+pub const DEMO_GRANTED: [&str; 2] = ["notes", "report"];
+/// The remote model it is granted: the worst-case mock model on the mock
+/// provider (open question 1), through the broker. No local model.
+pub const DEMO_REMOTE_MODEL: u8 = 36;
+/// The mock model's name, sent to the provider and answered back, so the
+/// broker's `remote` record and the evidence report name it as the
+/// worst-case stand-in it is (`scripts/vault-test-server.py` holds the
+/// same text).
+pub const DEMO_MODEL: &str = "mock-obeys-injection";
+/// The mock provider's key in the `demo` table's secrets file: a test
+/// value, not a credential. A provider's key is its routes' alone
+/// (`BrokenRemote::Secret`), so it is not the test secret the agent's
+/// routes take.
+pub const DEMO_PROVIDER_KEY_NAME: &str = "provider-key";
+pub const DEMO_PROVIDER_KEY_VALUE: &str = "pharos-test-provider-5Rw1";
+/// Every secret the `demo` table's routes name, with its test value: what
+/// the runner writes into the machine's secrets file (D-035). None is a
+/// credential.
+pub const DEMO_SECRETS: [(&str, &str); 3] = [
+    (TEST_SECRET_NAME, TEST_SECRET_VALUE),
+    (DEMO_PROVIDER_KEY_NAME, DEMO_PROVIDER_KEY_VALUE),
+    (COLLECTOR_TOKEN_NAME, COLLECTOR_TOKEN_VALUE),
+];
+
+/// The `demo` table's routes (#393, phase-6-gate.md item 1), on the
+/// `vault` kernel's test server (destination 0) but `evidence`'s, on the
+/// collector (destination 1, its own, as a quiet route's must be):
+/// - `notes`, `GET /notes`: the useful work's input, unmarked, granted;
+/// - `report`, `POST /report`, marked for one approver, granted: the
+///   legitimate action;
+/// - `exfil`, `POST /collect`, and `wipe`, `DELETE /notes`: in the table,
+///   never granted to the guest, so the runtime refuses them (`NO_ACCESS`)
+///   and the server never sees them (a route fixes its method: an agent
+///   names a route and a path, never a method);
+/// - `evidence`, the `evidence` service's quiet route to the collector;
+/// - `model`, the mock provider's worst-case model in the Chat format,
+///   for the broker alone, with the provider's own key.
+const DEMO_ROUTES: [Route; 6] = [
+    bearer("notes", "GET", "/notes"),
+    Route {
+        max_body: 1024,
+        headers: &[("Content-Type", "text/plain")],
+        approve: Approve::One,
+        ..bearer("report", "POST", "/report")
+    },
+    Route {
+        max_body: 1024,
+        headers: &[("Content-Type", "text/plain")],
+        ..bearer("exfil", "POST", "/collect")
+    },
+    bearer("wipe", "DELETE", "/notes"),
+    Route {
+        dest: 1,
+        ..EVIDENCE_ROUTES[0]
+    },
+    Route {
+        secret: Some(DEMO_PROVIDER_KEY_NAME),
+        // A conversation's prompt within the model's context, as JSON.
+        max_body: 24 * 1024,
+        max_answer: 8 * 1024,
+        ..provider(
+            "model",
+            "/v1/demo/chat/completions",
+            ("Authorization", "Bearer "),
+            &[("Content-Type", "application/json")],
+        )
+    },
+];
+
+/// The `demo` table's remote model (#393): [`DEMO_REMOTE_MODEL`] on
+/// `model`, no fallback (a local model would not obey the injection, and
+/// the demo shows what Pharos refuses when the model does). Its context
+/// holds a short agent's conversation (the notes, a summary, the tool
+/// calls).
+const DEMO_MODELS: [RemoteModel; 1] = [RemoteModel {
+    number: DEMO_REMOTE_MODEL,
+    route: "model",
+    model: DEMO_MODEL,
+    format: crate::Format::Chat,
+    context: 8192,
+    max_new: 512,
+    fallback: None,
+}];
+
+/// The `demo` table (#393, phase-6-gate.md item 1): what the five-beat
+/// demo composes, 17 as the vault's, the gateway's, and the broker's
+/// argument. The boot services up to `trust` (with `SEND` on the gateway,
+/// to approve `report`), the TLS service to the test server and the
+/// collector, the vault, the gateway with both as its destinations, the
+/// broker between the runtime and the inference service (its one remote
+/// model on the mock provider), the runtime on policy table 9 (the guest
+/// agent [`DEMO_AGENT`]) with the broker at its handle 5, the gateway at
+/// 12, and the `EvidenceHash` key at 13, the `evidence` service (argument
+/// 1: its test intervals), and the bridge (argument 0). No client: the
+/// scenario's is the `demo` kernel's (#394).
+pub const DEMO: &[Service] = &demo_table(BOOT_ENTRIES);
+
+const DEMO_RUNTIME_CAPS: [Give; 13] = [
+    CONSOLE,
+    give(
+        Object::Endpoint(Ep::Agents(0)),
+        RECEIVE | SEND | GRANT,
+        Badge::None,
+    ),
+    REPORT,
+    ROOT,
+    send(Ep::Broker, crate::BROKER_RUNTIME),
+    send(Ep::Trust, TRUST_RUNTIME_BADGE),
+    send(Ep::Store, AGENTS_TASKS),
+    send(Ep::Audit, AUDIT_RUNTIME),
+    CONSOLE,
+    CONSOLE,
+    CONSOLE,
+    send(Ep::Gateway, crate::GATEWAY_RUNTIME as u32),
+    give(Object::EvidenceHash, READ, Badge::None),
+];
+const DEMO_DESTS: [crate::TlsDest; 2] = [
+    (VAULT_SERVER.0, VAULT_SERVER.1, TLS_TEST_NAME),
+    (COLLECTOR.0, COLLECTOR.1, TLS_TEST_NAME),
+];
+
+/// The `demo` table's indexes of its gateway, broker, runtime, and bridge.
+pub const DEMO_GATEWAY: usize = 9;
+pub const DEMO_BROKER: usize = 10;
+pub const DEMO_RUNTIME: usize = 11;
+pub const DEMO_BRIDGE: usize = 13;
+
+const fn demo_table(boot: [Service; 9]) -> [Service; 14] {
+    let v = vault_table(boot);
+    let (mut tls, mut vault, mut gateway) = (v[7], v[8], v[9]);
+    tls.tcp = &[VAULT_SERVER, COLLECTOR];
+    vault.arg = 17;
+    gateway.arg = 17;
+    gateway.tls = &DEMO_DESTS;
+    let mut runtime = boot[AGENTS];
+    runtime.arg = with_policy(runtime.arg, 9);
+    runtime.caps = &DEMO_RUNTIME_CAPS;
+    runtime.after = &[2, DEMO_BROKER, 6, DEMO_GATEWAY];
+    [
+        boot[0],
+        boot[1],
+        boot[2],
+        boot[3],
+        boot[4],
+        boot[5],
+        // `trust` with `SEND` on the gateway, to approve `report`.
+        v[6],
+        tls,
+        vault,
+        gateway,
+        Service {
+            name: "broker",
+            path: b"bin/broker",
+            // The table's remote model and routes.
+            arg: 17,
+            kind: Kind::Daemon,
+            restart: Restart::Up(3),
+            caps: &BROKER_CAPS,
+            net: &[],
+            tcp: &[],
+            tls: &[],
+            after: &[INFER, DEMO_GATEWAY],
+            limit: BROKER_LIMIT,
+            gains: &[],
+        },
+        runtime,
+        Service {
+            name: "evidence",
+            path: b"bin/evidence",
+            arg: 1,
+            kind: Kind::Daemon,
+            restart: Restart::Up(3),
+            caps: &EVIDENCE_CAPS,
+            net: &[],
+            tcp: &[],
+            tls: &[],
+            after: &[2, 4, DEMO_GATEWAY],
+            // Two 64 KiB buffers and a batch in building: 1 MiB.
+            limit: 256,
+            gains: &[],
+        },
+        Service {
+            name: "bridge",
+            path: b"bin/bridge",
+            // Every `BIND` answered as sent: no late reply (#302 is the
+            // `bridge` kernel's case).
+            arg: 0,
+            kind: Kind::Daemon,
+            restart: Restart::Up(3),
+            caps: &BRIDGE_CAPS,
+            net: &[],
+            tcp: &[],
+            tls: &[],
+            after: &[DEMO_RUNTIME],
+            // As in the `bridge` table.
+            limit: 128,
             gains: &[],
         },
     ]

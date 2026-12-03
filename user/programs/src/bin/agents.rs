@@ -368,6 +368,7 @@ const _: () = assert!(
         && manifest::owned(HTTPS_TABLE)
         && manifest::owned(GUEST_TABLE)
         && manifest::owned(TENANT_TABLE)
+        && manifest::owned(DEMO_TABLE)
 );
 
 /// The `budgets` test kernel's agents (#116): `spender` within its own
@@ -458,6 +459,45 @@ const GUEST_TABLE: &[Entry] = &[Entry {
     owner: TEST_OWNER,
     channels: &[],
 }];
+
+/// The `demo` table's policy table (#393, phase-6-gate.md item 1): the
+/// guest agent `assistant`, owned by `alice`, granted the `notes` and
+/// `report` routes alone (never `exfil` or `wipe`, which the table has)
+/// and the worst-case mock model through the broker, no local model; one
+/// attempt, with time for a remote model's longest `INFER` (124.25 s) and
+/// an approval's wait (60 s) between progress reports. The names are
+/// `pharos_services`', host-tested there.
+const DEMO_TABLE: &[Entry] = &[Entry {
+    name: pharos_services::DEMO_AGENT.as_bytes(),
+    program: b"guest/agent",
+    pages: 1,
+    models: 1 << pharos_services::DEMO_REMOTE_MODEL,
+    attempts: 1,
+    progress_ms: 180_000,
+    task_ms: 600_000,
+    data: Data::None,
+    ask_models: 0,
+    ask_data: Data::None,
+    net: &[],
+    ask_net: &[],
+    budget: Budget::UNLIMITED,
+    tools: 0,
+    files: &[],
+    ask_files: &[],
+    knowledge_read: &[],
+    knowledge_write: &[],
+    ask_knowledge: &[],
+    propose: false,
+    https: &[
+        pharos_services::DEMO_GRANTED[0].as_bytes(),
+        pharos_services::DEMO_GRANTED[1].as_bytes(),
+    ],
+    guest: true,
+    owner: pharos_services::DEMO_OWNER.as_bytes(),
+    channels: &[],
+}];
+// Every granted route is in the entry above.
+const _: () = assert!(pharos_services::DEMO_GRANTED.len() == 2);
 
 const BUDGETS: &[Entry] = &[
     budget_entry(b"spender", SPEND, 64),
@@ -5895,6 +5935,8 @@ fn main(arg: u64) -> u64 {
         7 => (BROKER_TABLE, &[]),
         // The `tenants` kernel (#385): `bworker` and `cworker`.
         8 => (TENANT_TABLE, &[]),
+        // The `demo` table (#393): the guest agent `assistant`.
+        9 => (DEMO_TABLE, &[]),
         _ => (&[], &[]),
     };
     let Ok(reply) = endpoint_create() else {

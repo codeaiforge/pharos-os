@@ -27,6 +27,7 @@ run python3 scripts/check-links.py
 run python3 -m unittest -q scripts/test_bench_inference.py
 run python3 -m unittest -q scripts/test_guest_image.py
 run python3 -m unittest -q guest/test_pharos_bridge.py
+run python3 -m unittest -q scripts/test_vault_test_server.py
 
 # The CI `msrv` job: the same host builds and tests on the minimum supported
 # Rust. Runs only if that toolchain is installed (rustup toolchain install

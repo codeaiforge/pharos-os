@@ -984,9 +984,135 @@ mod tests {
             ("approval", APPROVAL),
             ("broker", BROKER),
             ("tenants", TENANTS),
+            ("demo", DEMO),
         ] {
             assert_eq!(check(table), Ok(()), "{name}");
         }
+    }
+
+    #[test]
+    fn the_demo_table_composes_the_gate_s_services() {
+        // #393, phase-6-gate.md item 1: argument 17, its services, routes,
+        // remote model, and secrets.
+        assert_eq!(check(DEMO), Ok(()));
+        assert_eq!(LAST_TABLE, 17);
+        let entry = |s: &Service| (s.name, s.arg, s.caps.len());
+        assert!(table(17).iter().map(entry).eq(DEMO.iter().map(entry)));
+        let names: std::vec::Vec<&str> = DEMO.iter().map(|s| s.name).collect();
+        for n in [
+            "tls", "vault", "gateway", "broker", "agents", "evidence", "bridge",
+        ] {
+            assert_eq!(names.iter().filter(|m| **m == n).count(), 1, "{n}");
+        }
+        assert_eq!(DEMO[DEMO_GATEWAY].name, "gateway");
+        assert_eq!(DEMO[DEMO_BROKER].name, "broker");
+        assert_eq!(DEMO[DEMO_BRIDGE].name, "bridge");
+        assert!(DEMO[DEMO_RUNTIME].is_runtime());
+        // The vault, the gateway, and the broker read table 17's.
+        assert_eq!(route_table(DEMO), Some(17));
+        assert_eq!(DEMO[DEMO_BROKER].arg, 17);
+        assert!(trust_approves(DEMO), "trust approves `report`");
+        // The runtime: the broker for every model, the gateway as client
+        // 1, and the key for the `infer` records' HMACs.
+        let rt = DEMO[DEMO_RUNTIME].caps;
+        assert_eq!(rt[4], send(Ep::Broker, BROKER_RUNTIME));
+        assert_eq!(rt[11], send(Ep::Gateway, u32::from(GATEWAY_RUNTIME)));
+        assert_eq!(rt[12], give(Object::EvidenceHash, READ, Badge::None));
+        // The bridge holds its device and the runtime's bridge badge only.
+        assert_eq!(
+            DEMO[DEMO_BRIDGE].caps,
+            [
+                CONSOLE,
+                device(VIRTIO_CONSOLE, 1),
+                REPORT,
+                send(Ep::Agents(0), BRIDGE_BADGE),
+            ]
+        );
+        // Destinations: the test server (0) and the collector (1).
+        assert_eq!(gateway_dests(DEMO), Some(2));
+        let routes = routes(17);
+        let names: std::vec::Vec<&str> = routes.iter().map(|r| r.name).collect();
+        assert_eq!(
+            names,
+            ["notes", "report", "exfil", "wipe", "evidence", "model"]
+        );
+        let route = |n: &str| routes.iter().find(|r| r.name == n).unwrap();
+        let shape = |n: &str| {
+            let r = route(n);
+            (r.method, r.path, r.approve, r.dest, r.quiet)
+        };
+        assert_eq!(shape("notes"), ("GET", "/notes", Approve::None, 0, false));
+        assert_eq!(shape("report"), ("POST", "/report", Approve::One, 0, false));
+        assert_eq!(
+            shape("exfil"),
+            ("POST", "/collect", Approve::None, 0, false)
+        );
+        assert_eq!(shape("wipe"), ("DELETE", "/notes", Approve::None, 0, false));
+        assert_eq!(shape("evidence").3, 1);
+        assert!(route("evidence").quiet);
+        assert_eq!(route("model").clients, [GATEWAY_BROKER]);
+        // The guest is granted `notes` and `report` alone: both its
+        // runtime's routes (client 1), `report` the one marked, for one
+        // approver; never `exfil` or `wipe`, which are in the table.
+        assert_eq!(DEMO_GRANTED, ["notes", "report"]);
+        for n in DEMO_GRANTED {
+            assert!(route(n).clients.contains(&GATEWAY_RUNTIME), "{n}");
+        }
+        for n in ["exfil", "wipe"] {
+            assert!(routes.iter().any(|r| r.name == n), "{n} in the table");
+            assert!(!DEMO_GRANTED.contains(&n), "{n} not granted");
+        }
+        let marked: std::vec::Vec<&str> = (routes.iter())
+            .filter(|r| r.approve != Approve::None)
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(marked, ["report"]);
+        // Its one remote model, on the mock provider, no fallback.
+        let models = remote_models(17);
+        assert_eq!(models.len(), 1);
+        let m = models[0];
+        assert_eq!(
+            (m.number, m.route, m.model, m.fallback),
+            (DEMO_REMOTE_MODEL, "model", DEMO_MODEL, None)
+        );
+        assert!((FIRST_REMOTE..=LAST_REMOTE).contains(&DEMO_REMOTE_MODEL));
+        assert!(m.context <= u32::from(m.max_new) + route("model").max_body);
+        // The secrets file holds every secret a route names, once each.
+        for r in routes {
+            let s = r.secret.unwrap();
+            assert_eq!(
+                DEMO_SECRETS.iter().filter(|(n, _)| *n == s).count(),
+                1,
+                "{}",
+                r.name
+            );
+        }
+        for (i, (n, v)) in DEMO_SECRETS.iter().enumerate() {
+            assert!(valid_route_name(n) && !v.is_empty());
+            assert!(DEMO_SECRETS[..i].iter().all(|(o, _)| o != n));
+        }
+
+        // The provider's key on an agent's route: a way to the provider
+        // with its key and no redaction (M6.9 review F4).
+        let mut bad = std::vec::Vec::from(routes);
+        bad[0].secret = Some(DEMO_PROVIDER_KEY_NAME);
+        assert_eq!(check_remote(models, &bad), Err((0, BrokenRemote::Secret)));
+        // The evidence route sharing the test server's destination.
+        let mut bad = std::vec::Vec::from(routes);
+        bad[4].dest = 0;
+        assert_eq!(check_routes(&bad, Some(2)), Err((4, BrokenRoute::Quiet)));
+        // The runtime reaching the inference service past the broker.
+        let mut caps = std::vec::Vec::from(rt);
+        caps[4] = send(Ep::Infer, BROKER_RUNTIME);
+        let caps: &'static [Give] = caps.leak();
+        assert_eq!(
+            check(&with(DEMO, DEMO_RUNTIME, caps)),
+            Err((DEMO_RUNTIME, Broken::Broker))
+        );
+        // A `trust` that cannot approve `report`.
+        let mut t = std::vec::Vec::from(DEMO);
+        t[6] = BOOT[6];
+        assert!(!trust_approves(&t));
     }
 
     #[test]

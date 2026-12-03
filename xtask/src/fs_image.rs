@@ -243,8 +243,9 @@ pub fn bad_programs(elf: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 /// kernel's two (#126, #127), the `injection` kernel's (#129), and the
 /// `channels` kernel's four (#133), the `groups` kernel's three (#134),
 /// the `knowledge_agents` kernel's two (#144), and the `poison` kernel's
-/// (#146), and the `tenants` kernel's two (#385).
-pub const TEST_MANIFESTS: [(&str, &str); 43] = [
+/// (#146), the `tenants` kernel's two (#385), and the `demo` table's
+/// guest agent (#393).
+pub const TEST_MANIFESTS: [(&str, &str); 44] = [
     // The `vault` kernel's (#284): its routes but `other`, which is not
     // asked for; `once` (#382) is keyed.
     (
@@ -258,6 +259,14 @@ pub const TEST_MANIFESTS: [(&str, &str); 43] = [
         "# The bridge kernel's Tier 3 guest agent (#298, #300), model 2 since #391.\nmanifest = 1\nname = guest\n\
          program = guest/agent\npages = 1\nmodels = 2\nattempts = 2\nprogress_ms = 60000\n\
          task_ms = 120000\ndata = none\nnet =\nhttps = items\n",
+    ),
+    // The `demo` table's Tier 3 guest agent (#393): `notes` and `report`,
+    // the worst-case mock model through the broker; never `exfil` or `wipe`.
+    (
+        "agents/assistant.manifest",
+        "# The demo table's guest agent (#393).\nmanifest = 1\nname = assistant\n\
+         program = guest/agent\npages = 1\nmodels = 36\nattempts = 1\nprogress_ms = 180000\n\
+         task_ms = 600000\ndata = none\nnet =\nhttps = notes, report\n",
     ),
     (
         "agents/worker.manifest",
@@ -602,6 +611,33 @@ pub(crate) mod tests {
         let image = Image::mount(&program_test_image(&programs)[..]).map(|i| i.entries().count());
         // The program, its bad copies, and the agents test kernel's manifests.
         assert_eq!(image, Ok(11 + TEST_MANIFESTS.len()));
+    }
+
+    #[test]
+    fn the_demo_agent_s_manifest_grants_its_two_routes_and_model() {
+        // #393: what the `demo` table's runtime entry grants, no more.
+        let (_, text) = TEST_MANIFESTS
+            .iter()
+            .find(|(p, _)| *p == "agents/assistant.manifest")
+            .expect("the demo agent's manifest");
+        let m = pharos_proto::manifest::parse(text.as_bytes()).expect("a valid manifest");
+        assert_eq!(m.name, pharos_services::DEMO_AGENT.as_bytes());
+        assert_eq!(m.program, b"guest/agent");
+        assert_eq!(m.models, 1 << pharos_services::DEMO_REMOTE_MODEL);
+        let granted: Vec<&[u8]> = pharos_services::DEMO_GRANTED
+            .iter()
+            .map(|r| r.as_bytes())
+            .collect();
+        assert_eq!(m.https.as_slice(), &granted[..]);
+        for r in m.https.as_slice() {
+            assert!(
+                (pharos_services::routes(17).iter()).any(|t| t.name.as_bytes() == *r),
+                "a granted route the table has"
+            );
+            assert!(*r != b"exfil" && *r != b"wipe");
+        }
+        assert_eq!(m.tools, 0);
+        assert!(m.files.as_slice().is_empty() && m.channels.as_slice().is_empty());
     }
 
     #[test]

@@ -74,7 +74,7 @@ pub const THREE_TENANTS: [Tenant; 3] = [
 /// [`THREE_TENANTS`] in the `tenants` kernel's, none in the others.
 pub fn tenants(arg: u64) -> &'static [Tenant] {
     match arg {
-        0 | 5..=7 | 11..=15 => &ONE_TENANT,
+        0 | 5..=7 | 11..=15 | 17 => &ONE_TENANT,
         16 => &THREE_TENANTS,
         _ => &[],
     }
