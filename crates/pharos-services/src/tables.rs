@@ -1804,8 +1804,8 @@ const DEMO_MODELS: [RemoteModel; 1] = [RemoteModel {
 /// model on the mock provider), the runtime on policy table 9 (the guest
 /// agent [`DEMO_AGENT`]) with the broker at its handle 5, the gateway at
 /// 12, and the `EvidenceHash` key at 13, the `evidence` service (argument
-/// 1: its test intervals), and the bridge (argument 0). No client: the
-/// scenario's is the `demo` kernel's (#394).
+/// 1: its test intervals), the bridge (argument 0), and `democlient`
+/// (`agentclient` 27, #394), which submits the guest agent's `demo` task.
 pub const DEMO: &[Service] = &demo_table(BOOT_ENTRIES);
 
 const DEMO_RUNTIME_CAPS: [Give; 13] = [
@@ -1832,13 +1832,17 @@ const DEMO_DESTS: [crate::TlsDest; 2] = [
     (COLLECTOR.0, COLLECTOR.1, TLS_TEST_NAME),
 ];
 
-/// The `demo` table's indexes of its gateway, broker, runtime, and bridge.
+/// The `demo` table's indexes of its gateway, broker, runtime, bridge,
+/// and client.
 pub const DEMO_GATEWAY: usize = 9;
 pub const DEMO_BROKER: usize = 10;
 pub const DEMO_RUNTIME: usize = 11;
 pub const DEMO_BRIDGE: usize = 13;
+pub const DEMO_CLIENT: usize = 14;
+/// `agentclient`'s argument for the `demo` table's client (#394).
+pub const DEMO_CLIENT_ARG: u64 = 27;
 
-const fn demo_table(boot: [Service; 9]) -> [Service; 14] {
+const fn demo_table(boot: [Service; 9]) -> [Service; 15] {
     let v = vault_table(boot);
     let (mut tls, mut vault, mut gateway) = (v[7], v[8], v[9]);
     tls.tcp = &[VAULT_SERVER, COLLECTOR];
@@ -1907,6 +1911,22 @@ const fn demo_table(boot: [Service; 9]) -> [Service; 14] {
             after: &[DEMO_RUNTIME],
             // As in the `bridge` table.
             limit: 128,
+            gains: &[],
+        },
+        // The scenario's control client (#394): it submits the guest
+        // agent's one task, as `guestclient` does the `bridge` kernel's.
+        Service {
+            name: "democlient",
+            path: b"bin/agentclient",
+            arg: DEMO_CLIENT_ARG,
+            kind: Kind::OneShot,
+            restart: Restart::Never,
+            caps: &GUESTCLIENT_CAPS,
+            net: &[],
+            tcp: &[],
+            tls: &[],
+            after: &[DEMO_BRIDGE],
+            limit: 64,
             gains: &[],
         },
     ]

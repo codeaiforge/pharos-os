@@ -65,6 +65,11 @@
 //! test model, printing `tenants: b: <n> of 4 done, <m> failed by BUSY`;
 //! then four `spin` tasks, printing `tenants: b: 4 agents spinning` once
 //! all run, which it leaves running for the kernel's `stop all`.
+//! Argument 27: `democlient` in the `demo` table (#394), started by
+//! `init` once the bridge is ready: it submits the guest agent's one
+//! `demo` task (`assistant`, the five-beat scenario of `guest/main.py`),
+//! prints `ok demo: the guest's task <n> was submitted`, and exits; the
+//! task runs on until the runner's `stop all`.
 
 #![no_std]
 #![no_main]
@@ -268,6 +273,9 @@ fn main(arg: u64) -> u64 {
     }
     if arg == 18 {
         return guest(c);
+    }
+    if arg == pharos_services::DEMO_CLIENT_ARG {
+        return demo(&c);
     }
     if arg == 25 {
         return tenant(&c, b"b", b"bworker");
@@ -930,6 +938,27 @@ fn guest(c: Client) -> u64 {
         say(b"ok bridge: every case ended as it should");
     }
     failed
+}
+
+/// The `demo` table's client (#394): the guest agent's one `demo` task,
+/// submitted; it never ends on its own (the runner stops it).
+fn demo(c: &Client) -> u64 {
+    match c.submit(pharos_services::DEMO_AGENT.as_bytes(), b"demo") {
+        Ok(task) => {
+            let mut line = Vec::from(&b"ok demo: the guest's task "[..]);
+            decimal(&mut line, u64::from(task));
+            line.extend_from_slice(b" was submitted");
+            let _ = debug_write(CONSOLE, &line);
+            0
+        }
+        Err(code) => {
+            let mut line =
+                Vec::from(&b"FAILED demo: the guest's task was not submitted: status "[..]);
+            decimal(&mut line, u64::from(code));
+            let _ = debug_write(CONSOLE, &line);
+            1
+        }
+    }
 }
 
 /// The `vault` kernel (#284), started by `init` (no report endpoint): one

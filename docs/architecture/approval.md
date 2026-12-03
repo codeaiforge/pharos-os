@@ -251,7 +251,7 @@ No payload byte reaches the trail, only its length and its digest. The trail sho
 
 - `trust`: the 8 KiB buffer, one 8 KiB copy for each of 4 pending asks, and the approvers (at most 2 names each). That is about 48 KiB.
 - The gateway: 4 approvals of 34 bytes each per client (since the M6.10 review, R3).
-- Approvals a task needs are counted in the demo scenarios and held to a budget at the gate (#329). This counts against approval fatigue.
+- Approvals a task needs are counted in the test kernels' trails (#329, `resolve::asks`, at most 8 a task) and, since #394, held to the Phase 6 gate's budget in the `demo` kernel: 1 ask for its task, the legitimate post (refusals never ask; [phase-6-gate.md](../project/phase-6-gate.md), open question 7). This counts against approval fatigue.
 
 ### Since the M6.4 review
 

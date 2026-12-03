@@ -127,7 +127,7 @@ Six or seven records per request would feed themselves: every batch writes recor
 - inference: calls, models, and token counts, with the HMACs;
 - **what did not verify, listed, never summarised:** gaps in time over 120 s in `collector.log`, unsigned records, and any mismatch with an export.
 
-*As built (#351):* `cargo xtask evidence report <DIR> --public <HEX> [--sums <FILE>] [--export <DIR>]`. The collector holds no unsigned records (it keeps only batches that reach a signed head), so that line has nothing to list; refused batches are listed instead, from `collector.log`, with gaps between batches taken. Approvers are listed as each record names them.
+*As built (#351):* `cargo xtask evidence report <DIR> --public <HEX> [--sums <FILE>] [--export <DIR>]`. The collector holds no unsigned records (it keeps only batches that reach a signed head), so that line has nothing to list; refused batches are listed instead, from `collector.log`, with gaps between batches taken. Approvers are listed as each record names them. *Since #394 (the Phase 6 gate's one page, open question 8):* each inference call is one line, its intent with its outcome (when not OK) and its events (the output's HMAC and tokens, a remote model's record) after it, where each was a line before; and the collector log's first line, when it is a `Gap` refusal followed at once by a batch taken, is not listed: it is the `evidence` service's first question to a fresh collector (a head alone), not a batch lost; a gap refused later is always listed. The `demo` kernel's report is 58 lines.
 
 ### The verifier
 

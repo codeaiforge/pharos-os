@@ -264,16 +264,27 @@ fn utc(secs: u64) -> String {
 }
 
 /// Gaps over `limit` seconds between batches the collector took, and
-/// every batch it refused, from `collector.log`.
+/// every batch it refused, from `collector.log`, but the log's first line
+/// when it is a `Gap` with a batch taken at once after (#394): the
+/// `evidence` service's first question to a fresh collector, a head alone,
+/// which the collector refuses as a gap, telling it where to start. A gap
+/// refused later is always listed.
 fn log_findings(dir: &Path, limit: u64) -> Vec<String> {
     let text = fs::read_to_string(dir.join("collector.log")).unwrap_or_default();
     let mut out = Vec::new();
     let mut last_ok: Option<u64> = None;
-    for line in text.lines() {
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
         let Some((t, what)) = line.split_once(' ') else {
             continue;
         };
         let Ok(t) = t.parse::<u64>() else { continue };
+        let taken_next = (lines.get(i + 1))
+            .and_then(|l| l.split_once(' '))
+            .is_some_and(|(_, w)| w.starts_with("ok "));
+        if i == 0 && what == "refused Gap" && taken_next {
+            continue;
+        }
         if what.starts_with("ok ") {
             if let Some(prev) = last_ok
                 && t.saturating_sub(prev) > limit
@@ -354,6 +365,10 @@ pub fn report(
         // Each attempt's owner, and its last `infer` event's tokens.
         let mut owners: BTreeMap<(u32, u8), String> = BTreeMap::new();
         let mut last: BTreeMap<(u32, u8), Option<(u64, u64)>> = BTreeMap::new();
+        // Each attempt's open inference call: its line in the section, to
+        // which the call's outcome and events are added, one line a call
+        // (#394: the demo's report fits a page).
+        let mut calls: BTreeMap<(u32, u8), usize> = BTreeMap::new();
         for bytes in &b.records {
             let Some(r) = Record::parse(bytes) else {
                 continue;
@@ -443,10 +458,24 @@ pub fn report(
                     infer.1 += i;
                     infer.2 += o;
                 }
-                sections
-                    .entry("Inference (HMACs only)")
-                    .or_default()
-                    .push(line);
+                let section = sections.entry("Inference (HMACs only)").or_default();
+                match (e.kind, calls.get(&attempt)) {
+                    (Kind::Intent, _) => {
+                        calls.insert(attempt, section.len());
+                        section.push(line);
+                    }
+                    // Its outcome: said only if not OK.
+                    (Kind::Outcome, Some(&at)) => {
+                        if e.outcome != outcome::OK {
+                            section[at] += &format!("; {}", outcome_name(e.outcome));
+                        }
+                    }
+                    (Kind::Event, Some(&at)) => {
+                        let d = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+                        section[at] += &format!("; {d}");
+                    }
+                    _ => section.push(line),
+                }
             }
         }
     }
@@ -720,6 +749,14 @@ mod tests {
             "## Agents and owners\n\n- boot 1 #0 client 3: worker start owner alice policy compiled"
         ));
         assert!(md.contains("**Inference:** 1 calls, 233 prompt tokens, 17 generated tokens."));
+        // A call on one line: its intent, then its events (#394).
+        assert!(
+            md.contains(
+                "## Inference (HMACs only)\n\n- boot 1 #1 client 3: worker infer model 1 \
+             p0123456789abcdef0123456789abcdef; ofedcba9876543210fedcba9876543210 233 17\n\n"
+            ),
+            "{md}"
+        );
         assert!(md.contains("## Refusals\n\n- boot 1 #3 client 3: worker grant over \"budget\""));
         assert!(md.contains("- no batch taken from 2026-11-30 "), "{md}");
         assert!(md.contains("(300 s)"));
@@ -807,6 +844,38 @@ mod tests {
         let md = report(&dir2, &public, None, None).unwrap();
         assert!(!md.contains("## Remote models"));
         let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&dir2));
+    }
+
+    #[test]
+    fn a_gap_taken_at_once_after_is_the_service_asking() {
+        // #394: the `evidence` service's first head alone, refused as a
+        // gap by a fresh collector, then the records from there, taken.
+        let (dir, public) = collector("asked", &trail());
+        fs::write(
+            dir.join("collector.log"),
+            "1796000000 refused Gap\n1796000001 ok 1 4\n1796000002 refused Gap\n1796000003 ok 5 8\n",
+        )
+        .unwrap();
+        let md = report(&dir, &public, None, None).unwrap();
+        let unverified = md.split("## What did not verify").nth(1).unwrap();
+        // Only the first line is the service asking: a later gap is listed,
+        // though a batch was taken after it.
+        assert_eq!(unverified.matches("refused Gap").count(), 1, "{md}");
+        assert!(
+            unverified.contains(&format!("{}: refused Gap", utc(1_796_000_002))),
+            "{md}"
+        );
+        fs::write(
+            dir.join("collector.log"),
+            "1796000000 refused Gap\n1796000001 ok 1 4\n",
+        )
+        .unwrap();
+        let md = report(&dir, &public, None, None).unwrap();
+        assert!(
+            md.contains("Nothing: no gap over 120 s, no refused batch."),
+            "{md}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -171,6 +171,10 @@ name = "bridge"
 harness = false
 
 [[test]]
+name = "demo"
+harness = false
+
+[[test]]
 name = "classes"
 harness = false
 

@@ -115,8 +115,8 @@ pub fn skip(cell: &Cell, kernel: &str) -> Option<&'static str> {
         // The boot check covers the BIOS boot's firmware and memory map.
         "boot_info" if cell.bios => Some("checks that 64-bit UEFI booted it"),
         // Two VMs; the guest's Python takes 70 s under TCG (bridge.md,
-        // decided open question 4).
-        "bridge" if cell.name != "kvm" => {
+        // decided open question 4). The demo too (#394).
+        "bridge" | "demo" if cell.name != "kvm" => {
             Some("runs a guest VM beside Pharos, in the kvm cell only")
         }
         _ => None,
@@ -199,15 +199,17 @@ mod tests {
         }
         assert!(skip(bios, "system").is_none());
         assert!(skip(&CELLS[0], "recovery").is_none());
-        // The bridge kernel only under KVM.
-        assert!(tests.join("bridge.rs").is_file());
-        for cell in &CELLS {
-            assert_eq!(
-                skip(cell, "bridge").is_none(),
-                cell.name == "kvm",
-                "{}",
-                cell.name
-            );
+        // The bridge and demo kernels only under KVM (#394).
+        for kernel in ["bridge", "demo"] {
+            assert!(tests.join(format!("{kernel}.rs")).is_file(), "{kernel}");
+            for cell in &CELLS {
+                assert_eq!(
+                    skip(cell, kernel).is_none(),
+                    cell.name == "kvm",
+                    "{kernel} in {}",
+                    cell.name
+                );
+            }
         }
     }
 }

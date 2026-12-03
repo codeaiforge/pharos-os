@@ -1008,6 +1008,24 @@ mod tests {
         assert_eq!(DEMO[DEMO_BROKER].name, "broker");
         assert_eq!(DEMO[DEMO_BRIDGE].name, "bridge");
         assert!(DEMO[DEMO_RUNTIME].is_runtime());
+        // #394: the client last, a control client of the runtime alone,
+        // started once the bridge is ready.
+        assert_eq!(DEMO.len(), DEMO_CLIENT + 1);
+        let client = DEMO[DEMO_CLIENT];
+        assert_eq!(
+            (client.name, client.path, client.arg, client.kind),
+            (
+                "democlient",
+                &b"bin/agentclient"[..],
+                DEMO_CLIENT_ARG,
+                Kind::OneShot
+            )
+        );
+        assert_eq!(
+            client.caps,
+            [CONSOLE, send(Ep::Agents(0), CONTROL_BADGES.start)]
+        );
+        assert_eq!(client.after, [DEMO_BRIDGE]);
         // The vault, the gateway, and the broker read table 17's.
         assert_eq!(route_table(DEMO), Some(17));
         assert_eq!(DEMO[DEMO_BROKER].arg, 17);

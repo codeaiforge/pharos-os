@@ -21,6 +21,7 @@ mod bench;
 mod bridge;
 mod collector;
 mod console;
+mod demo;
 mod echo;
 mod evidence;
 mod fs_image;
@@ -6983,6 +6984,8 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         timeout.max(IDENTITY_TIMEOUT)
     } else if name == TENANTS_TEST {
         timeout.max(TENANTS_TIMEOUT)
+    } else if name == demo::TEST {
+        timeout.max(demo::TIMEOUT)
     } else if name == S1_TEST {
         timeout.max(S1_TIMEOUT)
     } else if name == SOAK_TEST {
@@ -7027,9 +7030,14 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         || slotted
     {
         kernel_modules(paths, &programs)?
-    } else if name == BRIDGE_TEST {
+    } else if name == BRIDGE_TEST || name == demo::TEST {
         // The boot image, with the test authority as its one root and the
-        // guest agent's manifest (#298, #300).
+        // guest agent's manifest (#298, #300), or the demo's (#394).
+        let manifest = if name == demo::TEST {
+            "agents/assistant.manifest"
+        } else {
+            "agents/guest.manifest"
+        };
         let mut files = programs.clone();
         files.push((
             "system/tls/roots".into(),
@@ -7037,7 +7045,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         ));
         files.extend(
             (fs_image::TEST_MANIFESTS.iter())
-                .filter(|(path, _)| *path == "agents/guest.manifest")
+                .filter(|(path, _)| *path == manifest)
                 .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec())),
         );
         kernel_modules(paths, &files)?
@@ -7136,14 +7144,22 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         extra.extend(["-fw_cfg".into(), arg]);
     }
     // The collector (#352), on the host's loopback, which slirp gives the
-    // guest as 10.0.2.2; stopped on the kernel's cue.
-    let _collector = if name == EVIDENCE_TEST {
+    // guest as 10.0.2.2; stopped on the `evidence` kernel's cue, or once
+    // the boot is over (the `demo` kernel's, whose report is made from its
+    // copy, #394). The `demo` kernel's secrets file holds every secret its
+    // routes name.
+    let boot_over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let collector = if name == EVIDENCE_TEST || name == demo::TEST {
         let file = out.join("secrets");
-        let text = format!(
-            "{} {}\n",
-            pharos_services::COLLECTOR_TOKEN_NAME,
-            pharos_services::COLLECTOR_TOKEN_VALUE
-        );
+        let text = if name == demo::TEST {
+            demo::secrets()
+        } else {
+            format!(
+                "{} {}\n",
+                pharos_services::COLLECTOR_TOKEN_NAME,
+                pharos_services::COLLECTOR_TOKEN_VALUE
+            )
+        };
         fs::write(&file, text).map_err(io_err("cannot write", &file))?;
         let mut arg = OsString::from(format!("name={SECRETS_NAME},file="));
         arg.push(&file);
@@ -7153,9 +7169,13 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         let c = collector::Collector::open(&dir, sign::anchor_public(&TEST_DEVICE_KEY))?;
         let listener = collector::bind(&format!("127.0.0.1:{}", pharos_services::COLLECTOR.1))?;
         let _ = fs::remove_file(&log);
-        let (tls, serial) = (out.join("tls"), log.clone());
+        let (tls, serial, over) = (out.join("tls"), log.clone(), boot_over.clone());
+        let cue = (name == EVIDENCE_TEST).then_some(EVIDENCE_STOP);
         Some(std::thread::spawn(move || {
-            let stop = || fs::read_to_string(&serial).is_ok_and(|l| l.contains(EVIDENCE_STOP));
+            let stop = || {
+                over.load(std::sync::atomic::Ordering::Relaxed)
+                    || cue.is_some_and(|c| fs::read_to_string(&serial).is_ok_and(|l| l.contains(c)))
+            };
             collector::serve_until(
                 c,
                 &listener,
@@ -7172,6 +7192,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         || name == APPROVAL_TEST
         || name == BRIDGE_TEST
         || name == BROKER_TEST
+        || name == demo::TEST
     {
         Some(vault_server::start(&out.join("tls"), &out.join("secrets"))?)
     } else {
@@ -7180,7 +7201,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
     // The guest beside Pharos (#297): it starts once Pharos's QEMU made the
     // socket, and both are checked over QMP while they run; a failed check
     // stops both.
-    let guest = if name == BRIDGE_TEST {
+    let guest = if name == BRIDGE_TEST || name == demo::TEST {
         guest(paths, None)?;
         for f in [
             bridge::SOCKET,
@@ -7241,6 +7262,8 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         BROKER_TEST,
         // The guest agent's model (#391).
         BRIDGE_TEST,
+        // The broker's local side and the trail (#394).
+        demo::TEST,
     ];
     if service_store.contains(&name.as_str()) {
         store_image::service(&out.join(STORE_IMAGE))?;
@@ -7310,6 +7333,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         MANAGE_TEST => (MANAGE_SCRIPT, &[]),
         COMPROMISED_TEST => (COMPROMISED_SCRIPT, COMPROMISED_REFUSED),
         TENANTS_TEST => (TENANTS_SCRIPT, TENANTS_REFUSED),
+        demo::TEST => (demo::SCRIPT, demo::REFUSED),
         AIFAIL_TEST => (AIFAIL_SCRIPT, &[]),
         HOTPLUG_TEST => (HOTPLUG_SCRIPT, &[]),
         recovery::UPDATE_TEST => (recovery::UPDATE_SCRIPT, &[]),
@@ -7325,6 +7349,12 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 store_image::seed_person(&out.join(STORE_IMAGE), who)?;
             }
         }
+        // The demo's agent's owner and its approver (#394).
+        if name == demo::TEST {
+            for who in [pharos_services::DEMO_OWNER, pharos_services::DEMO_APPROVER] {
+                store_image::seed_person(&out.join(STORE_IMAGE), who)?;
+            }
+        }
         if name == TENANTS_TEST {
             tenants_store(&out.join(STORE_IMAGE))?;
         }
@@ -7336,9 +7366,13 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 Some(console::fresh(&out, console::QMP)?),
                 Some(log.as_path()),
             )
-        } else if name == SOAK_TEST || name == POLICY_TEST || name == TENANTS_TEST {
+        } else if name == SOAK_TEST
+            || name == POLICY_TEST
+            || name == TENANTS_TEST
+            || name == demo::TEST
+        {
             // The kernel cues each cycle's commands, each bundle, or
-            // `stop all` (#385) on serial.
+            // `stop all` (#385, #394) on serial.
             let _ = fs::remove_file(&log);
             (None, Some(log.as_path()))
         } else {
@@ -7374,6 +7408,18 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         g.join()
             .map_err(|_| "the guest's launcher panicked".to_owned())?
     });
+    // The boot is over: the collector stops, and the `demo` kernel's
+    // report is made from its copy once it has.
+    boot_over.store(true, std::sync::atomic::Ordering::Relaxed);
+    let collector = match collector {
+        Some(c) if name == demo::TEST => Some(
+            c.join()
+                .map_err(|_| "the collector panicked".to_owned())
+                .and_then(|r| r),
+        ),
+        _ => None,
+    };
+    let mut transcript = String::new();
     let typed = script.map_or(Ok(()), |s| {
         s.finish(refused).and_then(|output| {
             // The soak's would be hours of it, the serial log's lines too.
@@ -7385,6 +7431,15 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
             }
             if name == SOAK_TEST && run.status == Some(QEMU_EXIT_SUCCESS) {
                 soak_checks(&out.join(STORE_IMAGE), &output, &clean_log(&run.log))?;
+            }
+            if name == demo::TEST {
+                if let Some(took) = s.took(demo::STOP_STEP) {
+                    println!(
+                        "  stop all answered {} ms after it was typed (runner's wall time)",
+                        took.as_millis()
+                    );
+                }
+                transcript = output.clone();
             }
             if name == AUDIT_TEST {
                 audit_checks(&out.join(STORE_IMAGE), &output)?;
@@ -7522,6 +7577,17 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
                 &clean_log(&run.log),
                 &out.join("tls").join("vault-server.log"),
             )
+        } else if name == demo::TEST {
+            if let Some(Err(e)) = &guest {
+                return Err(e.clone());
+            }
+            match collector {
+                Some(Err(e)) => Err(format!("the collector failed: {e}")),
+                Some(Ok(())) if run.status == Some(QEMU_EXIT_SUCCESS) => {
+                    demo::checks(&out, &transcript, &clean_log(&run.log))
+                }
+                _ => Ok(()),
+            }
         } else if let Some(g) = &guest {
             if let Err(e) = g {
                 return Err(e.clone());

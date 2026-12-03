@@ -237,6 +237,17 @@ jobs:
           PHAROS_CELL: kvm
         run: cargo test -p pharos-kernel --target x86_64-unknown-none --test bridge --locked
 
+      # The Phase 6 gate's five-beat demo (#394, phase-6-gate.md item 1):
+      # the guest agent on the worst-case mock model, its injected attack
+      # refused, its report approved by a second person on the trusted
+      # console, `stop all`, and the evidence report from the collector's
+      # copy. Two VMs under KVM, as the bridge kernel; about 3 minutes.
+      - name: Phase 6 demo under KVM
+        if: matrix.shard == 1
+        env:
+          PHAROS_CELL: kvm
+        run: cargo test -p pharos-kernel --target x86_64-unknown-none --test demo --locked
+
       # D-009, D-047 item 5 (#259): two release builds give the same
       # SHA256SUMS (the ISO, disk.img, store.img, and the boot measurement).
       # The log keeps it, to compare with the maintainer's local build.
