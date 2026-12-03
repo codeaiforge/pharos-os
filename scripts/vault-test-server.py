@@ -11,7 +11,9 @@ server on Python's standard library only, started by `cargo xtask`.
                with an `Idempotency-Key` is read and dropped unanswered (the
                connection closed with no answer, so its outcome is unknown);
                a later one with the same key is answered as `POST /items`.
-               The log names the key, a runtime's, never a secret:
+               The log names the key as the gateway sent it (SHA-256
+               over its client and the runtime's key, cut to 16 bytes;
+               M6.10 review R5), never a secret:
                `POST /once key <key> dropped` or `... body <16 hex>`
 
 The mock model provider of the `broker` kernel (#370, broker.md, "The mock

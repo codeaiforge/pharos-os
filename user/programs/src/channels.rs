@@ -15,7 +15,10 @@
 //! the last delivered), rewrites `ack`, and deletes every segment now wholly
 //! acknowledged. `load` finds the channels by listing `ch/`: what was not
 //! acknowledged comes again, with the same number (at least once, never
-//! exactly once), and the receiver discards a repeat by its number.
+//! exactly once), and the receiver discards a repeat by its number. A
+//! record that does not decode can never be delivered: it is taken as
+//! acknowledged, at load and by the `ack` of the message before it, so
+//! such records never fill a channel (M6.10 review R14).
 //!
 //! A record of format 2 (#381) also carries the message's [`Link`]: its
 //! correlation, causation, and depth, and the audit sequence of its
@@ -253,10 +256,27 @@ impl Channel {
         }
     }
 
+    /// Numbers from `acked` on with no message waiting, below the next a
+    /// message waits at (or [`Self::next`]): records that did not decode,
+    /// which can never be delivered, so they are taken as acknowledged
+    /// rather than counted against [`MAX_UNACKED`] for ever (M6.10 review
+    /// R14). Never on a stale channel, whose gaps may be messages not yet
+    /// read again.
+    fn skip_undecoded(&self, mut acked: u64) -> u64 {
+        if self.stale {
+            return acked;
+        }
+        while acked < self.next && !self.waiting.iter().any(|m| m.number == acked) {
+            acked += 1;
+        }
+        acked
+    }
+
     /// The channel as the store holds it, given its names there. Wholly
     /// acknowledged segments a crash left are deleted (a failure leaves
     /// them for later). A record that does not decode is skipped, though
-    /// it keeps its number.
+    /// it keeps its number; those at the front are taken as acknowledged
+    /// ([`Self::skip_undecoded`]), so the next `ack` stores them so.
     fn load(
         f: &mut impl Streams,
         from: &[u8],
@@ -306,6 +326,8 @@ impl Channel {
             }
         }
         c.low = lowest.map_or(c.low, |l: u64| l.min(c.low));
+        c.acked = c.skip_undecoded(c.acked);
+        c.delivered = c.acked;
         Ok(c)
     }
 }
@@ -455,10 +477,12 @@ impl Channels {
         if number >= c.delivered {
             return Err(Error::Past);
         }
-        let acked = number + 1;
+        // With the records after it that did not decode (R14).
+        let acked = c.skip_undecoded(number + 1);
         f.write(&ack_path(from, to), &encode_ack(acked))
             .map_err(|_| Error::Store)?;
         c.acked = acked;
+        c.delivered = c.delivered.max(acked);
         c.waiting.retain(|m| m.number >= acked);
         while (c.low + 1) * SEGMENT <= acked {
             if f.delete(&segment_path(from, to, c.low)).is_err() {
@@ -994,9 +1018,44 @@ mod tests {
         );
         let mut c = Channels::load(&mut f).unwrap();
         // A bad `ack` acknowledges nothing; a record that does not decode
-        // is skipped and keeps its number.
+        // is skipped and keeps its number, and is taken as acknowledged
+        // (M6.10 review R14).
         assert_eq!(got(&mut c, b"b"), m(1, "a", 1, "ok"));
-        assert_eq!(c.unacked(b"a", b"b"), 2);
+        assert_eq!(c.unacked(b"a", b"b"), 1);
+        assert_eq!(got(&mut c, b"b"), None);
+    }
+
+    #[test]
+    fn records_that_do_not_decode_never_wedge_a_channel() {
+        // M6.10 review R14: 8 that do not decode filled the channel for
+        // ever; none could be delivered, so none acknowledged.
+        let mut f = Mem::default();
+        let mut records = alloc::vec![b"junk".to_vec(); MAX_UNACKED as usize];
+        f.streams
+            .insert(segment_path(b"a", b"b", 0), records.clone());
+        let mut c = Channels::load(&mut f).unwrap();
+        assert_eq!(c.unacked(b"a", b"b"), 0);
+        assert_eq!(c.has_room(&mut f, b"a", b"b"), Ok(true));
+        assert_eq!(c.send(&mut f, b"a", b"b", 1, L, b"m"), Ok(MAX_UNACKED));
+        assert_eq!(got(&mut c, b"b"), m(MAX_UNACKED, "a", 1, "m"));
+        // Between and after messages: the ack of the one before covers
+        // them.
+        let mut f = Mem::default();
+        records[0] = encode(b"a", 1, &L, b"first");
+        records[4] = encode(b"a", 1, &L, b"fifth");
+        f.streams.insert(segment_path(b"a", b"b", 0), records);
+        let mut c = Channels::load(&mut f).unwrap();
+        assert_eq!(c.unacked(b"a", b"b"), MAX_UNACKED);
+        assert_eq!(got(&mut c, b"b"), m(0, "a", 1, "first"));
+        assert_eq!(c.ack(&mut f, b"a", b"b", 0), Ok(()));
+        assert_eq!(c.unacked(b"a", b"b"), MAX_UNACKED - 4);
+        assert_eq!(got(&mut c, b"b"), m(4, "a", 1, "fifth"));
+        assert_eq!(c.ack(&mut f, b"a", b"b", 4), Ok(()));
+        assert_eq!(c.unacked(b"a", b"b"), 0);
+        assert_eq!(got(&mut c, b"b"), None);
+        // Stored so: a restart has nothing waiting.
+        let mut c = Channels::load(&mut f).unwrap();
+        assert_eq!(c.unacked(b"a", b"b"), 0);
         assert_eq!(got(&mut c, b"b"), None);
     }
 }

@@ -90,7 +90,9 @@ pub const UNKNOWN: u8 = status::OWN + 14;
 /// (`agents::KEY`).
 pub const KEY: usize = 16;
 
-/// Most approvals the gateway holds at once (approval.md).
+/// Most approvals the gateway holds at once for one client (approval.md;
+/// per client since the M6.10 review's R3, so one tenant's cannot take
+/// another's room).
 pub const MAX_APPROVALS: usize = 4;
 /// How long an unused approval is kept (approval.md, open question 3).
 pub const APPROVAL_US: u64 = 60_000_000;

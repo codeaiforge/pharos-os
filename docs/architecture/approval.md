@@ -191,7 +191,7 @@ ask #3: fetcher task 7 (owner admin) wants an HTTPS request on route issues, 2 a
 
 *As built (#325):*
 - `APPROVED` names its route by name, as `REQUEST` does: `[1, 2, name length, name, approvers, digest (32)]`. `trust` does not know which table `init` runs, so it cannot number routes. A badge other than 3 is refused `NO_ACCESS`. A route not in the table, or not marked, is `NOT_FOUND`.
-- The table is `pharos_programs::gateway::Approvals`, host-tested: kept only if `room` allows (`NOT_FOUND`, `BUSY`) and only once recorded (`approval <route> <8 hex> by <k>`); used once, by digest, route, and at least the mark's approvers; expired after `gateway::APPROVAL_US`.
+- The table is `pharos_programs::gateway::Approvals`, host-tested: kept only if `room` allows (`NOT_FOUND`, `BUSY`) and only once recorded (`approval <route> <8 hex> by <k>`); used once, by digest, route, and at least the mark's approvers; expired after `gateway::APPROVAL_US`. *Since the M6.10 review (R3):* `room` counts `MAX_APPROVALS` (4) per gateway client, so one tenant's approvals never take another's room, refuses (`NOT_FOUND`) an approval for a client the route does not list, and a second approval of the same route and bytes replaces only the same client's.
 - *Since the M6.4 review (F10, #331):* **an approval is bound to the client that may use it.** `APPROVED` carries the gateway client after the route name: `[1, 2, name length, name, client, approvers, digest (32)]` (0 is refused). Every HTTPS ask reaches `trust` from the runtime, for a request the runtime sends as its own gateway client, so `trust` always names `pharos_services::GATEWAY_RUNTIME` (1). The gateway refuses a client outside its own (`NOT_FOUND`), records `approval <route> <8 hex> by <k> for c<client>`, and `take` matches the requesting client too. So an approval left by a call the agent gave up can no longer be used by another client the route lists, such as test client 2. **A limit:** it is not bound to the call within the runtime: for its 60 s, another of the runtime's requests with the same route and the same bytes, which people approved, could use it. Binding the call would need the ask's number in `REQUEST`.
 - The use is a record of its own before the intent, `approved <route> <8 hex>`, not part of the intent's detail, whose 64 bytes are already full. A refusal is `c<client> <route> status 45`.
 - `Route::approve` (`pharos_services::Approve`: `None`, `One`, `Two`), `None` on every route but the `vault` table's `approved`. `check_routes` refuses a marked route whose longest approved bytes (`longest_request`) are over 4 KiB (`BrokenRoute::Approvable`). A host test requires every table with a marked route to give `trust` `SEND` on the gateway with badge `GATEWAY_TRUST` (3, 4 since #366, 7 since #378; `trust_approves`), and in tables 11 and 12 it is `trust`'s handle 7.
@@ -250,7 +250,7 @@ No payload byte reaches the trail, only its length and its digest. The trail sho
 ### Budgets
 
 - `trust`: the 8 KiB buffer, one 8 KiB copy for each of 4 pending asks, and the approvers (at most 2 names each). That is about 48 KiB.
-- The gateway: 4 approvals of 34 bytes each.
+- The gateway: 4 approvals of 34 bytes each per client (since the M6.10 review, R3).
 - Approvals a task needs are counted in the demo scenarios and held to a budget at the gate (#329). This counts against approval fatigue.
 
 ### Since the M6.4 review

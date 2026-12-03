@@ -20,6 +20,8 @@ use pharos_proto::status;
 use pharos_proto::trust::{self, Command, MAX_NAME, SLOTS, agent_ref};
 use pharos_user::Handle;
 
+use crate::output::Limit;
+
 /// Most tenants.
 pub const TENANTS: usize = trust::TENANTS;
 /// Approval numbers a runtime may have open at once; the last
@@ -275,6 +277,71 @@ pub fn owner_status(found: Option<&Person>, t: u8) -> u8 {
     }
 }
 
+/// `trust`'s answer to tenant `t`'s runtime's `OWNER` for what reading
+/// the person gave (`None`: no store), and whether to keep the name among
+/// the owners `person remove` refuses (#311): kept only for `OK`, so a
+/// name the runtime asks about that is another tenant's, or asked while
+/// the store failed (`BUSY`), never makes that person unremovable (M6.10
+/// review R7).
+pub fn owner_answer<E>(read: Option<Result<Option<Person>, E>>, t: u8) -> (u8, bool) {
+    let answer = match read {
+        Some(Ok(found)) => owner_status(found.as_ref(), t),
+        _ => status::BUSY,
+    };
+    (answer, answer == status::OK)
+}
+
+/// What `person remove` does after reading the person (#379, M6.10 review
+/// R8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    /// No such person: the removal goes on and says so.
+    Absent,
+    /// A person of this tenant: removed only if the person logged in
+    /// manages it ([`may_manage`]).
+    Check(u8),
+    /// The record could not be read: refused, never removed unchecked.
+    Unread,
+}
+
+/// [`Removal`] for what reading the person gave.
+pub fn removal<E>(read: &Result<Option<Person>, E>) -> Removal {
+    match read {
+        Ok(Some(p)) => Removal::Check(p.tenant),
+        Ok(None) => Removal::Absent,
+        Err(_) => Removal::Unread,
+    }
+}
+
+/// Whether a person of tenant `person` may have `c` shown: `more` and
+/// `show` of an ask only of their own tenant's, as answering it (M6.10
+/// review R9); every other command is [`may_type`]'s.
+pub fn may_see(person: u8, c: &Command<'_>) -> bool {
+    match c {
+        Command::More(n) | Command::Show(n) => may_answer(person, n.tenant),
+        _ => true,
+    }
+}
+
+/// The rate of the console lines each tenant's runtime's messages make
+/// (#228): one [`Limit`] per tenant, so one runtime's flood never takes
+/// the lines of another (M6.10 review R6).
+#[derive(Default)]
+pub struct Lines {
+    limits: [Limit; TENANTS],
+}
+
+impl Lines {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Tenant `t`'s rate; none past the last tenant.
+    pub fn get(&mut self, t: u8) -> Option<&mut Limit> {
+        self.limits.get_mut(usize::from(t))
+    }
+}
+
 /// Whether a person of tenant `person` may answer, revoke for, or load a
 /// policy into tenant `t`'s runtime (#379): only their own tenant's.
 pub fn may_answer(person: u8, t: u8) -> bool {
@@ -430,6 +497,70 @@ mod tests {
         assert!(!may_answer(0, 1));
         assert!(may_answer(2, 2));
         assert!(may_manage(0, 3) && may_manage(1, 1) && !may_manage(1, 0) && !may_manage(1, 2));
+    }
+
+    #[test]
+    fn only_an_owner_of_the_runtime_s_tenant_is_kept() {
+        // M6.10 review R7: `person remove` refuses only a kept owner.
+        let mut bob = Person::new(b"bob", b"", [0; 32], 1, [0; 32]).unwrap();
+        bob.tenant = 1;
+        let read = |p: Option<Person>| Some(Ok::<_, ()>(p));
+        assert_eq!(owner_answer(read(Some(bob.clone())), 1), (status::OK, true));
+        assert_eq!(
+            owner_answer(read(Some(bob.clone())), 0),
+            (status::NO_ACCESS, false)
+        );
+        assert_eq!(owner_answer(read(None), 1), (status::NOT_FOUND, false));
+        assert_eq!(owner_answer(Some(Err(())), 1), (status::BUSY, false));
+        assert_eq!(owner_answer::<()>(None, 1), (status::BUSY, false));
+    }
+
+    #[test]
+    fn a_person_not_read_is_not_removed() {
+        // M6.10 review R8: fail closed.
+        let mut bob = Person::new(b"bob", b"", [0; 32], 1, [0; 32]).unwrap();
+        bob.tenant = 2;
+        assert_eq!(removal::<()>(&Ok(Some(bob))), Removal::Check(2));
+        assert_eq!(removal::<()>(&Ok(None)), Removal::Absent);
+        assert_eq!(removal(&Err(())), Removal::Unread);
+    }
+
+    #[test]
+    fn an_ask_is_shown_only_to_its_tenant_s_people() {
+        // M6.10 review R9: `more` and `show` as answering.
+        for line in [&b"more 3"[..], b"show 3"] {
+            assert!(may_see(0, &command(line)));
+            assert!(!may_see(1, &command(line)), "{line:?}");
+        }
+        for line in [&b"more 1/3"[..], b"show 1/3"] {
+            assert!(may_see(1, &command(line)));
+            assert!(!may_see(0, &command(line)), "{line:?}");
+            assert!(!may_see(2, &command(line)), "{line:?}");
+        }
+        assert!(may_see(1, &command(b"stop all")));
+    }
+
+    #[test]
+    fn each_tenant_s_runtime_lines_have_their_own_rate() {
+        // M6.10 review R6: tenant 1's flood leaves tenant 0's lines.
+        let mut l = Lines::new();
+        let t = 5_000_000;
+        let shown = |l: &mut Lines, k: u8| (0..100).filter(|_| l.get(k).unwrap().admit(t)).count();
+        assert_eq!(shown(&mut l, 1) as u64, crate::output::BURST);
+        assert_eq!(shown(&mut l, 0) as u64, crate::output::BURST);
+        assert_eq!(shown(&mut l, 3) as u64, crate::output::BURST);
+        assert!(l.get(TENANTS as u8).is_none());
+    }
+
+    #[test]
+    fn the_table_s_runtime_badges_are_the_runtime_s() {
+        // M6.10 review R4: what `check` holds other entries to.
+        use pharos_proto::agents;
+        let control = pharos_services::CONTROL_BADGES;
+        assert_eq!(control, agents::CONTROL..agents::GUEST);
+        assert_eq!(pharos_services::BRIDGE_BADGE, agents::BRIDGE);
+        assert!(!control.contains(&agents::TRUST));
+        assert!((1..=agents::SLOTS as u32).all(|s| !control.contains(&s)));
     }
 
     #[test]

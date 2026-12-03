@@ -296,6 +296,31 @@ fn badge_tenant(g: &Give, index: usize) -> Option<usize> {
     })
 }
 
+/// The badges an entry other than a runtime may hold `SEND` on a
+/// runtime's endpoint with (M6.10 review R4): a control client's,
+/// `pharos_proto::agents::CONTROL` up to its `GUEST` (a guest attempt's,
+/// which only the runtime gives), never an agent's slot (1 to 16) nor
+/// `trust`'s channel (`agents::TRUST`, 0x80).
+pub const CONTROL_BADGES: core::ops::Range<u32> = 0x100..0x80_0000;
+/// The bridge service's badge there (`pharos_proto::agents::BRIDGE`,
+/// #298), the one other a table gives.
+pub const BRIDGE_BADGE: u32 = 0x81;
+
+/// Whether `badge` is one an entry other than a runtime may hold on a
+/// runtime's endpoint ([`CONTROL_BADGES`], [`BRIDGE_BADGE`]).
+fn control_badge(badge: u32) -> bool {
+    CONTROL_BADGES.contains(&badge) || badge == BRIDGE_BADGE
+}
+
+/// The tenant and badge of `g` (entry `index`) if it is `SEND` on a
+/// tenant's runtime endpoint.
+fn agents_send(g: &Give, index: usize) -> Option<(u8, u32)> {
+    match g.object {
+        Object::Endpoint(Ep::Agents(t)) if g.rights & SEND != 0 => Some((t, g.badge.value(index))),
+        _ => None,
+    }
+}
+
 /// Whether a runtime of tenant `t` may hold `g` (entry `index`): only its
 /// own tenant's endpoint and badges, the network service (handle 9, its
 /// agents' datagrams), and what holds no tenant's anything.
@@ -332,6 +357,15 @@ pub(crate) fn check_table(table: &[Service]) -> Result<(), (usize, crate::Broken
             None => {
                 if s.caps.iter().any(|g| badge_tenant(g, i).is_some()) {
                     return Err((i, Broken::TenantBadge));
+                }
+                // A control client of one tenant's runtime at most, with a
+                // control client's badge (M6.10 review R4).
+                let mut tenant = None;
+                for (t, b) in s.caps.iter().filter_map(|g| agents_send(g, i)) {
+                    if !control_badge(b) || tenant.is_some_and(|u| u != t) {
+                        return Err((i, Broken::TenantBadge));
+                    }
+                    tenant = Some(t);
                 }
             }
         }
@@ -731,6 +765,36 @@ mod tests {
         let mut table = BOOT.to_vec();
         table[K].caps = caps.leak();
         assert_eq!(check(&table), Err((K, Broken::TenantBadge)));
+    }
+
+    #[test]
+    fn another_entry_is_a_control_client_of_one_runtime_at_most() {
+        // M6.10 review R4: `SEND` on runtimes' endpoints counts as their
+        // tenants'; one tenant's at most, with a control client's badge.
+        const K: usize = crate::INFER;
+        let with = |gs: &[Give]| {
+            let mut caps = BOOT[K].caps.to_vec();
+            caps.extend_from_slice(gs);
+            let mut table = BOOT.to_vec();
+            table[K].caps = caps.leak();
+            check(&table)
+        };
+        let bad = Err((K, Broken::TenantBadge));
+        assert_eq!(with(&[send(Ep::Agents(1), 0x101)]), Ok(()));
+        assert_eq!(with(&[send(Ep::Agents(1), BRIDGE_BADGE)]), Ok(()));
+        let last = CONTROL_BADGES.end - 1;
+        assert_eq!(with(&[send(Ep::Agents(1), last)]), Ok(()));
+        // Two of one tenant's are one tenant's.
+        let two = [send(Ep::Agents(2), 0x101), send(Ep::Agents(2), 0x102)];
+        assert_eq!(with(&two), Ok(()));
+        for t in 1..MAX_TENANTS as u8 {
+            let g = [send(Ep::Agents(0), 0x101), send(Ep::Agents(t), 0x102)];
+            assert_eq!(with(&g), bad, "tenants 0 and {t}");
+        }
+        // An agent's slot, `trust`'s channel, a guest attempt's.
+        for b in [1, 16, 0x80, CONTROL_BADGES.end, 0xff_ffff] {
+            assert_eq!(with(&[send(Ep::Agents(1), b)]), bad, "badge {b:#x}");
+        }
     }
 
     #[test]

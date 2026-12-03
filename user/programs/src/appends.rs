@@ -1,8 +1,11 @@
 //! The audit service's per-client rate of appends (#354, M6.7 review F4):
 //! a compromised service holding an audit client (the TLS service, the
 //! vault, the gateway, `evidence`) cannot fill the trail at once. `init`,
-//! `trust`, and each tenant's runtime (#378) are not limited: they are the trusted base,
-//! and a refused append refuses the person's or agent's action. An append
+//! `trust`, and tenant 0's runtime are not limited: they are the trusted
+//! base, and a refused append refuses the person's or agent's action.
+//! Tenants 1 to 3's runtimes (#378) are limited, each at its own rate, so
+//! one tenant cannot fill the trail every tenant shares (M6.10 review R2);
+//! a refused append fails that tenant's action closed. An append
 //! over the rate answers `OVER_LIMIT` (the caller fails closed, as on
 //! `UNWRITABLE`), and the count refused is recorded before the client's
 //! next append taken.
@@ -19,9 +22,13 @@ use crate::output::Limit;
 pub const BURST: u64 = 128;
 pub const EVERY_US: u64 = 50_000;
 
-/// Whether appends from `client` are limited.
+/// Whether appends from `client` are limited: all but the trusted base's,
+/// tenant 0's runtime among them (M6.10 review R2).
 pub fn limited(c: u8) -> bool {
-    !matches!(c, client::AUDIT | client::INIT | client::TRUST) && !client::RUNTIMES.contains(&c)
+    !matches!(
+        c,
+        client::AUDIT | client::INIT | client::TRUST | client::RUNTIME
+    )
 }
 
 /// Whether an append may be taken.
@@ -35,9 +42,10 @@ pub enum Admit {
     No,
 }
 
-/// One rate per limited client: 4 to 7 each, any other badge shared.
+/// One rate per limited client: 4 to 7 and tenants 1 to 3's runtimes (8
+/// to 10) each, any other badge shared.
 pub struct Appends {
-    limits: [Limit; 5],
+    limits: [Limit; 8],
 }
 
 impl Default for Appends {
@@ -49,7 +57,7 @@ impl Default for Appends {
 impl Appends {
     pub const fn new() -> Self {
         Self {
-            limits: [const { Limit::rate(BURST, EVERY_US) }; 5],
+            limits: [const { Limit::rate(BURST, EVERY_US) }; 8],
         }
     }
 
@@ -60,8 +68,8 @@ impl Appends {
             return Admit::Yes { dropped: 0 };
         }
         let slot = match c {
-            4..=7 => usize::from(c - 4),
-            _ => 4,
+            4..=10 => usize::from(c - 4),
+            _ => 7,
         };
         let limit = &mut self.limits[slot];
         if limit.admit(now) {
@@ -130,14 +138,23 @@ mod tests {
     #[test]
     fn the_trusted_base_is_not_limited() {
         let mut a = Appends::new();
-        // Every tenant's runtime as tenant 0's (#378).
-        assert_eq!(client::RUNTIMES, [client::RUNTIME, 8, 9, 10]);
-        let tenants = client::RUNTIMES;
-        for c in [client::INIT, client::TRUST].into_iter().chain(tenants) {
+        for c in [client::INIT, client::TRUST, client::RUNTIME] {
             for _ in 0..10 * BURST {
                 assert_eq!(a.admit(c, 0), Admit::Yes { dropped: 0 });
             }
         }
+        // Tenants 1 to 3's runtimes are not the trusted base: each is
+        // held to its own rate (M6.10 review R2).
+        assert_eq!(client::RUNTIMES, [client::RUNTIME, 8, 9, 10]);
+        for c in &client::RUNTIMES[1..] {
+            for _ in 0..BURST {
+                assert_eq!(a.admit(*c, 0), Admit::Yes { dropped: 0 });
+            }
+            assert_eq!(a.admit(*c, 0), Admit::No, "client {c}");
+        }
+        // None takes another's, nor the badges shared by unknown ones.
+        assert_eq!(a.admit(11, 0), Admit::Yes { dropped: 0 });
+        assert_eq!(a.admit(client::GATEWAY, 0), Admit::Yes { dropped: 0 });
         assert_eq!(
             dropped_detail(6, 12),
             b"client 6: 12 over the rate, refused"

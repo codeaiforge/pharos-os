@@ -137,6 +137,18 @@ pub mod wait {
             || (now.writable && !before.writable)
     }
 
+    /// The client's own doing on a connection (`TCP_POLL` read from it,
+    /// `TCP_WRITE` wrote to it): what is left to read and whether it can
+    /// still send become what was seen, so what the network brings before
+    /// the next look is news against them (M6.10 review R13). Else bytes
+    /// arriving after a read, fewer than were seen before it, or room
+    /// coming back after a write filled what was seen with room, would go
+    /// untold until the next change.
+    pub fn acted<S>(seen: &mut Seen<S>, queued: usize, writable: bool) {
+        seen.queued = queued;
+        seen.writable = writable;
+    }
+
     /// What to do with a `TCP_WAIT`.
     #[derive(Debug, PartialEq, Eq)]
     pub enum Wait<H> {
@@ -186,9 +198,57 @@ pub mod wait {
         }
     }
 
+    /// What a message on the TLS service's endpoint is while it waits in
+    /// `TCP_WAIT` (M6.10 review R1).
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Woken {
+        /// The network service's answer: `ok` if it took the wait (`[OK]`),
+        /// else it refuses `TCP_WAIT`. Never a request, whatever it holds.
+        News { ok: bool },
+        /// A client's request, or `init`'s: handled as one.
+        Request,
+    }
+
+    /// Which a message with `badge` and bytes `msg` is, for a caller whose
+    /// own `SEND` on its endpoint has badge `own`
+    /// (`pharos_proto::tls::OWN_BADGE`): the call's one-shot reply is
+    /// derived from that `SEND`, so the network service's answer, and only
+    /// it, carries `own`. A capability it carries is the caller's to let
+    /// go; it is never a reply capability to answer on.
+    pub fn woken(badge: u32, own: u32, msg: &[u8]) -> Woken {
+        if badge == own {
+            Woken::News {
+                ok: msg == [pharos_proto::net::OK],
+            }
+        } else {
+            Woken::Request
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn only_the_network_service_s_answer_carries_the_own_badge() {
+            use pharos_proto::tls::{MAX_CLIENTS, OWN_BADGE, op};
+            let own = OWN_BADGE;
+            // Not `init`'s, no client's, and the table's.
+            assert_eq!(own, pharos_services::TLS_OWN_BADGE);
+            assert!(own > u32::from(u8::MAX) && own > u32::from(MAX_CLIENTS));
+            let ok = [pharos_proto::net::OK];
+            assert_eq!(woken(own, own, &ok), Woken::News { ok: true });
+            assert_eq!(woken(own, own, &[9]), Woken::News { ok: false });
+            // What the network service sends with a capability, shaped as
+            // `init`'s `ALLOW`, is still only its answer (review R1).
+            let allow = [1, op::ALLOW, 1, 0, 10, 0, 2, 2, 0x50, 0, 1, b'x'];
+            assert_eq!(woken(own, own, &allow), Woken::News { ok: false });
+            // `init`'s and each client's requests are requests.
+            for badge in 0..=u32::from(MAX_CLIENTS) {
+                assert_eq!(woken(badge, own, &allow), Woken::Request);
+                assert_eq!(woken(badge, own, &ok), Woken::Request);
+            }
+        }
 
         fn seen(state: u8, refused: bool, queued: usize, writable: bool) -> Seen<u8> {
             Seen {
@@ -216,6 +276,23 @@ pub mod wait {
             );
             let full = seen(1, false, 10, false);
             assert!(news(&full, &before), "room again");
+        }
+
+        #[test]
+        fn what_comes_after_the_client_s_own_doing_is_news() {
+            // M6.10 review R13: between two looks the client reads all 10
+            // bytes and 5 more arrive; then it fills the send buffer and
+            // room comes back. Each is news against what it left.
+            let mut seen_ = seen(1, false, 10, true);
+            acted(&mut seen_, 0, true);
+            assert!(news(&seen_, &seen(1, false, 5, true)), "bytes after a read");
+            let mut seen_ = seen(1, false, 0, true);
+            acted(&mut seen_, 0, false);
+            assert!(news(&seen_, &seen(1, false, 0, true)), "room after a write");
+            // What it left, unchanged, is not.
+            let mut seen_ = seen(1, false, 10, true);
+            acted(&mut seen_, 4, false);
+            assert!(!news(&seen_, &seen(1, false, 4, false)));
         }
 
         #[test]

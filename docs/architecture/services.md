@@ -245,6 +245,8 @@ For example, the inference service's entry reads `Give(DebugConsole, WRITE, None
 - every `SEND` on an endpoint is badged with a number that is not 0: badge 0 is `init`'s own (`RELEASE`, `ALLOW`, `RUNTIME`, `LIMIT`, and its audit records), and no service may send as `init`;
 - one receiver per endpoint, the service named for it;
 - a badge appears once per endpoint across a table (two services with one badge would be one client);
+- *since the M6.10 review (R1):* the TLS service's own `SEND` on its endpoint, the reply endpoint of its `TCP_WAIT` calls, carries `TLS_OWN_BADGE` (0x100), and no other entry's does (`Broken::TlsBadge`): unbadged, the network service's answer came as `init`'s;
+- *since the M6.10 review (R4):* an entry other than a runtime holds `SEND` on one tenant's runtime endpoints at most, each with a control client's badge (`CONTROL_BADGES`) or the bridge's (`Broken::TenantBadge`, [tenants.md](tenants.md));
 - `GRANT` only with `RECEIVE` on the runtime's own endpoint (it hands each agent a badged `SEND`);
 - device rights only on devices, each device to one service, `READ` only on `Root`, `WRITE` only on `DebugConsole`;
 - every daemon has `Endpoint(Events)` with `Own`, and no one-shot does.

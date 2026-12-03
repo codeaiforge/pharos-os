@@ -459,6 +459,11 @@ pub enum Broken {
     BadgeZero,
     /// Two capabilities on one endpoint with the same badge.
     SameBadge,
+    /// `SEND` on the TLS service's endpoint that is its own without
+    /// [`TLS_OWN_BADGE`], or another entry's with it: the network
+    /// service's answer to its `TCP_WAIT` comes with that badge, and
+    /// unbadged it would be taken as `init`'s (M6.10 review R1).
+    TlsBadge,
     /// A second receiver, or a receiver other than the service named for
     /// the endpoint.
     Receiver,
@@ -861,6 +866,12 @@ pub fn check(table: &[Service]) -> Result<(), (usize, Broken)> {
             // Its own endpoint may be unbadged: no one else receives there.
             if g.rights & SEND != 0 && g.badge.value(i) == 0 && g.rights & RECEIVE == 0 {
                 return fail(Broken::BadgeZero);
+            }
+            // But not the TLS service's: its own `SEND` carries its own
+            // badge, and only its own does (M6.10 review R1).
+            let own = g.rights & RECEIVE != 0;
+            if e == Ep::Tls && g.rights & SEND != 0 && own != (g.badge.value(i) == TLS_OWN_BADGE) {
+                return fail(Broken::TlsBadge);
             }
         }
     }
@@ -1268,6 +1279,55 @@ mod tests {
                 "table {n}: only the broker is gateway client 3"
             );
         }
+    }
+
+    #[test]
+    fn the_tls_service_s_own_send_carries_its_own_badge() {
+        // M6.10 review R1: the network service's answer to `TCP_WAIT`
+        // comes with the badge of the TLS service's own `SEND`; unbadged,
+        // it was taken as `init`'s `ALLOW`.
+        assert_eq!(check(VAULT), Ok(()));
+        let own = |b| give(Object::Endpoint(Ep::Tls), RECEIVE | SEND, b);
+        for (n, t) in (0..=LAST_TABLE).map(|n| (n, table(n))) {
+            for (i, s) in t.iter().enumerate().filter(|(_, s)| s.name == "tls") {
+                assert!(
+                    s.caps.contains(&own(Badge::Fixed(TLS_OWN_BADGE))),
+                    "table {n}"
+                );
+                let k = s
+                    .caps
+                    .iter()
+                    .position(|g| *g == own(Badge::Fixed(TLS_OWN_BADGE)));
+                let k = k.unwrap();
+                for bad in [
+                    Badge::None,
+                    Badge::Fixed(1),
+                    Badge::Fixed(TLS_OWN_BADGE + 1),
+                ] {
+                    let mut caps = std::vec::Vec::from(s.caps);
+                    caps[k] = own(bad);
+                    let caps: &'static [Give] = std::vec::Vec::leak(caps);
+                    let mut changed = std::vec::Vec::from(t);
+                    changed[i].caps = caps;
+                    assert_eq!(
+                        check(&changed),
+                        Err((i, Broken::TlsBadge)),
+                        "table {n}: {bad:?}"
+                    );
+                }
+            }
+        }
+        // A client holding the TLS service's own badge.
+        let mut t = std::vec::Vec::from(VAULT);
+        let g = t.iter().position(|s| s.name == "gateway").unwrap();
+        let caps: std::vec::Vec<Give> = (t[g].caps.iter())
+            .map(|c| match c.object {
+                Object::Endpoint(Ep::Tls) => send(Ep::Tls, TLS_OWN_BADGE),
+                _ => *c,
+            })
+            .collect();
+        t[g].caps = std::vec::Vec::leak(caps);
+        assert_eq!(check(&t), Err((g, Broken::TlsBadge)));
     }
 
     #[test]

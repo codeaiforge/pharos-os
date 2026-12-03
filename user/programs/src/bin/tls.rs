@@ -5,8 +5,10 @@
 //! the destination's name, and refuses anything else.
 //!
 //! Capabilities, in handle order: 1 the debug console, 2 the virtio-rng
-//! device, 3 `RECEIVE` on its endpoint (a client's badge is its number,
-//! 1 to 8; badge 0 is `init`'s), 4 `init`'s report endpoint, 5 `READ` on
+//! device, 3 `RECEIVE` and `SEND` on its endpoint (a client's badge is its
+//! number, 1 to 8; badge 0 is `init`'s; its own `SEND` has
+//! `tls::OWN_BADGE`, which only the network service's answer to its
+//! `TCP_WAIT` carries), 4 `init`'s report endpoint, 5 `READ` on
 //! the root filesystem (for `system/tls/roots`), 6 `SEND` on the network
 //! service with the TCP destinations, 7 `SEND` on the audit service as
 //! client 4 (without it every `OPEN` is `NO_AUDIT`).
@@ -32,6 +34,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+use pharos_programs::net::wait;
 use pharos_programs::output::Limit;
 use pharos_programs::virtio_rng::Rng;
 use pharos_proto::audit::{self, Entry, Kind, action, outcome};
@@ -270,18 +273,25 @@ impl Service {
         }
         match call_timeout(NET, &msg[..n], SERVICE, buf, left) {
             // The network service's answer: it comes through the call's
-            // one-shot reply, so with no capability and this endpoint's own
-            // badge, 0; a client's request carries its reply capability.
-            Ok(Received::Message {
-                len,
-                cap: 0,
-                badge: 0,
-            }) => {
-                if buf.get(..len) != Some(&[net::OK][..]) {
-                    say(b"tls: the network service refused TCP_WAIT; polling instead");
-                    self.waits = false;
+            // one-shot reply, derived from this service's own `SEND`, so
+            // with its badge, `OWN_BADGE`, which no client's or `init`'s
+            // request has (M6.10 review R1). Never handled as a request; a
+            // capability it carries is let go.
+            Ok(Received::Message { len, cap, badge }) => {
+                let msg = buf.get(..len).unwrap_or(&[]);
+                match wait::woken(badge, tls::OWN_BADGE, msg) {
+                    wait::Woken::Request => Ok(Received::Message { len, cap, badge }),
+                    wait::Woken::News { ok } => {
+                        if cap != 0 {
+                            let _ = delete(cap);
+                        }
+                        if !ok {
+                            say(b"tls: the network service refused TCP_WAIT; polling instead");
+                            self.waits = false;
+                        }
+                        Ok(Received::Notification(0))
+                    }
                 }
-                Ok(Received::Notification(0))
             }
             // A request already waits here.
             Err(pharos_user::Error::InUse) => receive_timeout(SERVICE, buf, 0),
@@ -352,6 +362,14 @@ impl Service {
     }
 
     fn handle(&mut self, msg: &[u8], badge: u32, cap: Handle, out: &mut [u8; 256]) {
+        // Only the network service's answer to `TCP_WAIT` has this
+        // service's own badge, and it is never a request (M6.10 review R1).
+        if badge == tls::OWN_BADGE {
+            if cap != 0 {
+                let _ = delete(cap);
+            }
+            return;
+        }
         let req = match tls::parse(msg) {
             Ok(r) => r,
             Err(why) => {

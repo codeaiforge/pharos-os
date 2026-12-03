@@ -43,18 +43,19 @@ pub fn check<'r>(
 }
 
 /// The whole request: the head, with `secret` (`prefix ‖ value`) in the
-/// route's header and the runtime's idempotency `key` in hex in the
-/// route's key header if it names one (#382), then the body.
+/// route's header and, if the route names a key header, `client`'s
+/// idempotency `key` (#382) as the server sees it ([`server_key`]) in hex,
+/// then the body.
 pub fn request(
     route: &Route,
     host: &[u8],
     target: &[u8],
     secret: &[u8],
     body: &[u8],
-    key: Option<&[u8; KEY]>,
+    (client, key): (u8, Option<&[u8; KEY]>),
 ) -> Option<Vec<u8>> {
     let mut out = vec![0u8; MAX_HEAD + body.len()];
-    let hex = key.map(key_hex);
+    let hex = key.map(|k| key_hex(&server_key(client, k)));
     let head = Head {
         method: route.method,
         target,
@@ -393,6 +394,18 @@ pub fn key(tenant: u8, task: u32, approved: &[u8]) -> [u8; KEY] {
     k
 }
 
+/// The key the server sees for gateway client `client`'s idempotency key
+/// `key` (M6.10 review R5): the first [`KEY`] bytes of SHA-256 over the
+/// client and the key, so a client cannot present a key another client
+/// sent and have the server take its request as that one's repeat. The
+/// same client's same key is the same, so a retry is still one.
+pub fn server_key(client: u8, key: &[u8; KEY]) -> [u8; KEY] {
+    let whole = pharos_crypto::sha256(&[&[client], key]);
+    let mut k = [0u8; KEY];
+    k.copy_from_slice(&whole[..KEY]);
+    k
+}
+
 /// A key in lowercase hex, as the gateway passes it to the server.
 pub fn key_hex(key: &[u8; KEY]) -> [u8; 2 * KEY] {
     let mut out = [0u8; 2 * KEY];
@@ -430,7 +443,7 @@ pub fn unanswered() -> Answered {
 /// The approvals `trust` sent (#325, approval.md): each lets one request
 /// on its route, whose approved bytes have its digest, be sent once within
 /// [`APPROVAL_US`], by the client it names (#331). At most
-/// [`MAX_APPROVALS`].
+/// [`MAX_APPROVALS`] for each client (M6.10 review R3).
 #[derive(Default)]
 pub struct Approvals {
     held: Vec<Approval>,
@@ -445,15 +458,21 @@ struct Approval {
 }
 
 impl Approvals {
-    /// Whether an approval on `route` (`None`: no such route) could be
-    /// kept now: `NOT_FOUND` for no route, `BUSY` with [`MAX_APPROVALS`]
-    /// held, else `OK`. A route the table does not mark may be marked by
-    /// an agent's manifest (`approve`, M6.4 review F4), so it takes
-    /// approvals too, though its requests need none here. Keeps nothing.
-    pub fn room(&mut self, route: Option<(u8, &Route)>, now: u64) -> u8 {
+    /// Whether an approval on `route` (`None`: no such route) for
+    /// `client` could be kept now: `NOT_FOUND` for no route or one that
+    /// does not list `client` (M6.10 review R3), `BUSY` with
+    /// [`MAX_APPROVALS`] held for that client (another client's never
+    /// count, M6.10 review R3), else `OK`. A route the table does not mark
+    /// may be marked by an agent's manifest (`approve`, M6.4 review F4), so
+    /// it takes approvals too, though its requests need none here. Keeps
+    /// nothing.
+    pub fn room(&mut self, route: Option<(u8, &Route)>, client: u8, now: u64) -> u8 {
         self.held.retain(|a| a.until > now);
+        let held = self.held.iter().filter(|a| a.client == client).count();
         match route {
-            Some(_) if self.held.len() >= MAX_APPROVALS => BUSY,
+            // One the route does not list could never use it (R3).
+            Some((_, r)) if !r.clients.contains(&client) => NOT_FOUND,
+            Some(_) if held >= MAX_APPROVALS => BUSY,
             Some(_) => OK,
             None => NOT_FOUND,
         }
@@ -461,8 +480,9 @@ impl Approvals {
 
     /// Keeps an approval of request bytes with `digest` on `route` by
     /// `approvers` people, for `client` to use, if [`Self::room`] allows;
-    /// its status. One for the same route and bytes replaces it, so one
-    /// decision never leaves two uses (M6.4 review F2).
+    /// its status. One for the same route, bytes, and client replaces it,
+    /// so one decision never leaves two uses (M6.4 review F2); another
+    /// client's stays (M6.10 review R3).
     pub fn add(
         &mut self,
         route: Option<(u8, &Route)>,
@@ -473,9 +493,9 @@ impl Approvals {
     ) -> u8 {
         if let Some((route, _)) = route {
             self.held
-                .retain(|a| !(a.route == route && a.digest == digest));
+                .retain(|a| !(a.route == route && a.client == client && a.digest == digest));
         }
-        let status = self.room(route, now);
+        let status = self.room(route, client, now);
         if let (OK, Some((route, _))) = (status, route) {
             self.held.push(Approval {
                 route,
@@ -645,6 +665,29 @@ mod tests {
                 want
             );
         }
+        // Per client (M6.10 review R3): another's full room is not this
+        // one's, and its approval of the same bytes does not replace this.
+        let shared = Route {
+            clients: &[1, 4, 5],
+            ..one
+        };
+        let s = Some((0, &shared));
+        assert_eq!(a.add(s, 4, 1, d, APPROVAL_US), OK);
+        assert_eq!(a.room(s, 4, APPROVAL_US), OK);
+        assert_eq!(a.room(s, 1, APPROVAL_US), BUSY);
+        assert_eq!(a.add(s, 1, 1, d, APPROVAL_US), BUSY);
+        assert!(a.take(4, 0, &shared, &d, APPROVAL_US), "client 4's kept");
+        assert_eq!(a.add(s, 4, 1, d, APPROVAL_US), OK);
+        assert_eq!(a.add(s, 5, 1, d, APPROVAL_US), OK);
+        assert!(
+            a.take(4, 0, &shared, &d, APPROVAL_US),
+            "not replaced by 5's"
+        );
+        assert!(a.take(5, 0, &shared, &d, APPROVAL_US));
+        // A client the route does not list gets none.
+        assert_eq!(a.room(Some((0, &one)), 4, APPROVAL_US), NOT_FOUND);
+        assert_eq!(a.add(Some((0, &one)), 4, 1, d, APPROVAL_US), NOT_FOUND);
+        assert!(!a.take(4, 0, &one, &d, APPROVAL_US));
         assert_eq!(
             &approval_detail(b"issues", &d, 1, 1)[..16],
             b"approval issues "
@@ -827,7 +870,7 @@ mod tests {
             b"/repos/a/issues",
             b"Bearer tok",
             b"{}",
-            None,
+            (1, None),
         )
         .unwrap();
         let text = core::str::from_utf8(&r).unwrap();
@@ -840,7 +883,7 @@ mod tests {
             header: ("", ""),
             ..ROUTE
         };
-        let r = request(&open, b"api.test", b"/repos/a/issues", b"", b"", None).unwrap();
+        let r = request(&open, b"api.test", b"/repos/a/issues", b"", b"", (1, None)).unwrap();
         assert!(!r.windows(13).any(|w| w == b"Authorization"));
         // The runtime's key, in hex, in the route's key header (#382);
         // none without a header, or without a key.
@@ -850,14 +893,33 @@ mod tests {
             ..ROUTE
         };
         let k = [0xab; KEY];
-        let with = |route: &Route, key| {
-            let r = request(route, b"api.test", b"/repos/a/issues", b"", b"", key).unwrap();
-            alloc::string::String::from_utf8(r).unwrap()
+        let with = |route: &Route, client, key| {
+            let r = request(
+                route,
+                b"api.test",
+                b"/repos/a/issues",
+                b"",
+                b"",
+                (client, key),
+            );
+            alloc::string::String::from_utf8(r.unwrap()).unwrap()
         };
-        let want = std::format!("\r\nIdempotency-Key: {}\r\n", "ab".repeat(KEY));
-        assert!(with(&keyed, Some(&k)).contains(&want));
-        assert!(!with(&keyed, None).contains("Idempotency-Key"));
-        assert!(!with(&ROUTE, Some(&k)).contains("Idempotency-Key"));
+        // Not the runtime's key as it is, but the client's (M6.10 review
+        // R5): one client cannot present another's.
+        let hex = |c| alloc::string::String::from_utf8(key_hex(&server_key(c, &k)).to_vec());
+        let want = |c| std::format!("\r\nIdempotency-Key: {}\r\n", hex(c).unwrap());
+        assert!(with(&keyed, 1, Some(&k)).contains(&want(1)));
+        assert!(with(&keyed, 4, Some(&k)).contains(&want(4)));
+        assert!(!with(&keyed, 1, Some(&k)).contains(&"ab".repeat(KEY)));
+        assert_ne!(server_key(1, &k), server_key(4, &k));
+        assert_ne!(server_key(1, &k), k);
+        assert_eq!(server_key(1, &k), server_key(1, &k), "a retry is one");
+        assert_eq!(
+            server_key(1, &k)[..],
+            pharos_crypto::sha256(&[&[1], &k])[..KEY],
+        );
+        assert!(!with(&keyed, 1, None).contains("Idempotency-Key"));
+        assert!(!with(&ROUTE, 1, Some(&k)).contains("Idempotency-Key"));
         let mut secret = *b"Bearer tok";
         erase(&mut secret);
         assert_eq!(secret, [0; 10]);
@@ -1057,7 +1119,8 @@ mod tests {
                     .collect();
                 if http::matches(path.as_bytes(), &target, false) {
                     assert!(
-                        request(&route, b"api.test", &target, b"Bearer v", b"", None).is_some()
+                        request(&route, b"api.test", &target, b"Bearer v", b"", (1, None))
+                            .is_some()
                     );
                 }
             }

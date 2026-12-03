@@ -325,15 +325,25 @@ const BOOT_ENTRIES: [Service; 9] = [
 /// root filesystem for its roots, the network service, then the audit
 /// service when the table has one. Its endpoint with `SEND` too: it is the
 /// reply endpoint of its `TCP_WAIT` calls, so a client's request ends the
-/// wait (#389).
+/// wait (#389). That `SEND` carries [`TLS_OWN_BADGE`], which the network
+/// service's answer then carries too: unbadged, the answer would come as
+/// `init`'s (M6.10 review R1).
 const TLS_CAPS: [Give; 6] = [
     CONSOLE,
     device(VIRTIO_RNG, 0),
-    give(Object::Endpoint(Ep::Tls), RECEIVE | SEND, Badge::None),
+    give(
+        Object::Endpoint(Ep::Tls),
+        RECEIVE | SEND,
+        Badge::Fixed(TLS_OWN_BADGE),
+    ),
     REPORT,
     ROOT,
     send(Ep::Net, TLS_NET_PORT),
 ];
+/// The badge of the TLS service's own `SEND` on its endpoint
+/// (`pharos_proto::tls::OWN_BADGE`, M6.10 review R1): no client's (1 to 8)
+/// and not `init`'s (0).
+pub const TLS_OWN_BADGE: u32 = 0x100;
 /// The TLS service's client port at the network service.
 pub const TLS_NET_PORT: u32 = 40_443;
 /// The TLS service's pages (tls.md, budgets): 4 MiB.
@@ -610,7 +620,7 @@ pub const AIFAIL: &[Service] = &rogue(BOOT_ENTRIES, INFER, 3);
 pub const COMPROMISED: &[Service] = &rogue(rogue(BOOT_ENTRIES, INFER, 1), AGENTS, 2);
 
 /// The runtime's first control client's badge (`pharos_proto::agents::CONTROL`).
-const AGENTS_CONTROL: u32 = 0x100;
+const AGENTS_CONTROL: u32 = crate::CONTROL_BADGES.start;
 
 /// The `tenants` kernel (#385, tenants.md "Testing"): the boot table's
 /// services, then three tenants ([`THREE_TENANTS`]). Tenant `a`'s runtime
@@ -1017,7 +1027,7 @@ pub const SECRETS: &[Service] = &[
 ];
 
 /// The bridge's badge at the runtime (`pharos_proto::agents::BRIDGE`).
-pub const AGENTS_BRIDGE: u32 = 0x81;
+pub const AGENTS_BRIDGE: u32 = crate::BRIDGE_BADGE;
 
 /// The `bridge` test kernel's table (#300, bridge.md): the `vault`
 /// table's services up to the runtime (the TLS service, the vault, and the

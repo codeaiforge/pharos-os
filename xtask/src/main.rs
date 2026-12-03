@@ -5709,12 +5709,22 @@ fn approval_audit(image: &Path, server_log: &Path) -> Result<()> {
     let streams = store_image::audit(image)?;
     let lines: Vec<&String> = streams.iter().flat_map(|(_, l)| l).collect();
     // #382: the runtime named the key in each intent, recorded the dropped
-    // request unknown, and asked for its retry as one.
-    let named = format!(
-        " https fetcher task 2/1 https once gateway outcome 0 once key {}",
-        &key[..16]
-    );
-    let intents = lines.iter().filter(|l| l.contains(&named)).count();
+    // request unknown, and asked for its retry as one. The server sees
+    // SHA-256 over the gateway client and the key (M6.10 review R5), never
+    // the runtime's key itself: the same each time, and not the one named.
+    let named = " https fetcher task 2/1 https once gateway outcome 0 once key ";
+    let keys: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.split_once(named).map(|(_, k)| k.get(..16).unwrap_or(k)))
+        .collect();
+    let one = keys.first().is_some_and(|k| {
+        k.len() == 16 && k.bytes().all(|b| b.is_ascii_hexdigit()) && *k != &key[..16]
+    });
+    let intents = if one && keys.iter().all(|k| *k == keys[0]) {
+        keys.len()
+    } else {
+        0
+    };
     let unknown = lines
         .iter()
         .any(|l| l.contains(" https fetcher task 2/1 ") && l.ends_with(" sent unknown"));

@@ -25,7 +25,7 @@ use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use pharos_programs::net::wait::{Seen, Wait, Waiter, news};
+use pharos_programs::net::wait::{Seen, Wait, Waiter, acted, news};
 use pharos_programs::net::{OUR_IP, STATS, stat};
 use pharos_programs::virtio_net::Net;
 use pharos_proto::net::{
@@ -537,7 +537,7 @@ impl Service {
         c.active = uptime();
         let handle = c.socket;
         let socket = self.sockets.get_mut::<tcp::Socket>(handle);
-        match socket.send_slice(&data[..n]) {
+        let out = match socket.send_slice(&data[..n]) {
             Ok(sent) => encode_count(OK, sent as u32),
             // Still connecting (`TCP_CONNECT`): nothing taken yet.
             Err(_)
@@ -549,7 +549,14 @@ impl Service {
                 encode_count(OK, 0)
             }
             Err(_) => encode_count(CLOSED, 0),
+        };
+        // What the client filled is its own doing, not news (#389); room
+        // after it is (M6.10 review R13).
+        let (queued, writable) = (socket.recv_queue(), socket.can_send());
+        if let Some(c) = self.conns[usize::from(conn)].as_mut() {
+            acted(&mut c.seen, queued, writable);
         }
+        out
     }
 
     /// `TCP_POLL`: what `TCP_READ` would answer, at once; `NOT_FOUND` if
@@ -594,6 +601,12 @@ impl Service {
             let Ok(n) = socket.recv_slice(&mut data[..n]) else {
                 return encode_count(CLOSED, 0);
             };
+            // What the client read is its own doing; bytes after it are
+            // news (M6.10 review R13).
+            let (queued, writable) = (socket.recv_queue(), socket.can_send());
+            if let Some(c) = self.conns[at].as_mut() {
+                acted(&mut c.seen, queued, writable);
+            }
             if let Some(b) = in_buffer(&self.clients[i].buffer, offset, max) {
                 b.write_bytes(offset as usize, &data[..n]);
             }

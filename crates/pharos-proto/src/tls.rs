@@ -71,6 +71,12 @@ pub mod reason {
 
 /// Most clients (badges 1 to 8).
 pub const MAX_CLIENTS: u8 = 8;
+/// The badge of the TLS service's own `SEND` on its endpoint (M6.10
+/// review R1): the reply of its `TCP_WAIT` call to the network service
+/// carries it, so that answer is never taken for a client's request or
+/// `init`'s (badge 0). No client and not `init` (outside 0 to 255), and
+/// the service takes no request with it.
+pub const OWN_BADGE: u32 = 0x100;
 /// Most destinations per client.
 pub const MAX_DESTINATIONS: u8 = 8;
 /// Longest server name (a DNS name; no IP-address names).

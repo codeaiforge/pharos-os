@@ -110,7 +110,7 @@ extern crate alloc;
 
 use pharos_programs::approval;
 use pharos_programs::identity::{self as people, Added, Removed, Session};
-use pharos_programs::output::{self, Limit};
+use pharos_programs::output;
 use pharos_programs::tasks::{Files, StoreFailed};
 use pharos_programs::tenancy::{
     self, Agent, By, Name, POLICY_SLOT, Runtimes, TENANTS, shown, shown_number,
@@ -187,10 +187,12 @@ struct Trust {
     /// Each owner the runtime asked about (`OWNER`, #311): `person
     /// remove` refuses them. At most [`identity::MAX_PEOPLE`].
     owners: alloc::vec::Vec<Name>,
-    /// The rate of lines the runtime's messages make (#228).
-    limit: Limit,
-    /// Whether the line being said is one of them.
-    limited: bool,
+    /// The rate of lines the runtimes' messages make (#228), one per
+    /// tenant (M6.10 review R6).
+    lines: tenancy::Lines,
+    /// The tenant whose runtime's message the line being said is from, if
+    /// it is from one.
+    limited: Option<u8>,
     /// The `identity` namespace, if the store answered (#310).
     people: Option<IdStore>,
     session: Session,
@@ -447,22 +449,27 @@ impl Trust {
     /// One line on the trusted console, `\r\n` added (cut to fit, #226).
     /// Dropped if the console is full: output never makes the service wait.
     ///
-    /// A line the runtime's message makes (#228) is shown only within
-    /// [`Limit`]'s rate and while more than [`RESERVED`] transmit buffers
-    /// are free, which are kept for `trust`'s own and `init`'s lines. The
-    /// next one shown is preceded by how many were not.
+    /// A line a runtime's message makes (#228) is shown only within its
+    /// tenant's rate (`Limit`, one per tenant since the M6.10 review's R6)
+    /// and while more than [`RESERVED`] transmit buffers are free, which
+    /// are kept for `trust`'s own and `init`'s lines. The next one shown is
+    /// preceded by how many were not.
     fn say(&mut self, parts: &[&[u8]]) {
         let mut line = [0u8; TX_BUFFER];
         let n = output::line(parts, &mut line);
-        if self.limited {
-            if !self.limit.admit(uptime()) {
+        if let Some(t) = self.limited {
+            let free = self.console.free();
+            let Some(limit) = self.lines.get(t) else {
+                return;
+            };
+            if !limit.admit(uptime()) {
                 return;
             }
-            if self.console.free() <= RESERVED {
-                self.limit.skip();
+            if free <= RESERVED {
+                limit.skip();
                 return;
             }
-            let dropped = self.limit.take_dropped();
+            let dropped = limit.take_dropped();
             if dropped > 0 {
                 let mut d = [0u8; 20];
                 let mut note = [0u8; TX_BUFFER];
@@ -882,6 +889,10 @@ export them first (cargo xtask store export)",
         // What acts on the whole system is tenant 0's people's (#379).
         if self.session.person().is_some() && !tenancy::may_type(self.tenant, &c) {
             return self.say(&[b"only a person of tenant 0 may do that"]);
+        }
+        // An ask's pages are its tenant's people's (M6.10 review R9).
+        if !tenancy::may_see(self.tenant, &c) {
+            return self.say(&[b"only a person of the ask's tenant may see it"]);
         }
         match c {
             Command::Login(name) => self.login(name),
@@ -1680,11 +1691,14 @@ export them first (cargo xtask store export)",
         let Some(f) = self.people.as_mut() else {
             return self.say(&[b"person remove: the store is not answering"]);
         };
-        // Another tenant's person stays (#379).
-        if let Ok(Some(p)) = people::read(f, name)
-            && !self.manages(p.tenant, b"person remove", name)
-        {
-            return;
+        // Another tenant's person stays (#379), and one whose record could
+        // not be read is not removed unchecked (M6.10 review R8).
+        match tenancy::removal(&people::read(f, name)) {
+            tenancy::Removal::Check(t) if !self.manages(t, b"person remove", name) => return,
+            tenancy::Removal::Unread => {
+                return self.say(&[b"person remove: the store refused"]);
+            }
+            _ => {}
         }
         let Some(f) = self.people.as_mut() else {
             return self.say(&[b"person remove: the store is not answering"]);
@@ -2340,9 +2354,9 @@ export them first (cargo xtask store export)",
     /// A message on the endpoint; what the runtime's makes `trust` say is
     /// limited (#228).
     fn message(&mut self, msg: &[u8], cap: Handle, badge: u32) {
-        self.limited = runtime_tenant(badge).is_some();
+        self.limited = runtime_tenant(badge);
         self.handle(msg, cap, badge);
-        self.limited = false;
+        self.limited = None;
     }
 
     /// Keeps the capability only for a valid request from the badge
@@ -2602,13 +2616,13 @@ export them first (cargo xtask store export)",
             // runtime's `call` passed. `BUSY` if no one could be checked;
             // `NO_ACCESS` for a person of another tenant (#379).
             Ok(Request::Owner { name }) if runtime && cap != 0 => {
-                let answer = match self.people.as_mut().map(|f| people::read(f, name)) {
-                    Some(Ok(found)) => tenancy::owner_status(found.as_ref(), t),
-                    _ => status::BUSY,
-                };
+                let read = self.people.as_mut().map(|f| people::read(f, name));
+                // Kept only for `OK` (M6.10 review R7).
+                let (answer, keep) = tenancy::owner_answer(read, t);
                 let _ = try_send(cap, &[answer]);
                 let _ = delete(cap);
-                if !self.owners.iter().any(|o| o.get() == name)
+                if keep
+                    && !self.owners.iter().any(|o| o.get() == name)
                     && self.owners.len() < identity::MAX_PEOPLE
                 {
                     self.owners.push(Name::new(name));
@@ -2794,8 +2808,8 @@ fn main(arg: u64) -> u64 {
         not_theirs: alloc::vec::Vec::new(),
         reply: endpoint_create().ok(),
         owners: alloc::vec::Vec::new(),
-        limit: Limit::new(),
-        limited: false,
+        lines: tenancy::Lines::new(),
+        limited: None,
         people: None,
         // Argument: the idle limit in seconds, 0 for 15 minutes (#313).
         session: Session::with_idle(arg),
