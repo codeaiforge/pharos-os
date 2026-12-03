@@ -17,8 +17,10 @@
 //! a request sent before the last one's reply, or 60 s of silence ends
 //! the attempt: the guest gets `ERROR`, and the runtime the agent's `FAIL`
 //! with the reason. When the runtime ends the attempt, it revokes the
-//! capability; the bridge's next use fails, the guest gets `ERROR`
-//! (`attempt ended`), and the bridge binds again.
+//! capability, and when the runtime itself ends (`stop all`, a crash),
+//! `init` revokes it with the runtime's own (#400, D-050); the bridge's
+//! next use fails, the guest gets `ERROR` (`attempt ended`), and the
+//! bridge binds again. A call already waiting then is not woken (#401).
 //!
 //! A request waits [`bridge::CALL_US`] for the runtime, past the
 //! runtime's longest (#302; an `INFER` since #391). A reply over 255
@@ -96,7 +98,8 @@ enum End {
     /// The runtime ended it (or the guest's `COMPLETE` or `FAIL` did).
     Ended,
     /// The runtime answered `NO_SESSION`: it serves this attempt no more,
-    /// though its capability may not be revoked (a restarted runtime).
+    /// though its capability may not be revoked (a request queued before
+    /// `init` revoked a stopped runtime's, #401).
     Refused,
     /// The guest broke the protocol or went silent: `FAIL` with this.
     Guest(&'static [u8]),
@@ -203,7 +206,8 @@ impl Bridge {
         reply[..call.msg.len()].copy_from_slice(call.msg);
         let got = call_timeout(slot, call.msg, self.reply, &mut reply, CALL_US);
         let Ok(Received::Message { len, .. }) = got else {
-            // Revoked: the runtime ended the attempt.
+            // Revoked: the runtime ended the attempt, or `init` revoked it
+            // as the runtime ended (#400).
             self.error(status::CANCELLED, b"attempt ended");
             return Ok(false);
         };

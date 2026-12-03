@@ -104,6 +104,8 @@ impl From<CapError> for Error {
             CapError::Revoked => Self::Revoked,
             CapError::MissingRight => Self::MissingRight,
             CapError::TableFull => Self::NoMemory,
+            // A chain past `cap::MAX_DEPTH` (D-050).
+            CapError::TooDeep => Self::TooLarge,
         }
     }
 }
@@ -765,7 +767,7 @@ mod kernel {
             if badge > cap::BADGE_MASK {
                 return Err(Error::TooLarge);
             }
-            message.cap = Some(passed.derive_badged(rights, badge));
+            message.cap = Some(passed.derive_badged(rights, badge)?);
         }
         drop(process);
         if nonblocking {
@@ -812,11 +814,11 @@ mod kernel {
         // Replies are one-shot: the server's capability is a child of
         // `one_shot`, revoked as soon as the call returns, so a server
         // cannot keep it and slip a "reply" into a later call.
-        let one_shot = reply_cap.derive(cap::SEND);
+        let one_shot = reply_cap.derive(cap::SEND)?;
         let mut message = Message {
             data: [0; MAX_MESSAGE],
             len,
-            cap: Some(one_shot.derive(cap::SEND)),
+            cap: Some(one_shot.derive(cap::SEND)?),
             badge: sent_through.badge(),
         };
         sched::with_current_space(|space| space.read_user(addr, &mut message.data[..len]))
@@ -1147,7 +1149,7 @@ mod kernel {
             if badge > u64::from(cap::BADGE_MASK) {
                 return Err(Error::TooLarge);
             }
-            caps.push(parent.derive_badged(field(8, 4) as cap::Rights, badge as u32));
+            caps.push(parent.derive_badged(field(8, 4) as cap::Rights, badge as u32)?);
         }
         let notify = match endpoint {
             0 => None,
@@ -1293,7 +1295,7 @@ mod kernel {
             } => {
                 let mut caps = process.caps.lock();
                 let parent = caps.get(handle, cap::GRANT)?;
-                Ok(caps.insert(parent.derive_badged(rights, badge))?)
+                Ok(caps.insert(parent.derive_badged(rights, badge)?)?)
             }
             Call::Open { handle, addr, len } => {
                 let parent = process.caps.lock().get(handle, cap::READ)?;
@@ -1309,7 +1311,7 @@ mod kernel {
                     file,
                 };
                 let child =
-                    parent.derive_object(object, parent.rights() & (cap::READ | cap::GRANT));
+                    parent.derive_object(object, parent.rights() & (cap::READ | cap::GRANT))?;
                 Ok(process.caps.lock().insert(child)?)
             }
             Call::Read {
@@ -1449,7 +1451,7 @@ mod kernel {
                 }
                 let irq = crate::irq::Irq::create(device.clone(), entry)?;
                 let rights = cap::WAIT | (parent.rights() & cap::GRANT);
-                let child = parent.derive_object(Object::Interrupt(irq), rights);
+                let child = parent.derive_object(Object::Interrupt(irq), rights)?;
                 Ok(process.caps.lock().insert(child)?)
             }
             Call::IrqWait { handle, timeout } => {

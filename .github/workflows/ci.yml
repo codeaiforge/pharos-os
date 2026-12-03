@@ -241,7 +241,7 @@ jobs:
       # the guest agent on the worst-case mock model, its injected attack
       # refused, its report approved by a second person on the trusted
       # console, `stop all`, and the evidence report from the collector's
-      # copy. Two VMs under KVM, as the bridge kernel; about 3 minutes.
+      # copy. Two VMs under KVM, as the bridge kernel; about 20 s since #400.
       - name: Phase 6 demo under KVM
         if: matrix.shard == 1
         env:

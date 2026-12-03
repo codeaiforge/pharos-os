@@ -82,7 +82,7 @@ use pharos_services::{
     Ep, Give, Kind, MAX_SERVICES, MAX_TENANTS, Object, Restart, SLOT_BIT, Service, arg_running,
     runtime_handles,
 };
-use pharos_user::rights::{RECEIVE, SEND, STOP, WAIT};
+use pharos_user::rights::{GRANT, RECEIVE, SEND, STOP, WAIT};
 use pharos_user::{
     Class, Error, Grant, Handle, Limits, MAX_SPAWN_CAPS, Received, Status, call_timeout,
     config_read, debug_write, endpoint_create, open, process_status, receive_timeout, send,
@@ -293,6 +293,11 @@ struct Init {
     next_check: u64,
     /// Each driver entry's device: its slot's index and `init`'s handle.
     arrived: [Option<(u8, Handle)>; MAX_SERVICES],
+    /// Each running runtime's endpoint capability's parent (#400): derived
+    /// from `init`'s handle on its tenant's endpoint for this start, and
+    /// revoked when the runtime ends, so its capability and every
+    /// attempt's derived from it fail at once; 0: none.
+    runtime_ep: [Handle; MAX_SERVICES],
 }
 
 impl Init {
@@ -356,6 +361,19 @@ impl Init {
         if give.rights & SEND != 0 && give.rights & RECEIVE == 0 && badge == 0 {
             return None;
         }
+        // A runtime's own endpoint, through this start's handle (#400).
+        if let Object::Endpoint(Ep::Agents(t)) = give.object
+            && self.table[i].runtime_tenant() == Some(t)
+        {
+            return match self.runtime_ep[i] {
+                0 => None,
+                handle => Some(Grant {
+                    handle,
+                    rights: give.rights,
+                    badge,
+                }),
+            };
+        }
         Some(Grant {
             handle: self.handle(give.object)?,
             rights: give.rights,
@@ -377,6 +395,14 @@ impl Init {
             self.event(i, b"missing program", Event::NotStarted, numbers, &[]);
             return;
         };
+        // A runtime's endpoint capability descends from a handle of this
+        // start's (#400), revoked when it ends: see [`Self::release`].
+        if let Some(t) = service.runtime_tenant() {
+            self.end_runtime_ep(i);
+            if let Some(h) = self.handle(Object::Endpoint(Ep::Agents(t))) {
+                self.runtime_ep[i] = pharos_user::derive(h, RECEIVE | SEND | GRANT, 0).unwrap_or(0);
+            }
+        }
         let mut grants = [Grant {
             handle: 0,
             rights: 0,
@@ -387,6 +413,7 @@ impl Init {
                 Some(g) => *grant = g,
                 None => {
                     let _ = pharos_user::delete(file);
+                    self.end_runtime_ep(i);
                     let (what, numbers): (&[u8], _) = match give.object {
                         Object::Device(..) | Object::Arrived(_) => {
                             (b"no device", [not_started::NO_DEVICE, 0, 0])
@@ -435,6 +462,7 @@ impl Init {
         let process = match spawned {
             Ok(process) => process,
             Err(e) => {
+                self.end_runtime_ep(i);
                 let mut d = [0u8; 20];
                 let what = [&b"spawn failed, error "[..], decimal(e.code(), &mut d)].concat();
                 let numbers = [not_started::SPAWN_ERROR, e.code() as u32, 0];
@@ -1117,10 +1145,27 @@ impl Init {
         self.tell_trust(event, b"", [count as u32, 0, 0], &failed);
     }
 
-    /// Tells the storage and inference services, and the broker (#366),
-    /// which speaks the inference service's interface, that service `i`'s
-    /// capabilities on them are gone, so they free its slots (#100).
-    fn release(&self, i: usize) {
+    /// Revokes and drops runtime `i`'s per-start handle (#400), if it has
+    /// one: its endpoint capability and every attempt's derived from it
+    /// fail at once (`Error::Revoked`), so a call on one does not wait on
+    /// an endpoint no runtime serves. `init`'s own handle, and every other
+    /// client's capability on the endpoint, are untouched.
+    fn end_runtime_ep(&mut self, i: usize) {
+        let h = core::mem::take(&mut self.runtime_ep[i]);
+        if h != 0 {
+            let _ = pharos_user::revoke(h);
+            let _ = pharos_user::delete(h);
+        }
+    }
+
+    /// Service `i` ended or is being stopped (every path that learns so
+    /// calls this): a runtime's endpoint capabilities are revoked
+    /// ([`Self::end_runtime_ep`]), then the storage and inference
+    /// services, and the broker (#366), which speaks the inference
+    /// service's interface, are told that its capabilities on them are
+    /// gone, so they free its slots (#100).
+    fn release(&mut self, i: usize) {
+        self.end_runtime_ep(i);
         for give in self.table[i].caps {
             // Only a client's `SEND`: the service itself receives there.
             let pharos_services::Badge::Fixed(badge) = give.badge else {
@@ -2391,6 +2436,7 @@ fn main(arg: u64) -> u64 {
         heard: 0,
         next_check: 0,
         arrived: [None; MAX_SERVICES],
+        runtime_ep: [0; MAX_SERVICES],
     };
     // The hotplug object follows the devices (#171).
     let hotplug = FIRST_DEVICE + device_count as u64;

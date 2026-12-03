@@ -20,8 +20,10 @@
 //! kernel kills the bridge: `init` restarts it, its `BIND` ends that
 //! attempt (`bridge restarted`), and the second attempt completes; then
 //! `restart`, during whose first attempt the kernel kills the runtime: the
-//! guest's next request, through the capability the killed runtime
-//! minted, is refused by the new one, and the retried attempt completes
+//! guest's next request, 5 s later, through the capability the killed
+//! runtime minted, fails at the bridge, since `init` revoked the killed
+//! runtime's endpoint capability and every attempt's under it (#400,
+//! D-050), and the retried attempt completes
 //! with its checkpoint and no earlier bytes in its buffer (M6.3 review);
 //! then `model` (#391), whose LangGraph chat model calls the runtime's
 //! `INFER` and `NEXT` through the bridge on the test model, granted model
@@ -199,29 +201,36 @@ fn run(t: &mut TestRun) {
         case("hold") && count(b"init: bridge ready") >= 2,
     );
     // #301 (M6.3 review R-1, R-2): the request through the capability
-    // the killed runtime minted reaches no attempt of the new one.
+    // the killed runtime minted reaches no attempt of the new one. Since
+    // #400 it fails at the bridge (`REVOKED`): `init` revoked the killed
+    // runtime's endpoint capability, and the attempt's with it, so the
+    // bridge ends the attempt and finds it revoked (`bridge: unbound`)
+    // rather than the new runtime refusing it (`NO_SESSION`).
     t.check(
         "after the runtime restarted, a request through its capability is refused",
         !has(b"agents: guest: stale") && case("restart") && count(b"init: agents ready") >= 2,
     );
     t.check(
-        "the bridge ended the attempt the restarted runtime refused",
-        count(b"bridge: refused by the runtime") == 1,
+        "the killed runtime's attempt capability was revoked with it (#400)",
+        count(b"bridge: refused by the runtime") == 0
+            && !lines
+                .iter()
+                .any(|l| l.starts_with(b"bridge: the ended attempt")),
     );
     // #391: the guest's model calls went through the runtime, and their
-    // `NO_SESSION` with no session did not end the attempt (that is the
-    // one refusal counted just above).
+    // `NO_SESSION` with no session did not end the attempt (no refusal is
+    // counted just above).
     t.check(
         "the guest's chat model answered through the runtime's INFER",
         case("model"),
     );
     // One bind and one revocation per attempt, but the killed bridge's
-    // last, which its successor's BIND ended, and the killed runtime's,
-    // which the next refused.
+    // last, which its successor's BIND ended; the killed runtime's is
+    // revoked by `init` (#400).
     let attempts = HOSTILE.len() + 8;
     t.check(
         "every attempt bound, and its capability revoked as it ended",
-        count(b"bridge: bound") == attempts && count(b"bridge: unbound") == attempts - 2,
+        count(b"bridge: bound") == attempts && count(b"bridge: unbound") == attempts - 1,
     );
     // #302 (M6.3 review R-3): a BIND whose reply no one took was undone,
     // so the next BIND got the same attempt; only the restarted bridge's

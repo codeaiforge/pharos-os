@@ -20,13 +20,15 @@
 //! approves on the console after reading it (beat 4). Once the guest's
 //! long step logs `long step`, the kernel prints `demo: stop all now`, on
 //! which the runner types `stop all`: the runtime must be gone, and the
-//! guest's next request is never served: the bridge's call to the stopped
-//! runtime waits out its limit (129.25 s), then the bridge ends the
-//! attempt and tells the guest so. After 10 s more, for the `evidence`
-//! service to send the last records, the boot ends; the runner then stops
-//! the collector and checks the server's log,
-//! the guest's log, the console, the trail, and the evidence report made
-//! from the collector's copy (beat 5). Runs under UEFI (D-009), in the
+//! guest's next request is never served: `init` revoked the stopped
+//! runtime's endpoint capability, and every attempt's under it (#400), so
+//! the bridge's call fails at once, and the bridge ends the attempt, tells
+//! the guest so, and finds the capability revoked (`bridge: unbound`),
+//! within [`TOLD_SECS`] of the runtime's end. After 10 s more, for the
+//! `evidence` service to send the last records, the boot ends; the runner
+//! then stops the collector and checks the server's log, the guest's log,
+//! the console, the trail, and the evidence report made from the
+//! collector's copy (beat 5). Runs under UEFI (D-009), in the
 //! `kvm` matrix cell only, as `bridge` does.
 
 #![no_std]
@@ -48,6 +50,13 @@ pharos_kernel::test_kernel!(run);
 /// The guest agent's log line that starts its long step: the cue for
 /// `stop all`.
 const LONG_STEP: &[u8] = b"agents: assistant: long step";
+
+/// How long after the runtime's end the bridge must have ended the guest's
+/// attempt (#400). The guest asks every 0.5 s, `init` revokes as it hears
+/// of the end, and a call on a revoked capability fails at once: well
+/// under a second is expected; 10 s leaves room for a loaded host, and is
+/// far below the bridge's 129.25 s call limit it waited out before.
+const TOLD_SECS: u64 = 10;
 
 /// What the kernel keeps of the run: every console line, and the report
 /// endpoint's first message (`init`'s summary).
@@ -152,6 +161,8 @@ fn run(t: &mut TestRun) {
     t.check("the runtime was found", runtime.is_some());
     // The kill switch: the runner types `stop all` on this line.
     let cue = time::uptime();
+    // From here: the stop's lines, the bridge's among them.
+    let at = s.lines.len();
     kprintln!("demo: stop all now");
     let gone = s.wait(&report, 30, |_| {
         runtime.is_some_and(|r| process::by_id(r).is_none())
@@ -164,25 +175,36 @@ fn run(t: &mut TestRun) {
     }
     t.check("stop all stopped the runtime", long && gone);
     // The guest's next request, at most half a second later, is never
-    // served: the runtime is gone, so the bridge's call to it waits out
-    // its limit (`pharos_proto::bridge::CALL_US`, 129.25 s), then ends the
-    // attempt and tells the guest (`attempt ended`). The stopped runtime
-    // revoked nothing, so the bridge finds the attempt's capability still
-    // valid: it names `init`'s endpoint, which no runtime serves now, and
-    // a restarted one would refuse its badge (#301).
-    let at = s.lines.len();
-    let ended = s.wait(&report, 140, |s| {
+    // served: `init` revoked the runtime's endpoint capability as it ended
+    // (#400), and with it the attempt's, derived from it, so the bridge's
+    // call fails at once (`REVOKED`); the bridge tells the guest
+    // (`attempt ended`) and finds the capability revoked. Before #400 the
+    // call waited out the bridge's limit (129.25 s) on `init`'s endpoint.
+    let after_gone = time::uptime();
+    let ended = s.wait(&report, TOLD_SECS, |s| {
         s.lines[at..]
             .iter()
             .any(|l| l == b"bridge: unbound" || l.starts_with(b"bridge: the ended attempt"))
     });
     if ended {
         kprintln!(
-            "  the bridge ended the guest's attempt {} ms after the cue",
+            "  the bridge ended the guest's attempt {} ms after the runtime's end, {} ms after the cue",
+            (time::uptime() - after_gone).as_millis(),
             (time::uptime() - cue).as_millis()
         );
     }
-    t.check("the bridge ended the guest's attempt after the stop", ended);
+    t.check(
+        "the bridge ended the guest's attempt within 10 s of the runtime's end",
+        ended,
+    );
+    t.check(
+        "the attempt's capability was revoked with the runtime (#400)",
+        s.lines[at..].iter().any(|l| l == b"bridge: unbound")
+            && !s
+                .lines
+                .iter()
+                .any(|l| l.starts_with(b"bridge: the ended attempt")),
+    );
 
     // Beat 5: the `evidence` service sends the last records (a head at
     // least every 3 s) before the boot ends; the runner stops the

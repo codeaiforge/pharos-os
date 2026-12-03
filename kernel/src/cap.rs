@@ -5,6 +5,12 @@
 //! rights. The derivation tree makes revocation possible without the
 //! holders' cooperation: [`Capability::revoke`] marks every descendant
 //! revoked, and every lookup checks the mark (lazy invalidation).
+//!
+//! A child holds its parent (a strong link; the parent holds its children
+//! weakly), so a capability in the middle of a chain lives while anything
+//! derived from it does, and a revoke reaches every descendant even after
+//! the handles between them were deleted or their process ended (#400,
+//! D-050). Chains are at most [`MAX_DEPTH`] derivations long.
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -49,6 +55,14 @@ pub const HOTPLUG: Rights = 1 << 11;
 
 /// Badges are 24 bits (services.md).
 pub const BADGE_MASK: u32 = 0xff_ffff;
+
+/// Most derivations between an original capability and any descendant
+/// (D-050). The deepest chain the test kernels reach is 4 (`init`'s
+/// endpoint, its per-start handle for a runtime, the runtime's, an
+/// attempt's, the bridge's copy; checked in 37 kernels, #400); 16 leaves
+/// room. It bounds what one held capability keeps alive and the recursion
+/// when a chain is dropped (each level drops its parent).
+pub const MAX_DEPTH: u8 = 16;
 
 /// Largest number of handles a process can hold.
 // ponytail: fixed cap per process; make it a quota when processes need more.
@@ -121,6 +135,16 @@ pub struct Capability {
     badge: u32,
     revoked: AtomicBool,
     children: IrqMutex<Vec<Weak<Capability>>>,
+    /// Derivations from the original (0 for an original).
+    depth: u8,
+    /// What this was derived from, kept alive while this lives (D-050).
+    /// Declared last, so this capability's object is dropped before its
+    /// parent: dropping a chain recurses once per level, at most
+    /// [`MAX_DEPTH`] levels. In the release kernel `Arc::drop_slow` calls
+    /// itself with a 48-byte frame, so under 1 KiB of the 32 KiB kernel
+    /// stack; a debug build adds a few drop-glue frames per level.
+    #[allow(dead_code)] // never read: held only to keep the parent alive
+    parent: Option<Arc<Capability>>,
 }
 
 impl fmt::Debug for Capability {
@@ -141,25 +165,26 @@ impl Capability {
     }
 
     /// A child capability for the same object with this one's rights
-    /// limited to `mask`, recorded in the derivation tree.
-    pub fn derive(self: &Arc<Self>, mask: Rights) -> Arc<Self> {
+    /// limited to `mask`, recorded in the derivation tree;
+    /// [`CapError::TooDeep`] past [`MAX_DEPTH`].
+    pub fn derive(self: &Arc<Self>, mask: Rights) -> Result<Arc<Self>, CapError> {
         self.derive_badged(mask, 0)
     }
 
     /// As [`Self::derive`], and if this capability has badge 0, the child
     /// gets `badge` (24 bits). A badged capability keeps its badge: it can
     /// be narrowed and passed on, never re-badged.
-    pub fn derive_badged(self: &Arc<Self>, mask: Rights, badge: u32) -> Arc<Self> {
+    pub fn derive_badged(
+        self: &Arc<Self>,
+        mask: Rights,
+        badge: u32,
+    ) -> Result<Arc<Self>, CapError> {
         let badge = if self.badge == 0 {
             badge & BADGE_MASK
         } else {
             self.badge
         };
-        self.adopt(Self::with_badge(
-            self.object.clone(),
-            self.rights & mask,
-            badge,
-        ))
+        self.adopt(self.object.clone(), self.rights & mask, badge)
     }
 
     fn with_badge(object: Object, rights: Rights, badge: u32) -> Arc<Self> {
@@ -169,6 +194,8 @@ impl Capability {
             badge,
             revoked: AtomicBool::new(false),
             children: IrqMutex::new(Vec::new()),
+            depth: 0,
+            parent: None,
         })
     }
 
@@ -176,21 +203,40 @@ impl Capability {
     /// one (a file opened through a filesystem, an interrupt created for a
     /// device) with `rights`, which the caller chooses for the new object.
     /// Revoking this capability revokes the child too.
-    pub fn derive_object(self: &Arc<Self>, object: Object, rights: Rights) -> Arc<Self> {
-        self.adopt(Self::new(object, rights))
+    pub fn derive_object(
+        self: &Arc<Self>,
+        object: Object,
+        rights: Rights,
+    ) -> Result<Arc<Self>, CapError> {
+        self.adopt(object, rights, 0)
     }
 
-    /// Records `child` in the derivation tree (revoked at once if this
-    /// capability is).
-    fn adopt(&self, child: Arc<Self>) -> Arc<Self> {
-        if self.is_revoked() {
-            child.revoked.store(true, Ordering::Relaxed);
+    /// A child of this capability, recorded in the derivation tree
+    /// (revoked at once if this capability is), holding this one; refused
+    /// past [`MAX_DEPTH`].
+    fn adopt(
+        self: &Arc<Self>,
+        object: Object,
+        rights: Rights,
+        badge: u32,
+    ) -> Result<Arc<Self>, CapError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(CapError::TooDeep);
         }
+        let child = Arc::new(Self {
+            object,
+            rights,
+            badge,
+            revoked: AtomicBool::new(self.is_revoked()),
+            children: IrqMutex::new(Vec::new()),
+            depth: self.depth + 1,
+            parent: Some(self.clone()),
+        });
         let mut children = self.children.lock();
         children.retain(|c| c.strong_count() > 0);
         children.push(Arc::downgrade(&child));
         drop(children);
-        child
+        Ok(child)
     }
 
     /// Revokes every capability derived from this one, at any depth, and
@@ -243,6 +289,8 @@ pub enum CapError {
     /// The table holds as many capabilities as its limit allows (at most
     /// [`MAX_HANDLES`]).
     TableFull,
+    /// Deriving would make a chain longer than [`MAX_DEPTH`] (D-050).
+    TooDeep,
 }
 
 /// A process's capability table.
@@ -418,7 +466,7 @@ mod tests {
     #[test]
     fn derive_limits_rights() {
         let parent = console(WRITE | GRANT);
-        let child = parent.derive(WRITE | SEND);
+        let child = parent.derive(WRITE | SEND).unwrap();
         assert_eq!(child.rights(), WRITE, "never more than the parent");
         assert!(!child.is_revoked());
     }
@@ -426,9 +474,9 @@ mod tests {
     #[test]
     fn revoke_reaches_every_descendant_and_spares_the_holder() {
         let root = console(WRITE | GRANT);
-        let a = root.derive(WRITE | GRANT);
-        let b = a.derive(WRITE);
-        let c = root.derive(WRITE);
+        let a = root.derive(WRITE | GRANT).unwrap();
+        let b = a.derive(WRITE).unwrap();
+        let c = root.derive(WRITE).unwrap();
         let mut t = CapTable::new();
         let hb = t.insert(b.clone()).unwrap();
         assert_eq!(root.revoke(), 3);
@@ -441,19 +489,19 @@ mod tests {
             "a revoked handle can still be deleted"
         );
         assert_eq!(root.revoke(), 0, "nothing left to revoke");
-        let d = root.derive(WRITE);
+        let d = root.derive(WRITE).unwrap();
         assert!(!d.is_revoked(), "new grants after a revocation work");
     }
 
     #[test]
     fn revoking_a_middle_node_spares_siblings_and_ancestors() {
         let root = console(WRITE | GRANT);
-        let a = root.derive(WRITE | GRANT);
-        let sibling = root.derive(WRITE);
-        let b = a.derive(WRITE);
+        let a = root.derive(WRITE | GRANT).unwrap();
+        let sibling = root.derive(WRITE).unwrap();
+        let b = a.derive(WRITE).unwrap();
         assert_eq!(a.revoke(), 1);
         assert!(b.is_revoked() && !a.is_revoked() && !sibling.is_revoked());
-        let from_revoked = b.derive(WRITE);
+        let from_revoked = b.derive(WRITE).unwrap();
         assert!(
             from_revoked.is_revoked(),
             "children of revoked capabilities are revoked"
@@ -463,9 +511,11 @@ mod tests {
     #[test]
     fn derived_objects_follow_revocation() {
         let parent = console(READ | GRANT | WRITE);
-        let other = parent.derive_object(Object::DebugConsole, READ | GRANT);
+        let other = parent
+            .derive_object(Object::DebugConsole, READ | GRANT)
+            .unwrap();
         assert_eq!(other.rights(), READ | GRANT);
-        let grandchild = other.derive(READ);
+        let grandchild = other.derive(READ).unwrap();
         assert_eq!(parent.revoke(), 2);
         assert!(other.is_revoked() && grandchild.is_revoked());
     }
@@ -474,27 +524,69 @@ mod tests {
     fn badges_are_set_once_kept_when_narrowed_and_never_changed() {
         let root = console(WRITE | GRANT);
         assert_eq!(root.badge(), 0);
-        let a = root.derive_badged(WRITE | GRANT, 7);
+        let a = root.derive_badged(WRITE | GRANT, 7).unwrap();
         assert_eq!((a.badge(), a.rights()), (7, WRITE | GRANT));
-        let narrowed = a.derive(WRITE);
+        let narrowed = a.derive(WRITE).unwrap();
         assert_eq!(narrowed.badge(), 7, "kept when narrowed");
-        let rebadged = a.derive_badged(WRITE, 9);
+        let rebadged = a.derive_badged(WRITE, 9).unwrap();
         assert_eq!(rebadged.badge(), 7, "never re-badged");
         assert_eq!(
-            root.derive_badged(WRITE, 0x1ff_ffff).badge(),
+            root.derive_badged(WRITE, 0x1ff_ffff).unwrap().badge(),
             BADGE_MASK,
             "24 bits"
         );
-        assert_eq!(root.derive(WRITE).badge(), 0, "plain derive sets none");
+        assert_eq!(
+            root.derive(WRITE).unwrap().badge(),
+            0,
+            "plain derive sets none"
+        );
         assert_eq!(root.revoke(), 3, "badged children are in the tree");
         assert!(a.is_revoked() && narrowed.is_revoked() && rebadged.is_revoked());
     }
 
     #[test]
+    fn revoke_reaches_past_a_dropped_middle_capability() {
+        // #400: the runtime's capability, between `init`'s and an
+        // attempt's, ends with the runtime; the attempt's must not escape.
+        let root = console(WRITE | GRANT);
+        let mid = root.derive(WRITE | GRANT).unwrap();
+        let leaf = mid.derive(WRITE).unwrap();
+        drop(mid);
+        assert_eq!(root.revoke(), 2, "the middle one lives while the leaf does");
+        assert!(leaf.is_revoked());
+    }
+
+    #[test]
+    fn deriving_past_the_depth_limit_is_refused() {
+        let mut chain = alloc::vec![console(WRITE | GRANT)];
+        for _ in 0..MAX_DEPTH {
+            let next = chain.last().unwrap().derive(WRITE | GRANT).unwrap();
+            chain.push(next);
+        }
+        let deepest = chain.last().unwrap();
+        assert_eq!(deepest.derive(WRITE).unwrap_err(), CapError::TooDeep);
+        assert_eq!(
+            deepest
+                .derive_object(Object::DebugConsole, WRITE)
+                .unwrap_err(),
+            CapError::TooDeep
+        );
+        // Only the deepest is kept: the chain lives through it, and a
+        // revoke at the root still reaches it.
+        let root = chain[0].clone();
+        let deepest = chain.pop().unwrap();
+        drop(chain);
+        assert_eq!(root.revoke(), usize::from(MAX_DEPTH));
+        assert!(deepest.is_revoked());
+        // The root may still derive.
+        assert!(root.derive(WRITE).is_ok());
+    }
+
+    #[test]
     fn dropped_children_are_skipped() {
         let root = console(WRITE | GRANT);
-        drop(root.derive(WRITE));
-        let kept = root.derive(WRITE);
+        drop(root.derive(WRITE).unwrap());
+        let kept = root.derive(WRITE).unwrap();
         assert_eq!(root.revoke(), 1);
         assert!(kept.is_revoked());
     }

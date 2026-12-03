@@ -1994,3 +1994,30 @@ On the reference platform (D-044) the host's VM configuration is already in the 
 - A sixth boot check, without the file, requires the trusted console to answer after `boot ok`.
 
 **Evidence.** A boot of the release with the user guide's QEMU command (2026-11-20): `trust` printed its start lines, then answered nothing typed; `kmain` ends in `halt()` (`cli; hlt`) after `qemu_exit`.
+
+### D-050: A capability holds its parent, and chains are at most 16 long
+
+- **Status:** Accepted
+- **Needed by:** Phase 6 gate
+- **Date accepted:** 2026-12-03 (issue #400)
+
+**Context.** A parent recorded its children weakly and a child held nothing, so a capability in the middle of a chain was freed when its handle was deleted or its process ended, and everything derived from it escaped a revoke from above. Found by #400: the attempt capabilities a runtime mints hang under its endpoint capability, which ends with the runtime, so `init` could not revoke them after `stop all`, and the guest waited out the bridge's 129.25 s call limit.
+
+**Options.**
+1. Each capability holds its parent (a strong link), with a depth limit so one handle cannot keep an unbounded chain alive.
+2. The kernel revokes everything derived from a process's capabilities when it ends: broad (every capability a process passed on, memory shares included, would die with it).
+3. No kernel change: the bridge probes the runtime while a call waits.
+
+**Evaluation criteria.** Revocation reaches every descendant, as capabilities.md promises; bounded kernel memory and stack; no change in meaning for capabilities a live process passed on.
+
+**Decision (the maintainer chose option 1, 2026-12-03).**
+- A child holds its parent; the parent's list of children stays weak.
+- At most 16 derivations from an original (`cap::MAX_DEPTH`); past it, deriving is refused with `TOO_LARGE`. The deepest chain in the test kernels is 4 (37 kernels run with a temporary panic past 4).
+- `init` grants each runtime start its endpoint through a handle derived for that start, and revokes it when the runtime ends.
+
+**Consequences.**
+- A revoke reaches every descendant, whatever was deleted or ended between. A middle capability's memory is kept while a descendant lives: at most 16 per held handle.
+- Dropping a chain recurses once per level, at most 16 small frames on the kernel stack.
+- A call already blocked when its capability is revoked still waits out its timeout (#401).
+
+**Evidence.** A host test in `cap.rs` (a revoke past a dropped middle capability) fails without the link; the `demo` kernel's check that the guest is told within 10 s of `stop all` fails without it and passes with it (about 0.4 s).

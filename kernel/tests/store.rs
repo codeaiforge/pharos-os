@@ -50,7 +50,11 @@ fn client(
     badges: &[u32],
 ) -> (Option<u64>, Vec<Vec<u8>>) {
     let mut caps = vec![Capability::new(Object::DebugConsole, WRITE)];
-    caps.extend(badges.iter().map(|&b| service.derive_badged(SEND, b)));
+    caps.extend(
+        badges
+            .iter()
+            .map(|&b| service.derive_badged(SEND, b).unwrap()),
+    );
     let Ok(id) = process::spawn_elf_limited(programs, b"bin/storeclient", arg, caps, limit) else {
         return (None, Vec::new());
     };

@@ -196,7 +196,7 @@ pub fn setup_with(t: &mut TestRun, trust_arg: u64) -> Option<Services> {
         Capability::new(Object::DebugConsole, WRITE),
         Capability::new(Object::Endpoint(infer.clone()), RECEIVE),
         Capability::new(Object::Endpoint(report.clone()), SEND),
-        store_send.derive_badged(SEND, MODELS_READ_ONLY),
+        store_send.derive_badged(SEND, MODELS_READ_ONLY).unwrap(),
     ];
     start(t, &programs, b"bin/infer", 0, caps, &report, 1 << 18)?;
     let audit = Endpoint::new();
@@ -204,7 +204,7 @@ pub fn setup_with(t: &mut TestRun, trust_arg: u64) -> Option<Services> {
         Capability::new(Object::DebugConsole, WRITE),
         Capability::new(Object::Endpoint(audit.clone()), RECEIVE),
         Capability::new(Object::Endpoint(report.clone()), SEND),
-        store_send.derive_badged(SEND, AUDIT_TRAIL),
+        store_send.derive_badged(SEND, AUDIT_TRAIL).unwrap(),
     ];
     let audit_id = start(t, &programs, b"bin/audit", 0, caps, &report, 0)?;
     let audit_send = Capability::new(Object::Endpoint(audit.clone()), SEND);
@@ -213,7 +213,7 @@ pub fn setup_with(t: &mut TestRun, trust_arg: u64) -> Option<Services> {
         Capability::new(Object::DebugConsole, WRITE),
         Capability::new(Object::Endpoint(knowledge.clone()), RECEIVE),
         Capability::new(Object::Endpoint(report.clone()), SEND),
-        store_send.derive_badged(SEND, KNOWLEDGE_STORE),
+        store_send.derive_badged(SEND, KNOWLEDGE_STORE).unwrap(),
     ];
     start(t, &programs, b"bin/knowledge", 0, caps, &report, 1024)?;
     let knowledge_send = Capability::new(Object::Endpoint(knowledge.clone()), SEND);
@@ -222,10 +222,12 @@ pub fn setup_with(t: &mut TestRun, trust_arg: u64) -> Option<Services> {
         Capability::new(Object::Device(console), MAP | CONFIG | IRQ),
         Capability::new(Object::Endpoint(trust_ep.clone()), RECEIVE),
         Capability::new(Object::Endpoint(report.clone()), SEND),
-        audit_send.derive_badged(SEND, AUDIT_TRUST),
-        knowledge_send.derive_badged(SEND, KNOWLEDGE_TRUST),
+        audit_send.derive_badged(SEND, AUDIT_TRUST).unwrap(),
+        knowledge_send.derive_badged(SEND, KNOWLEDGE_TRUST).unwrap(),
         // Its people (#310); the runner seeds the test person.
-        store_send.derive_badged(SEND, pharos_services::IDENTITY_STORE),
+        store_send
+            .derive_badged(SEND, pharos_services::IDENTITY_STORE)
+            .unwrap(),
     ];
     let pages = u64::from(pharos_services::TRUST_LIMIT);
     let trust = start(t, &programs, b"bin/trust", trust_arg, caps, &report, pages)?;
@@ -332,22 +334,27 @@ pub fn start_runtime_table(t: &mut TestRun, s: &Services, table: u64) -> Option<
         ),
         Capability::new(Object::Endpoint(s.report.clone()), SEND),
         Capability::new(Object::Filesystem(s.programs.clone()), READ),
-        infer_send.derive_badged(SEND, INFER_CLIENT),
-        trust_send.derive_badged(SEND, RUNTIME_BADGE),
-        store_send.derive_badged(SEND, AGENTS_TASKS),
-        Capability::new(Object::Endpoint(s.audit.clone()), SEND).derive_badged(SEND, AUDIT_RUNTIME),
+        infer_send.derive_badged(SEND, INFER_CLIENT).unwrap(),
+        trust_send.derive_badged(SEND, RUNTIME_BADGE).unwrap(),
+        store_send.derive_badged(SEND, AGENTS_TASKS).unwrap(),
+        Capability::new(Object::Endpoint(s.audit.clone()), SEND)
+            .derive_badged(SEND, AUDIT_RUNTIME)
+            .unwrap(),
     ];
     let mut caps = caps;
     if let Some(net) = &s.net {
         caps.push(
-            Capability::new(Object::Endpoint(net.clone()), SEND).derive_badged(SEND, RUNTIME_PORT),
+            Capability::new(Object::Endpoint(net.clone()), SEND)
+                .derive_badged(SEND, RUNTIME_PORT)
+                .unwrap(),
         );
-        caps.push(store_send.derive_badged(SEND, FILES_READ_ONLY));
+        caps.push(store_send.derive_badged(SEND, FILES_READ_ONLY).unwrap());
         caps.push(
             Capability::new(Object::Endpoint(s.knowledge.clone()), SEND)
-                .derive_badged(SEND, KNOWLEDGE_RUNTIME),
+                .derive_badged(SEND, KNOWLEDGE_RUNTIME)
+                .unwrap(),
         );
-        caps.push(store_send.derive_badged(SEND, INCOMING));
+        caps.push(store_send.derive_badged(SEND, INCOMING).unwrap());
     }
     let runtime = start(
         t,
@@ -401,7 +408,7 @@ pub fn client(t: &mut TestRun, s: &Services, arg: u64) -> (TaskId, Arc<Endpoint>
     let runtime_send = Capability::new(Object::Endpoint(s.runtime_ep.clone()), SEND);
     let caps = vec![
         Capability::new(Object::DebugConsole, WRITE),
-        runtime_send.derive_badged(SEND, CONTROL),
+        runtime_send.derive_badged(SEND, CONTROL).unwrap(),
         Capability::new(Object::Endpoint(steps.clone()), SEND),
     ];
     let client = process::spawn_elf_limited(&s.programs, b"bin/agentclient", arg, caps, 64);

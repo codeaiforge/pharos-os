@@ -71,8 +71,8 @@ fn client(
     let send = Capability::new(Object::Endpoint(audit.clone()), SEND);
     let mut caps = vec![
         Capability::new(Object::DebugConsole, WRITE),
-        send.derive_badged(SEND, 4),
-        send.derive_badged(SEND, 5),
+        send.derive_badged(SEND, 4).unwrap(),
+        send.derive_badged(SEND, 5).unwrap(),
         Capability::new(Object::Endpoint(steps.clone()), SEND),
     ];
     caps.extend(more);
@@ -186,7 +186,7 @@ fn run(t: &mut TestRun) {
         Capability::new(Object::DebugConsole, WRITE),
         ep(&audit, RECEIVE),
         ep(&report, SEND),
-        ep(&store, SEND).derive_badged(SEND, AUDIT_TRAIL),
+        ep(&store, SEND).derive_badged(SEND, AUDIT_TRAIL).unwrap(),
         Capability::new(
             Object::Key(pharos_kernel::key::Purpose::AuditAnchor),
             pharos_kernel::cap::READ,
@@ -199,11 +199,13 @@ fn run(t: &mut TestRun) {
         Capability::new(Object::Device(console), MAP | CONFIG | IRQ),
         ep(&trust, RECEIVE),
         ep(&report, SEND),
-        ep(&audit, SEND).derive_badged(SEND, TRUST_CLIENT),
+        ep(&audit, SEND).derive_badged(SEND, TRUST_CLIENT).unwrap(),
         // No knowledge service here (no rights: a call fails at once), then
         // its people (#310); the runner seeds the test person.
         Capability::new(Object::Endpoint(Endpoint::new()), 0),
-        ep(&store, SEND).derive_badged(SEND, pharos_services::IDENTITY_STORE),
+        ep(&store, SEND)
+            .derive_badged(SEND, pharos_services::IDENTITY_STORE)
+            .unwrap(),
     ];
     let pages = u64::from(pharos_services::TRUST_LIMIT);
     if start(t, &programs, b"bin/trust", caps, &report, pages).is_none() {

@@ -546,7 +546,7 @@ mod kernel {
         let given = init
             .caps
             .lock()
-            .insert(root.derive(MAP | CONFIG | IRQ | GRANT))
+            .insert(root.derive(MAP | CONFIG | IRQ | GRANT).ok()?)
             .ok()?;
         let id = u32::from(device.vendor) | u32::from(device.device) << 16;
         kprintln!(

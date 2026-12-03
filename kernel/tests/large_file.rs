@@ -100,7 +100,7 @@ fn run(t: &mut TestRun) {
     let root = Capability::new(Object::Endpoint(endpoint), SEND);
     let caps = vec![
         Capability::new(Object::DebugConsole, WRITE),
-        root.derive_badged(SEND, MODELS_READ_ONLY),
+        root.derive_badged(SEND, MODELS_READ_ONLY).unwrap(),
     ];
     let start = time::uptime();
     let Ok(id) = process::spawn_elf_limited(&programs, b"bin/storeclient", 5, caps, CLIENT_PAGES)

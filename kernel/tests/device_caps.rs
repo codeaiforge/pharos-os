@@ -262,7 +262,7 @@ fn run(t: &mut TestRun) {
     let wait = Endpoint::new();
     let caps = vec![
         Capability::new(Object::DebugConsole, WRITE),
-        root.derive(MAP | CONFIG),
+        root.derive(MAP | CONFIG).unwrap(),
         Capability::new(Object::Endpoint(wait.clone()), RECEIVE),
     ];
     let arg = common.unwrap_or(0) | 1 << 62;
@@ -340,7 +340,7 @@ fn run(t: &mut TestRun) {
     let wait = Endpoint::new();
     let caps = vec![
         Capability::new(Object::DebugConsole, WRITE),
-        root.derive(MAP | CONFIG),
+        root.derive(MAP | CONFIG).unwrap(),
         Capability::new(Object::Endpoint(wait.clone()), RECEIVE),
     ];
     iommu::fail_next_map();

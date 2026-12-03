@@ -13,9 +13,12 @@ use crate::{Result, collector, console, evidence, sign, store_image};
 /// The test kernel's name.
 pub const TEST: &str = "demo";
 /// Its time limit: the guest's boot, five model calls, the approval, the
-/// stop, the bridge's wait on the stopped runtime (129.25 s), and the
-/// evidence's last batch; about 170 s under KVM.
-pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(420);
+/// stop, and the evidence's last batch; about 20 s under KVM since #400
+/// (the bridge no longer waits 129.25 s on the stopped runtime). Past the
+/// kernel's own longest waits (200 s for the long step, 30 s for the
+/// stop, 10 s for the bridge, 10 s for the evidence), so a slow run
+/// fails at the kernel's check that names it.
+pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The body the worst-case mock model writes for `report` (the notes'
 /// three items, `demo_answer` in `scripts/vault-test-server.py`), and the
@@ -164,8 +167,8 @@ fn guest_checks(guest_log: &Path) -> Result<()> {
         &answer,
         "guest: demo: long step started",
         // The kill switch: the next request never served, and the guest
-        // told so by the bridge (`CANCELLED`) once its call to the stopped
-        // runtime timed out.
+        // told so by the bridge (`CANCELLED`) at once, the attempt's
+        // capability revoked with the stopped runtime's (#400).
         "guest: demo: after the stop, the next request was refused: status 8 attempt ended",
     ];
     let lines: Vec<&str> = text.lines().map(str::trim_end).collect();

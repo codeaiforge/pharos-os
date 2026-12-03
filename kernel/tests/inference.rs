@@ -122,9 +122,12 @@ fn broker_overhead(
         Capability::new(Object::DebugConsole, WRITE),
         Capability::new(Object::Endpoint(endpoint.clone()), RECEIVE),
         Capability::new(Object::Endpoint(report.clone()), SEND),
-        infer.derive_badged(SEND, pharos_services::INFER_BROKER),
+        infer
+            .derive_badged(SEND, pharos_services::INFER_BROKER)
+            .unwrap(),
         Capability::new(Object::Endpoint(gateway), SEND)
-            .derive_badged(SEND, pharos_services::GATEWAY_BROKER as u32),
+            .derive_badged(SEND, pharos_services::GATEWAY_BROKER as u32)
+            .unwrap(),
     ];
     let limit = u64::from(pharos_services::BROKER_LIMIT);
     let broker = process::spawn_elf_limited(programs, b"bin/broker", 0, caps, limit);
@@ -137,9 +140,11 @@ fn broker_overhead(
     let root = Capability::new(Object::Endpoint(endpoint), SEND);
     let caps = vec![
         Capability::new(Object::DebugConsole, WRITE),
-        infer.derive_badged(SEND, CLIENT),
-        store.derive_badged(SEND, MODELS_READ_ONLY | 1 << 17),
-        root.derive_badged(SEND, OTHER),
+        infer.derive_badged(SEND, CLIENT).unwrap(),
+        store
+            .derive_badged(SEND, MODELS_READ_ONLY | 1 << 17)
+            .unwrap(),
+        root.derive_badged(SEND, OTHER).unwrap(),
     ];
     let (code, out, _) = client(programs, 7, caps, None);
     steps(
@@ -220,7 +225,7 @@ fn run(t: &mut TestRun) {
         Capability::new(Object::DebugConsole, WRITE),
         Capability::new(Object::Endpoint(infer.clone()), RECEIVE),
         Capability::new(Object::Endpoint(infer_report.clone()), SEND),
-        store.derive_badged(SEND, MODELS_READ_ONLY),
+        store.derive_badged(SEND, MODELS_READ_ONLY).unwrap(),
     ];
     let service = process::spawn_elf_limited(&programs, b"bin/infer", 0, caps, SERVICE_PAGES);
     t.check("the inference service started", service.is_ok());
@@ -237,8 +242,10 @@ fn run(t: &mut TestRun) {
     if S1 {
         let caps = vec![
             Capability::new(Object::DebugConsole, WRITE),
-            root.derive_badged(SEND, CLIENT),
-            store.derive_badged(SEND, MODELS_READ_ONLY | 1 << 17),
+            root.derive_badged(SEND, CLIENT).unwrap(),
+            store
+                .derive_badged(SEND, MODELS_READ_ONLY | 1 << 17)
+                .unwrap(),
         ];
         let (code, out, peak) = client(&programs, 3, caps, service.as_ref().ok().copied());
         steps(
@@ -255,9 +262,11 @@ fn run(t: &mut TestRun) {
     }
     let caps = vec![
         Capability::new(Object::DebugConsole, WRITE),
-        root.derive_badged(SEND, CLIENT),
+        root.derive_badged(SEND, CLIENT).unwrap(),
         // Bit 17 tells the client's store buffer from the service's.
-        store.derive_badged(SEND, MODELS_READ_ONLY | 1 << 17),
+        store
+            .derive_badged(SEND, MODELS_READ_ONLY | 1 << 17)
+            .unwrap(),
     ];
     let (code, out, _) = client(&programs, 1, caps, None);
     steps(
@@ -284,9 +293,11 @@ fn run(t: &mut TestRun) {
     let dead = Capability::new(Object::Endpoint(Endpoint::new()), SEND);
     let caps = vec![
         Capability::new(Object::DebugConsole, WRITE),
-        root.derive_badged(SEND, CLIENT),
-        store.derive_badged(SEND, MODELS_READ_ONLY | 1 << 17),
-        root.derive_badged(SEND, OTHER),
+        root.derive_badged(SEND, CLIENT).unwrap(),
+        store
+            .derive_badged(SEND, MODELS_READ_ONLY | 1 << 17)
+            .unwrap(),
+        root.derive_badged(SEND, OTHER).unwrap(),
         dead,
     ];
     let (code, out, _) = client(&programs, 2, caps, None);
@@ -337,9 +348,11 @@ fn run(t: &mut TestRun) {
     );
     let caps = vec![
         Capability::new(Object::DebugConsole, WRITE),
-        root.derive_badged(SEND, LIMITED),
-        store.derive_badged(SEND, MODELS_READ_ONLY | 1 << 17),
-        root.derive_badged(SEND, OTHER),
+        root.derive_badged(SEND, LIMITED).unwrap(),
+        store
+            .derive_badged(SEND, MODELS_READ_ONLY | 1 << 17)
+            .unwrap(),
+        root.derive_badged(SEND, OTHER).unwrap(),
     ];
     let (code, out, _) = client(&programs, 5, caps, None);
     steps(

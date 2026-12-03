@@ -62,9 +62,9 @@ fn client(programs: &fs::Fs, service: &Arc<Endpoint>, mode: u64) -> (Option<Task
     let send = Capability::new(Object::Endpoint(service.clone()), SEND);
     let caps = vec![
         Capability::new(Object::DebugConsole, WRITE),
-        send.derive_badged(SEND, RUNTIME),
-        send.derive_badged(SEND, TRUST),
-        send.derive_badged(SEND, OTHER),
+        send.derive_badged(SEND, RUNTIME).unwrap(),
+        send.derive_badged(SEND, TRUST).unwrap(),
+        send.derive_badged(SEND, OTHER).unwrap(),
         Capability::new(Object::Endpoint(steps.clone()), SEND),
     ];
     let id = process::spawn_elf_limited(programs, b"bin/knowledgeclient", mode, caps, 256).ok();
@@ -153,7 +153,7 @@ fn run(t: &mut TestRun) {
         Capability::new(Object::DebugConsole, WRITE),
         ep(&service, RECEIVE),
         ep(&report, SEND),
-        ep(&store, SEND).derive_badged(SEND, KNOWLEDGE),
+        ep(&store, SEND).derive_badged(SEND, KNOWLEDGE).unwrap(),
     ];
     let Some(first) = start(t, &programs, b"bin/knowledge", caps.clone(), &report, 1024) else {
         return;

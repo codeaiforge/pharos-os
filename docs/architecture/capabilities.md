@@ -126,6 +126,7 @@ config:
 ---
 flowchart TB
     ep["<b>init's endpoint</b><br/>SEND · RECEIVE · GRANT"]
+    start["<b>init's per-start handle</b><br/>revoked when the runtime ends"]
     svc["<b>runtime's SERVICE</b><br/>RECEIVE · SEND · GRANT"]
     trust["<b>trust</b><br/>SEND · badge TRUST"]
     agent["<b>agent</b><br/>SEND · badge slot + 1"]
@@ -134,7 +135,8 @@ flowchart TB
     revoke["<b>revoke(minted)</b><br/>every descendant"]
     dead["<b>REVOKED</b><br/>bridge's next send"]
 
-    ep -->|"spawn grant"| svc
+    ep -->|"derive, each start"| start
+    start -->|"spawn grant"| svc
     svc -->|"send CHANNEL"| trust
     svc -->|"spawn_with"| agent
     svc -->|derive| minted
@@ -147,12 +149,20 @@ flowchart TB
     classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
     classDef untrusted fill:#ef6c00,color:#fff,stroke:#b53d00,stroke-width:1px
     classDef external fill:#757575,color:#fff,stroke:#4f4f4f,stroke-width:1px
-    class ep,svc,minted,bridge service
+    class ep,start,svc,minted,bridge service
     class trust trust
     class agent untrusted
     class revoke,dead kernel
     linkStyle default stroke-width:1.5px
 ```
+
+### Kernel: the derivation tree keeps its links (#400, D-050)
+
+- **A capability holds the one it was derived from.** The parent records its children weakly, as before, and each child now holds its parent, so a capability in the middle of a chain lives while anything derived from it does. A revoke therefore reaches every descendant even when the handles between were deleted or the process holding them ended. Before #400 such a descendant escaped: the runtime's endpoint capability ended with the runtime, so the attempt capabilities it had minted (above) could no longer be reached from `init`'s.
+- **Chains are at most 16 derivations long** (`cap::MAX_DEPTH`), so a process cannot keep an unbounded chain alive through one handle. Deriving past it (a `derive`, a send with a capability, a `call`'s reply capability, a `spawn` grant, `open`, `irq_create`) is refused with `TOO_LARGE`. The deepest chain the test kernels reach is 4 (`init`'s endpoint, its per-start handle, the runtime's, an attempt's, the bridge's copy): 37 kernels, among them every one that runs the runtime or the bridge, passed with a temporary panic on any deeper derivation (#400). Dropping a chain recurses once per level: at most 16 levels, 48 bytes each in the release kernel, under 1 KiB of the 32 KiB kernel stack.
+- **`init` revokes a runtime's capabilities when it ends** (#400). For each start of a runtime, `init` derives a handle from its own on the tenant's endpoint and grants the runtime its endpoint through it. When that runtime's process ends, for any reason (a crash, the user's stop, `stop all` or `stop tenant`, no `ready` in time, an unresponsive health check, an image switch, a failed registration with `trust`), `init` revokes and deletes the handle, so the runtime's capability and every attempt's under it fail at once (`REVOKED`). A restart gets a fresh handle. Every other client's capability on the endpoint (`trust`'s, the bridge's `BIND`, the agent clients', `init`'s health checks) derives from `init`'s own handle and is untouched, so a restarted runtime is reached as before.
+- *Implemented (#400):* `Capability::parent`, `MAX_DEPTH`, `CapError::TooDeep` (`TOO_LARGE`), host tests in `cap.rs` (a revoke past a dropped middle capability, refused past the limit); `init`'s per-start handle (`Init::runtime_ep`, revoked in `release`); the `demo` kernel checks the guest is told within 10 s of `stop all`.
+- **Limit: a call already waiting is not woken.** A caller blocked in `call` when its capability is revoked (queued on the endpoint, or its request taken by a server that then ended) waits out its own timeout; only the next use fails at once. A separate issue (#401).
 
 ### Approval on the trusted path (#106)
 

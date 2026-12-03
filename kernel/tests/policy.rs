@@ -295,7 +295,7 @@ fn stage(s: &common::Services, k: u64, namespace: u32) -> bool {
     let store = Capability::new(Object::Endpoint(s.store.clone()), SEND);
     let caps = vec![
         Capability::new(Object::DebugConsole, WRITE),
-        store.derive_badged(SEND, namespace | 1 << 17),
+        store.derive_badged(SEND, namespace | 1 << 17).unwrap(),
         Capability::new(Object::Filesystem(s.programs.clone()), READ),
     ];
     let id = process::spawn_elf_limited(&s.programs, b"bin/storeclient", 100 + k, caps, 64);

@@ -243,7 +243,7 @@ fn run(t: &mut TestRun) {
         sched::sleep(Duration::from_millis(10));
     }
     let given = match (&p, &parent) {
-        (Some(p), Some(parent)) => p.caps.lock().insert(parent.derive(READ)) == Ok(2),
+        (Some(p), Some(parent)) => p.caps.lock().insert(parent.derive(READ).unwrap()) == Ok(2),
         _ => false,
     };
     t.check(
@@ -297,7 +297,7 @@ fn sweep_keeps_the_trusted_reserve(t: &mut TestRun, programs: &Fs) {
         sched::sleep(Duration::from_millis(10));
     }
     let given = match (&p, &parent) {
-        (Some(p), Some(parent)) => p.caps.lock().insert(parent.derive(READ)) == Ok(2),
+        (Some(p), Some(parent)) => p.caps.lock().insert(parent.derive(READ).unwrap()) == Ok(2),
         _ => false,
     };
     // Its view of the 64 MiB is mapped: two shared mappings recorded.

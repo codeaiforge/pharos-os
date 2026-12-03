@@ -200,7 +200,8 @@ fn run(t: &mut TestRun) {
         none(),
         none(),
         Capability::new(Object::Endpoint(store), SEND)
-            .derive_badged(SEND, pharos_services::IDENTITY_STORE),
+            .derive_badged(SEND, pharos_services::IDENTITY_STORE)
+            .unwrap(),
     ];
     let trust = process::spawn_elf_limited(
         &programs,
@@ -232,7 +233,7 @@ fn run(t: &mut TestRun) {
             },
             READ,
         ),
-        root.derive_badged(SEND, RUNTIME_BADGE),
+        root.derive_badged(SEND, RUNTIME_BADGE).unwrap(),
     ];
     let runtime = process::spawn_elf(&programs, b"bin/child", 15, caps);
     t.check("the stand-in runtime started", runtime.is_ok());
