@@ -22,22 +22,48 @@ What exists today (M6.3): audit actors are free names (an agent's, a service's, 
 ### Overview
 
 ```mermaid
-flowchart LR
-    console["trusted console<br/>(login, person ...)"]:::device
-    trust["trust<br/>(sessions, identity commands)"]:::service
-    store["store<br/>identity/ (namespace 10)"]:::service
-    image["measured image<br/>system/identity/first, tenant"]:::device
-    runtime["agent runtime<br/>(owner checked at start)"]:::service
-    audit["audit trail"]:::service
-    console --> trust
-    image -- "first person, once" --> trust
-    trust -- "read-write" --> store
-    runtime -- "OWNER name?" --> trust
-    trust -- "actor: the person" --> audit
-    runtime -- "start: agent, owner" --> audit
-    classDef service fill:#eef,stroke:#669
-    classDef device fill:#efe,stroke:#696
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    runtime["<b>agent runtime</b><br/>owner at start"]
+    console["<b>trusted console</b><br/>login · person"]
+    host["<b>cargo xtask</b><br/>identity first"]
+    audit["<b>audit</b>"]
+    trust["<b>trust</b><br/>sessions · identity"]
+    store[("<b>store</b><br/>identity · ns 10")]
+
+    runtime -->|"start record"| audit
+    runtime -->|"OWNER"| trust
+    console -->|"login"| trust
+    trust -->|"actor"| audit
+    trust -->|"read-write"| store
+    host -->|"first person"| store
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+
+    class runtime,store,audit service
+    class console,trust trust
+    class host external
+    linkStyle default stroke-width:1.5px
 ```
+
+Drawn as built (#310): the host seeds the first person into the store, and the image holds no person and no tenant file (tenants are compiled, [tenants.md](tenants.md)).
 
 ### Records
 

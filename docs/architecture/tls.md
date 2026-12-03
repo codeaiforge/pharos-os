@@ -23,29 +23,46 @@ Facts this design relies on:
 ### Overview
 
 ```mermaid
-flowchart LR
-    classDef kernel fill:#1e3a5f,stroke:#0f1f33,color:#ffffff
-    classDef service fill:#eceff1,stroke:#607d8b,color:#1c262b
-    classDef device fill:#fff8e1,stroke:#8d6e63,color:#3e2723
-    classDef untrusted fill:#ffe5cc,stroke:#e65100,color:#4a1d00
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    client["<b>gateway</b><br/>TLS client 1"]
+    init["<b>init</b><br/>lists destinations"]
+    subgraph egress["Egress path"]
+        tls["<b>tls</b><br/>rustls · rng seed"]
+        net["<b>net</b><br/>smoltcp"]
+        tls -->|"TCP_OPEN"| net
+    end
+    audit["<b>audit</b><br/>if the table has one"]
+    nic[["<b>virtio-net</b>"]]
+    peer["<b>HTTPS server</b>"]
 
-    client["TLS client<br/>(a service; the egress gateway in M6.2)"]:::service
-    tls["TLS service<br/>rustls + pharos-tls<br/>virtio-rng driver"]:::service
-    net["network service<br/>virtio-net driver + smoltcp"]:::service
-    audit["audit service"]:::service
-    init["init<br/>(lists destinations)"]:::service
-    rng["virtio-rng"]:::device
-    nic["virtio-net"]:::device
-    peer["HTTPS server"]:::untrusted
+    client -->|"OPEN · READ"| tls
+    init -->|"ALLOW"| egress
+    tls -->|"INTENT"| audit
+    net -->|"frames"| nic
+    nic -->|"TCP"| peer
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
 
-    client -->|"tls: OPEN by destination index,<br/>READ, WRITE, CLOSE"| tls
-    init -->|"ALLOW: name, address, port"| tls
-    init -->|"ALLOW: TCP destinations"| net
-    tls -->|"net v2: TCP"| net
-    tls -->|"INTENT, OUTCOME"| audit
-    tls --- rng
-    net --- nic
-    nic --- peer
+    class init,client,tls,audit,net service
+    class nic,peer external
+    linkStyle default stroke-width:1.5px
 ```
 
 ### Components

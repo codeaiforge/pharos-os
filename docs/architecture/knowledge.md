@@ -57,6 +57,64 @@ What M3.8 builds on:
 - *Implemented (#143):* the interface in `pharos_proto::knowledge` (`PUT`, `GET`, `HISTORY`, `QUERY`, `VERIFY`, `ATTACH`, `INFO`; badges `client::RUNTIME` 1 and `client::TRUST` 2; codes `FULL`, `REPLACES`, `HASH_DIFFERS`, `UNWRITABLE`), `pharos_programs::knowledge::Service` (every request, host-tested), and `bin/knowledge`, which receives requests, keeps each client's buffer (24 to 64 KiB, 4 clients), copies a `PUT` out of it before parsing, and replies. **Scopes are a fixed table,** `SCOPES` (`notes`, `ops`, `hr`, `team`, `test`), reviewed code like the store's namespaces: requests name a scope by number and the readable scopes by a bit each, so each request fits in a 256-byte message; records keep the names. A `PUT`'s body and a `GET`'s, `HISTORY`'s, or `QUERY`'s answer go through the buffer. The runtime may not write as the user or with the source `host` (`NO_ACCESS`). Each start is counted in the namespace's `starts` file, which is the `boot` in each version's time. A second mark of the same version and hash writes nothing. The service holds no audit capability: the runtime will record agent puts (#144). Not yet in `init`'s boot table: it joins with the runtime's capability (#144).
 - *Implemented (#385, [tenants.md](tenants.md#badges-and-namespaces)):* **each scope is one tenant's.** `SCOPE_TENANTS` gives each scope's tenant (`notes` to `test` tenant 0's, as before; `notes-1` tenant 1's and `notes-2` tenant 2's, added for the `tenants` kernel), and each tenant's runtime calls with its own badge (`client::RUNTIMES`: 1 and 3 to 5, `TENANT_BADGES`' `knowledge`). The service answers `NO_ACCESS` to a `GET`, `HISTORY`, or `QUERY` of another tenant's scope and to a `PUT` whose scope or any evidence is another tenant's, and drops from every readable mask the bits of other tenants' scopes, so a runtime never reads or cites another tenant's knowledge whatever bits it sends. Marks stay `trust`'s alone, for any scope. Host-tested (`a_runtime_reaches_only_its_tenant_s_scopes`; two mutations, the read rule and the evidence rule, each caught); the `tenants` kernel's compromised runtime is refused both added scopes.
 
+A read through the runtime, limited to the caller's readable scopes in its own tenant (`Service::handle` in `knowledge.rs`):
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(255,237,213) Untrusted
+        participant Ag as Agent
+    end
+    box rgb(219,234,254) Services
+        participant R as agents runtime
+        participant K as knowledge
+    end
+
+    Ag->>R: KNOWLEDGE_GET / QUERY
+    Note over R: readable mask from grants
+    alt scope not readable
+        R-->>Ag: NO_ACCESS
+    else readable
+        R->>K: GET / QUERY + mask
+        Note over K: own tenant · mask cut · evidence readable
+        K-->>R: records or NOT_FOUND
+        R-->>Ag: reply · content in buffer
+    end
+```
+
 ### Agent access (#144)
 
 - **Two new permissions,** runtime grants like `file` and `channel` (wire kinds 7 and 8, a length and the scope's name): `knowledge read <scope>` and `knowledge write <scope>`. Given at the attempt's start from the policy entry's new `knowledge_read` and `knowledge_write` lists (the manifest may ask for fewer); askable through the entry's `ask_knowledge`; revoked like any other (`revoke <agent> knowledge read <scope>`). `knowledge write` does not imply read, so without read an agent adds new keys only (review F1).
@@ -67,6 +125,66 @@ What M3.8 builds on:
 - **Budgeted:** a new per-attempt budget field, `knowledge`, counts puts and promotions; every request counts against `rate`.
 - **Content is data:** an agent gets content only in its buffer, with the status and provenance in the reply's structured fields; a model that reads it reads untrusted text, as with a file or a message, and anything it then does goes through its own grants.
 - *Implemented (#144):* `Permission::KnowledgeRead` and `KnowledgeWrite` (`pharos_proto::permission`; typed forms up to 48 bytes, `permission::TEXT`); the manifest keys `knowledge_read` and `knowledge_write` (at most 4 scopes each, each in the entry's list) and the entry's `knowledge_read`, `knowledge_write`, and `ask_knowledge` (typed as after `knowledge `: `read <scope>` or `write <scope>`); grants built per scope over `knowledge::SCOPES` (`Grants::new`, `Grants::readable`). **Scopes are named by number** on the agent's side too, as on the service's. `KNOWLEDGE_PUT` takes a `knowledge::Put` from the agent's buffer, copied out first, and the runtime replaces its author, source, and readable scopes, so a forged author or source is never stored. The reads answer with the service's own reply and codes, and the runtime copies exactly what the service wrote (`GET`'s length; a `HISTORY` or `QUERY` page measured by `knowledge::page_len`) to the agent's buffer, never bytes left from an earlier answer. Refusals are recorded once per kind per attempt, as `no grant` with the permission, `malformed`, or the new `over knowledge`; the refusal kinds are now 32 bits (16 were taken). A put's intent detail is `<key> replaces <n> <kind> <length> bytes` (cut to 64 bytes), its outcome `version <n>` or `status <code>`. The budget counts every put sent to the service, including ones it refuses (`REPLACES`, `FULL`). The runtime's handle 11 is `SEND` on the service as client 1, with a 24 KiB buffer there; without it every knowledge request is `INTERNAL`.
+
+A put through the runtime: the runtime sets the author, the service checks the tenant, `replaces`, and evidence:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(255,237,213) Untrusted
+        participant Ag as Agent
+    end
+    box rgb(219,234,254) Services
+        participant R as agents runtime
+        participant A as audit
+        participant K as knowledge
+        participant St as store
+    end
+
+    Ag->>R: KNOWLEDGE_PUT
+    Note over R: grant · budget · sets author
+    R->>A: INTENT knowledge
+    R->>K: PUT
+    Note over K: own tenant · replaces · evidence
+    K->>St: READ scope/key/vN
+    K->>St: WRITE scope/key/vN
+    K-->>R: OK + version
+    R->>A: OUTCOME version
+    R-->>Ag: OK + version
+```
 
 ### Private memory and promotion (#145)
 

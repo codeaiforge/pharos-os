@@ -25,6 +25,70 @@ firmware (UEFI: OVMF / BIOS: SeaBIOS)
             └─ kernel: set up serial, read boot info, continue initialization
 ```
 
+The same flow as `kmain` runs it (`kernel/src/main.rs`), from the firmware to `init`'s report. A failed check halts through `fail`, and so does a report with a failed service or none within 75 s:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    subgraph fwg["Firmware"]
+        direction LR
+        fw["<b>UEFI or BIOS</b><br/>OVMF · SeaBIOS"]
+        limine["<b>Limine</b><br/>kernel · modules"]
+        fw -->|load| limine
+    end
+
+    subgraph kern["Kernel init: kmain&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;"]
+        direction TB
+        k1["<b>CPU setup</b><br/>GDT · IDT · cpu::check"]
+        k2["<b>memory</b><br/>frames · page tables"]
+        k3["<b>reclaim</b><br/>measure · heap"]
+        k4["<b>devices</b><br/>root · IOMMU · PCI"]
+        k1 --> k2
+        k2 --> k3
+        k3 --> k4
+    end
+
+    subgraph user["User space&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;"]
+        direction LR
+        init["<b>init</b><br/>starts the services"]
+        ok["<b>boot ok</b><br/>all ready"]
+        init -->|REPORT| ok
+    end
+
+    failed["<b>boot failed</b><br/>fail() halts"]
+
+    fwg -->|"jump to kmain"| kern
+    kern -->|"spawn init"| user
+    kern -->|"check fails"| failed
+    user --> failed
+
+    classDef kernel fill:#4a148c,color:#fff,stroke:#38006b,stroke-width:1px
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b53d00,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#4f4f4f,stroke-width:1px
+    class k1,k2,k3,k4,ok,failed kernel
+    class init service
+    class fw,limine external
+    linkStyle default stroke-width:1.5px
+```
+
 ### Kernel entry contract (Limine protocol, base revision 6)
 
 - **CPU state:** 64-bit long mode with paging, PAE, write protection, and NX (if available) enabled; interrupts disabled (`RFLAGS = 0x2`); no IDT, TSS, or LDT; legacy PIC IRQs masked; kernel segments mapped in the higher half. Limine's GDT and boot stack live in bootloader-reclaimable memory, so `kmain` first switches to the kernel's own stack, which has an unmapped guard page below it (implemented, issue #22), then loads its own GDT and TSS (issue #20; `arch::x86_64::gdt`) and its IDT for CPU exceptions (issue #21; `arch::x86_64::idt`). After building its frame allocator it switches to its own page tables (issue #27; [memory.md](memory.md)), so Limine's page tables are no longer used either.
@@ -191,6 +255,77 @@ Every step is an audit record (`system` action: candidate, verified or refused w
 - **Step 7:** the deadline covers starting every service; a service given up earlier ends the attempt at once. Stopped services are waited for (up to 1 s) so the next image's drivers find their devices free.
 - **Reporting:** `init: system: <detail>` on the debug console, a `system` audit record (action 20, actor `init`), and `trust`'s event `IMAGE` (`pharos_proto::trust::image`: running, refused with a reason code, not ready), shown as `system: running slot B`, `system: slot A refused: bad signature`, `system: slot A not ready within 20 s; its services stopped`. `trust` sees only what happens while it runs. The kernel prints `services: 8 ready, 0 failed, from slot B`.
 - **Tested** by the host tests of `pharos_image::slots` (every state to its candidate, attempts counted and used up, any changed byte of the record refused, 100,000 mutated records) and the `recovery` test kernel (below). Mutations caught: the attempt not written before the slot is used (`never-ready-2`), and a slot mounted without verification (`corrupt`).
+
+`init`'s boot with the boot table, as `init` runs it (`boot_image`, `boot_slots`, `boot_factory`, and `main` in `user/programs/src/bin/init.rs`). The store and `trust` always come from the factory image, and recovery mode skips the slots:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(237,233,254) Kernel
+        participant K as Kernel
+    end
+    box rgb(219,234,254) Services
+        participant I as init
+        participant S as store
+        participant Svc as other services
+    end
+    box rgb(220,252,231) Trust
+        participant T as trust
+    end
+
+    K->>I: spawn bin/init
+    Note over K,I: argument: table · mode
+    I->>S: spawn bin/store
+    S-->>I: ready
+    I->>S: read system/state
+    Note over I: take_mode · candidate
+    loop each candidate slot
+        I->>S: write the attempt
+        I->>K: fs_mount(slot)
+        I->>Svc: spawn_with each
+        I->>S: write slot good, if ready
+        Note over I,Svc: not ready in 20 s: process_stop, next slot
+    end
+    Note over I: no slot ready
+    I->>Svc: start factory image
+    I->>T: SERVICE Ready
+    Note over T: system ready: N services
+    I->>K: send(REPORT)
+    Note over K: PHAROS: boot ok
+```
 
 ### The kernel call `fs_mount`
 

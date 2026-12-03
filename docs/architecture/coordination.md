@@ -35,8 +35,205 @@ What M3.7 builds on:
 - **Budgeted:** a new per-attempt budget field, `messages`, and every message counts against `rate`.
 - *Implemented (#133):* `Permission::Channel` (wire kind 6, `channel <agent>` typed), the policy entry's `channels` and the optional manifest key `channels` (at most 4 agent names, each in the entry's), `MESSAGE_SEND` (24) and `MESSAGE_RECEIVE` (25) with the `Message` reply (`pharos_proto::agents`, `MAX_MESSAGE` 1 KiB), `pharos_programs::mailbox` (8 waiting per receiving agent name), the budget field `messages` (`OVER_LIMIT`, recorded as `over messages`), and the audit action `message` (16): `Intent message <sender> … channel <receiver> agents … kind <k> len <n>`, then its outcome. The service named in the record is `agents`. A full queue answers `BUSY` before anything is charged or recorded. `MESSAGE_RECEIVE` needs a buffer of at least 1 KiB (`NO_BUFFER`). A receiver gets messages by its agent name, so every running attempt of that agent shares its queue.
 - *Durable channels (#380, M6.10, D-042; [tenants.md](tenants.md#durable-channels)), **implemented**:* `pharos_programs::mailbox` is replaced by `pharos_programs::channels`. Each channel (sender, receiver) is a stream in the runtime's own store namespace, so its tenant's: segments `ch/<from>/<to>/<n>` of at most 64 `PMSG` records (magic, format 1, the sender's name, kind, length, and the bytes) appended with the store's `append_buffer` (op 12, [storage.md](storage.md)), and `ch/<from>/<to>/ack`. A message's record number is its place in its channel (segment `n` holds numbers `64 n` to `64 n + 63`). `MESSAGE_SEND` appends one record (one store commit) after the `message` intent and before its outcome; a full channel, 8 not yet acknowledged, is `BUSY` before anything is charged, as before (a pause is #383). A store failure answers `INTERNAL` with the outcome recorded as failed; if the store kept a record whose answer was lost, the runtime reads the channel again before its next send, and the message is delivered (at least once). `MESSAGE_RECEIVE` gives the oldest message not yet delivered after the acknowledged ones, taking the receiver's channels in turn, without removing it; the reply gains the record number (`agents::Message::number`, after the length). New `MESSAGE_ACK` (38): the sender's name and a record number, acknowledging every message of that channel to the caller up to it; past the last delivered (or a channel with nothing delivered) is `BAD_REQUEST`, one already acknowledged is `OK` and changes nothing. It needs no permission (only the caller's own channels) and writes no audit record: the `ack` file is the state (open question 5). It writes `ack`, then deletes every segment now wholly acknowledged (one the store keeps is deleted by a later acknowledgement or at the next start). How far a channel is delivered is in memory only, and it starts over at the acknowledged one when the runtime starts or an attempt of the receiving agent ends, so a delivered, unacknowledged message comes again with the same number; the receiver discards a repeat by it. At start the runtime lists `ch/` and reads every channel (`agents: cannot read the channels` and exit 8 if the store does not answer, as for the tasks). The test agent acknowledges each message as it receives it. Messages carry their correlation, causation, and depth since #381 (below).
+
+A message on a durable channel, from its send to its acknowledgement (`pharos_programs::channels`, `bin/agents.rs`):
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(255,237,213) Untrusted
+        participant S as Sender agent
+    end
+    box rgb(219,234,254) Services
+        participant R as agents runtime
+        participant A as audit
+        participant St as store
+    end
+    box rgb(255,237,213) Untrusted
+        participant Rc as Receiver agent
+    end
+
+    S->>R: MESSAGE_SEND
+    Note over R: grant · depth · budget · ≤ 8 unacked
+    alt refused
+        R-->>S: NO_ACCESS / OVER_LIMIT
+    else accepted
+        R->>A: INTENT message
+        R->>St: APPEND_BUFFER ch/from/to/n
+        St-->>R: record number
+        R->>A: OUTCOME
+        R-->>S: OK
+    end
+    Rc->>R: MESSAGE_RECEIVE
+    R-->>Rc: message + number
+    Rc->>R: MESSAGE_ACK
+    R->>St: WRITE ack · DELETE old segments
+    R-->>Rc: OK
+```
+
+After a runtime restart, a message delivered but not acknowledged comes again with the same number; the receiver drops the repeat:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(255,237,213) Untrusted
+        participant Rc as Receiver agent
+    end
+    box rgb(219,234,254) Services
+        participant R as agents runtime
+        participant St as store
+    end
+
+    Rc->>R: MESSAGE_RECEIVE
+    R-->>Rc: message 2
+    Note over Rc,R: runtime restarts before the ACK
+    R->>St: LIST ch/
+    R->>St: READ ack
+    R->>St: RECORDS from acked
+    Note over R,St: store silent: exit 8
+    Rc->>R: MESSAGE_RECEIVE
+    R-->>Rc: message 2 again
+    Note over Rc: drops a seen number
+    Rc->>R: MESSAGE_ACK 2
+    R-->>Rc: OK
+```
+
 - *Correlation, causation, and depth (#381, M6.10, D-042 (j); [tenants.md](tenants.md#correlation-causation-and-depth)), **implemented**:* the runtime sets them, never the agent. A message records `kind <k> len <n> c<corr> s<cause> d<depth>`: its sender's task's correlation (the root task's ID), its cause (`s#<task>`, its sender's task, or `s<sequence>`, the `message` intent of the last message the sending attempt received), and one more than the deepest the sending attempt has received. The record (`PMSG` format 2) keeps them and its intent's sequence, so the receiver's depth and cause follow it; format 1 records are still read. A subtask records `<worker> <task> c<corr> d<depth>`, one deeper than its supervisor's attempt, and its task keeps both (`PTSK` format 4). Past the sender's budget `depth` (default 8, at most 32; [resources.md](resources.md)), a message or subtask is `OVER_LIMIT`, recorded once an attempt as `over depth` with the trace refused, before anything is charged.
 - *Backpressure (#383, M6.10, D-042; [tenants.md](tenants.md#backpressure-as-a-pause)), **implemented**:* a send to a full channel (8 unacknowledged) is no longer `BUSY`: before anything is charged, the runtime holds the request and its reply capability and tries it again every 50 ms and as soon as any receiver acknowledges, for at most the sending attempt's remaining time; at that bound the answer is `BUSY`, as before. The pause is recorded once at each end, action `pause` (34) with the channel's permission: `paused channel`, then `served channel <ms> ms` (tried again and answered; a revocation meanwhile answers `NO_ACCESS`) or `ended channel <ms> ms` (the attempt was stopped, reached its deadline, or crashed). A paused sender uses no CPU and does not count as hung. `messages` and `depth` stay refusals.
+
+A send to a full channel waits until a receiver acknowledges, the attempt's time runs out, or the attempt ends (`pharos_programs::pause`):
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(255,237,213) Untrusted
+        participant S as Sender agent
+    end
+    box rgb(219,234,254) Services
+        participant R as agents runtime
+        participant A as audit
+    end
+    box rgb(255,237,213) Untrusted
+        participant Rc as Receiver agent
+    end
+
+    S->>R: MESSAGE_SEND
+    Note over R: channel full · 8 unacked
+    R->>A: EVENT paused channel
+    loop every 50 ms
+        Note over R: try the send again
+    end
+    Rc->>R: MESSAGE_ACK
+    Note over R: wake · try at once
+    alt room
+        R->>A: EVENT served channel
+        R-->>S: OK
+    else attempt time used
+        R->>A: EVENT timed out channel
+        R-->>S: BUSY
+    else attempt ended
+        R->>A: EVENT ended channel
+    end
+```
 
 ### Groups and subtasks (#134)
 

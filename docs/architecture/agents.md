@@ -88,29 +88,61 @@ net =
 
 ### Lifecycle (#98)
 
+One task attempt's states, from `bin/agents.rs`. Starting checks the owner with `trust` (`OWNER`), spawns the agent, and has `trust` hold its stop (`REGISTER`); a refused owner or a failed spawn or `REGISTER` fails the start. A restart follows a crash, an exit without `COMPLETE` or `FAIL`, a hang (`progress_ms`, `task_ms`), or going over `cpu_ms`; `CANCEL` and a stop on `trust` end it cancelled.
+
 ```mermaid
-stateDiagram-v2
-    direction LR
-    classDef live fill:#d8f0dc,stroke:#2e7d32,color:#10301a
-    classDef retry fill:#fff8e1,stroke:#8d6e63,color:#3e2723
-    classDef ended fill:#e3f2fd,stroke:#1565c0,color:#0d2a4a
-    classDef bad fill:#ffebee,stroke:#c62828,color:#4a0d0d
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+---
+flowchart LR
+    queued(("task<br/>queued"))
+    starting(["<b>starting</b>"])
+    running(["<b>running</b>"])
+    restarting(["<b>restarting</b>"])
 
-    [*] --> starting: a task can run
-    starting --> running: spawned, and trust holds its STOP (REGISTER)
-    starting --> failed: spawn or REGISTER fails
-    running --> stopped: COMPLETE, FAIL, or exit 0
-    running --> stopped: CANCEL, or a stop on trust
-    running --> restarting: crash, or no request for progress_ms
-    restarting --> starting: attempts left
-    restarting --> failed: attempts used up
-    stopped --> [*]
-    failed --> [*]
+    subgraph ends["Final states"]
+        direction TB
+        done(["<b>done</b>"])
+        cancelled(["<b>cancelled</b>"])
+        failed(["<b>failed</b>"])
+    end
 
-    class starting,running live
+    queued --> starting
+    starting -->|started| running
+    running -->|COMPLETE| done
+    running -->|cancel| cancelled
+    running -->|FAIL| failed
+    running -->|crash · hang| restarting
+    restarting -->|retry| starting
+    restarting -->|no attempts| failed
+    starting -->|start refused| failed
+
+    classDef active fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef retry fill:#b45309,color:#fff,stroke:#7c3a06,stroke-width:1px
+    classDef ok fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef bad fill:#b91c1c,color:#fff,stroke:#7f1414,stroke-width:1px
+    classDef ended fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+    classDef start fill:#24292f,color:#fff,stroke:#24292f
+    class starting,running active
     class restarting retry
-    class stopped ended
+    class done ok
     class failed bad
+    class cancelled ended
+    class queued start
+    linkStyle default stroke-width:1.5px
 ```
 
 - **One process per task attempt.** The runtime starts an agent when one of its tasks can run. The agent asks for its task, works, reports the result, and exits. A restart is a new process for the same task, with the attempt count increased and the last checkpoint handed back.

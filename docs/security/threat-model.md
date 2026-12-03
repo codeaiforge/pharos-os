@@ -310,17 +310,38 @@ Everything below is **planned**; none of it is implemented.
 ### Trust boundaries
 
 ```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
 flowchart LR
-    classDef kernel fill:#1e3a5f,stroke:#0f1f33,color:#ffffff
-    classDef partial fill:#eceff1,stroke:#607d8b,color:#1c262b
-    classDef untrusted fill:#ffe5cc,stroke:#e65100,color:#4a1d00
+    U["<b>Untrusted</b><br/>agents · model output<br/>files · peers · input"]
+    P["<b>Partially trusted</b><br/>runtime · services<br/>inference · drivers"]
+    T["<b>Trusted: the TCB</b><br/>kernel · boot chain"]
 
-    U["<b>Untrusted</b><br/><br/>agents<br/>model output<br/>model files<br/>network peers<br/>external input and files"]:::untrusted
-    P["<b>Partially trusted</b><br/><br/>agent runtime and policy<br/>system services<br/>inference service<br/>drivers, in user space"]:::partial
-    T["<b>Trusted: the TCB</b><br/><br/>kernel<br/>boot chain"]:::kernel
+    U -->|"checked"| P
+    P -->|"system calls"| T
+    classDef kernel fill:#4a148c,color:#fff,stroke:#2e0b5a,stroke-width:1px
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
 
-    U -->|"checked, never obeyed"| P
-    P -->|"system calls and<br/>capabilities only"| T
+    class T kernel
+    class P service
+    class U untrusted
+    linkStyle default stroke-width:1.5px
 ```
 
 The zones as implemented, with the trusted base reviewed in M5.4 (`init`, the store, `audit`, `trust`, and the agent runtime besides the kernel and boot chain), are in [how Pharos works](../architecture/overview.md#7-trust-zones).

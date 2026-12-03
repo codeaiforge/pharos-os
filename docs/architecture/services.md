@@ -167,6 +167,63 @@ Builds on M3.3's supervision (#100): a crashed daemon restarted at once, at most
 - *Implemented (#152):* every event goes through one path in `init`: its debug line (`init: <name> <what>`, as before), an audit record (action `service`, actor the service's table name, detail `<what>` cut to 64 bytes), and `SERVICE` to `trust`. `SERVICE` stayed in `pharos_proto::trust` (#151) and gained `NotStarted` (event 10: missing program, no device, or a spawn error and its code), so a start failure is reported too. `pharos_proto::service` holds only `SERVICES` `[version, op, from]` and its reply `[OK, total, count, entries]`, each entry its name, state (also `pending`, for entries not started yet), restarts done, and limit, as many as fit in one message. `init` answers it only on `trust`'s badge, without waiting; `services` prints `services: <name> <state>, restarts <n> of <limit>` per entry, or `services: init is not answering`. `init`'s states now tell `skipped` and `stopped` from `failed`.
 - *Changed from the design (#152):* records are no longer dropped before the audit service is ready or while it cannot write. `init` queues up to 32 (dropping the oldest) and sends them oldest first, retrying after 1 s, doubling to 60 s. Without the queue, the `supervision` kernel lost the events of the 2 s in which the store restarted. Delivery is at least once: a record the store wrote just before it was killed is sent again, so it can be in the trail twice (seen for `store killed 13`).
 
+A service's life under `init` (`bin/init.rs`, `pharos_programs::supervise`): a crash or exit, no `ready` within 10 s, or an unresponsive daemon goes to the restart decision; a spawn error fails at once; a service whose dependency failed is `skipped` at boot; the user's `start` or `restart` begins again at `starting` with the count reset:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+---
+flowchart LR
+    pending(("pending"))
+    starting(["<b>starting</b>"])
+    ready(["<b>ready</b>"])
+    restart{{"restart?"}}
+    restarting(["<b>restarting</b>"])
+
+    subgraph ends["Final states"]
+        direction TB
+        done(["<b>done</b>"])
+        stopped(["<b>stopped</b>"])
+        failed(["<b>failed</b>"])
+    end
+
+    pending --> starting
+    starting -->|one-shot ends| done
+    starting -->|ready| ready
+    ready -->|stop| stopped
+    ready -->|crash · silent| restart
+    restart -->|none left| failed
+    restart -->|restarts left| restarting
+    restarting -->|delay| starting
+
+    classDef active fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef retry fill:#b45309,color:#fff,stroke:#7c3a06,stroke-width:1px
+    classDef ok fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef bad fill:#b91c1c,color:#fff,stroke:#7f1414,stroke-width:1px
+    classDef ended fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+    classDef start fill:#24292f,color:#fff,stroke:#24292f
+    class starting,ready active
+    class restart,restarting retry
+    class done ok
+    class failed bad
+    class stopped ended
+    class pending start
+    linkStyle default stroke-width:1.5px
+```
+
 **The end-to-end test (#153).** A new test kernel, `system`, boots `init` with the boot table and the boot image's disks and devices, and checks ready on the trusted console and in the trail; then kills the knowledge service (restarted after its delay, its dependents named), stops `net` itself (as a stop, never restarted; `trust` stops agents, not services), and kills one service past its restarts (given up); `services` shows each state, and every event is one audit record.
 
 - *Implemented (#153):* `kernel/tests/system.rs`; `cargo xtask runner` gives it the boot image's modules (`root`) instead of the test modules. The service killed past its restarts is `infer` (four kills: restarts 1–3, then given up; `used by agents`). The runner checks the trusted console and the trail with the same check as `supervision` (`event_checks`). About 7 s; two mutations caught (restart policy ignored, no ready report).

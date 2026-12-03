@@ -21,15 +21,46 @@ What exists at M6.6 (checked at `8228149`):
 ### Overview
 
 ```mermaid
-flowchart LR
-    audit["audit"]:::service --> store[("store: audit namespace")]
-    store -- "read-only" --> evidence["evidence (new)"]:::service
-    evidence -- "client 2, route evidence (quiet)" --> gateway["gateway"]:::service
-    gateway --> tls["TLS"]:::service
-    tls -- "HTTPS" --> collector["collector (off the host)"]
-    collector --> files[("records and heads")]
-    files --> xtask["cargo xtask evidence: verify, otlp, report"]
-    classDef service fill:#eef,stroke:#447
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    subgraph vm["Pharos VM"]
+        audit["<b>audit</b><br/>the only writer"]
+        store[("<b>store</b><br/>namespace audit")]
+        evidence["<b>evidence</b><br/>read-only reader"]
+        gateway["<b>gateway · tls</b><br/>quiet route"]
+    end
+    collector["<b>collector</b><br/>another machine"]
+    files[("<b>records · heads</b><br/>append-only")]
+    xtask["<b>cargo xtask evidence</b><br/>verify · report"]
+
+    audit -->|"records"| store
+    store -->|"RECORDS"| evidence
+    evidence -->|"client 2"| gateway
+    gateway -->|"HTTPS"| collector
+    collector -->|"append"| files
+    files -->|"read"| xtask
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+
+    class audit,store,evidence,gateway service
+    class collector,files,xtask external
+    linkStyle default stroke-width:1.5px
 ```
 
 The `evidence` service reads records and signed heads from the store, read-only, and sends them through the gateway to a collector the operator runs on another machine. The collector checks each batch against its signed head and keeps it, append-only. On the host, `cargo xtask evidence` verifies an export against the collector, maps records to OTLP, and writes the report.

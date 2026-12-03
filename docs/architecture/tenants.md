@@ -25,12 +25,119 @@ What exists at M6.9 (checked at `d3e6b24`; all **implemented**):
 ### Overview
 
 ```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
 flowchart LR
-    trust["trust (one)"]:::service -- "STOP each" --> ra["agents (tenant a)"]:::service
-    trust -- "STOP each" --> rb["agents-1 (tenant b)"]:::service
-    ra -- "badges of a" --> shared["store, audit, gateway, broker, knowledge"]:::service
-    rb -- "badges of b" --> shared
-    classDef service fill:#eef,stroke:#447
+    trust["<b>trust</b><br/>one console"]
+
+    subgraph runtimes["One runtime per tenant"]
+        direction TB
+        r0["<b>agents</b><br/>tenant 0"]
+        r1["<b>agents-1</b><br/>tenant 1"]
+        r2["<b>agents-2</b><br/>tenant 2"]
+        r3["<b>agents-3</b><br/>tenant 3"]
+    end
+
+    subgraph shared["Shared services · one cell each"]
+        direction TB
+        c0["<b>tenant 0's cell</b><br/>ns agents · files<br/>+ system/incoming"]
+        c1["<b>tenant 1's cell</b><br/>ns agents-1 · files-1"]
+        c2["<b>tenant 2's cell</b><br/>ns agents-2 · files-2"]
+        c3["<b>tenant 3's cell</b><br/>ns agents-3 · files-3"]
+    end
+
+    trust -->|"STOP"| runtimes
+    r0 -->|"own badges"| c0
+    r1 -->|"own badges"| c1
+    r2 -->|"own badges"| c2
+    r3 -->|"own badges"| c3
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+
+    class r0,r1,r2,r3,c0,c1,c2,c3 service
+    class trust trust
+    linkStyle default stroke-width:1.5px
+```
+
+Drawn from `pharos_services::tenants` (`TENANT_BADGES`, `RUNTIME_NAMES`, `INCOMING_STORE`) and `pharos_proto::knowledge::SCOPE_TENANTS`. Each cell's badge numbers (store, audit, gateway, broker, inference, knowledge) are in the table under "Badges and namespaces"; tenant 0's knowledge scopes are `notes`, `ops`, `hr`, `team`, and `test`, tenant 1's `notes-1`, tenant 2's `notes-2`, and tenant 3 has none. `check` refuses a runtime holding another tenant's endpoint or badge, and any other entry holding a tenant's badge; only tenant 0 may hold `system/incoming`. The gateway and broker clients exist only in tables that run them, and the inference badge only in a table without a broker. Every runtime may also hold the network service, which has no per-tenant badge. The `tenants` test kernel runs tenants 0 to 2 (`THREE_TENANTS`: `a`, whose runtime is `rogue`, then `b` and `c`).
+
+`stop all` on `trust` (#379). Each stop waits up to `STOP_WAIT_US`; a tenant's guests are forgotten once its runtime is stopped; `trust` then says `stopped all` or how many still run:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(220,252,231) Trust
+        participant U as User
+        participant T as trust
+    end
+    box rgb(219,234,254) Services
+        participant I as init
+        participant AU as audit
+    end
+    box rgb(237,233,254) Kernel
+        participant K as Kernel
+    end
+
+    U->>T: stop all
+    opt no runtime held
+        T->>I: RUNTIME · tenants 0 to 3
+        I-->>T: process capabilities
+    end
+    T->>K: process_stop · every runtime
+    loop each tenant
+        T->>K: process_stop · runtime again
+        T->>K: process_stop · each agent
+    end
+    T-->>U: stopped all
+    T->>AU: STOP all
 ```
 
 - **A tenant is a runtime:** the same `bin/agents` binary, started once per tenant from `init`'s table, with its own endpoint and its own badge at every shared service. A runtime holds no capability naming another tenant's endpoint, namespace, client number, or route. One `trust`, one console, one audit trail, one broker, and one gateway serve every tenant.

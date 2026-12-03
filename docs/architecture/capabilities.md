@@ -40,6 +40,62 @@ What M3.4 builds on:
 - **The logic** (a task's grants, checks, expiry, revocation) is a host-tested `no_std` module, as the task logic is.
 - *Implemented (#105):* `pharos_proto::permission` (the wire and typed forms), `pharos_programs::grants`, the manifest key `data` with the policy entry's `data` field, `DATA_PUT` and `DATA_GET`, and `revoke` on the trusted console. The *may ask for* list and approvals came with #106, network grants with #109. Revoking `data read` or `data write` takes all data access. A revocation reaches every task of the agent that has not ended: a running attempt at once, and a task waiting to start or restart for its next attempt, if that attempt would hold the permission (#230; `trust` then shows `revoked …`, and `… does not hold …` otherwise). A revocation also holds when the task's agent restarts, and, since #207, when the runtime restarts: the runtime keeps it by task, in the task's record (format 3, at most 16 revoked and 16 refused per task), as it does a refusal. A record the store does not take keeps it for that run only, and the runtime says so. In memory, the runtime keeps a task's approvals, revocations, and refusals until the task has ended (or was forgotten) and no attempt of it still runs, then drops them (#233). `trust` sends `REVOKE` with a non-blocking send for at most 2 s and says the runtime is not answering if it cannot; the runtime answers `REVOKED` the same way, for at most 1 s.
 
+One permission of a task attempt in the runtime (`pharos_programs::grants`, `ask` and `resolve_as` in `user/programs/src/bin/agents.rs`). Each grant and approval is recorded before it is given. An `ASK` is refused at once when it is not askable, was refused or revoked before, the queue is full, or `trust` is unreachable. Approvals and revocations are kept for the task's later attempts:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart LR
+    start(("attempt<br/>starts"))
+    pending(["<b>pending</b>"])
+    held(["<b>held</b>"])
+
+    subgraph ends["Final states"]
+        direction TB
+        refused(["<b>refused</b>"])
+        revoked(["<b>revoked</b>"])
+        expired(["<b>expired</b>"])
+        gone(["<b>attempt ended</b>"])
+    end
+
+    start -->|"policy gets"| held
+    start -->|ASK| pending
+    start -->|"ASK refused"| refused
+    pending -->|"yes n"| held
+    pending -->|"no · 60 s"| refused
+    held -->|revoke| revoked
+    held -->|deadline| expired
+    held -->|"attempt ends"| gone
+
+    classDef active fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef retry fill:#b45309,color:#fff,stroke:#7c3a06,stroke-width:1px
+    classDef ok fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef bad fill:#b91c1c,color:#fff,stroke:#7f1414,stroke-width:1px
+    classDef ended fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+    classDef start fill:#24292f,color:#fff,stroke:#24292f
+    class held active
+    class pending retry
+    class refused,revoked bad
+    class expired,gone ended
+    class start start
+    linkStyle default stroke-width:1.5px
+```
+
 ### Kernel: revoking mapped memory (#104)
 
 - *Implemented (#104):* `process::revoke`, which the `revoke` call uses; `shared_memory` and `device_caps` test it.
@@ -47,6 +103,56 @@ What M3.4 builds on:
 - **A revoked mapping becomes private zeroed memory, not a hole.** Its pages are replaced by fresh zeroed frames, already counted against the mapper's page limit, so the mapper reads zeros and its writes go nowhere. Reason: the side that shares a buffer is often the untrusted one. An agent shares its buffer with the runtime, so with plain unmapping it could revoke the buffer while the runtime copies from it and crash the runtime, and with it every agent. If no frames are free, the pages are unmapped instead, and the next access faults; for a process outside the trusted class that is so once only the trusted reserve is left (#203, D-022 amended): the reserve keeps the trusted console's emergency stop working, which outweighs a revoked mapping faulting. The sweep keeps one entry per mapping, not per page, on the kernel heap (#203). It still replaces every page in one pass with interrupts off, so revoking a large mapping stalls the system while the pages are zeroed (a limit in the threat model).
 - **Frames are freed** when the last mapping and capability are gone, as now; the original frames are never reachable again through a revoked capability.
 - **Device registers and DMA buffers** are revoked the same way, so `init` can take a device from a driver without stopping it (the zeroed pages reach no device).
+
+Kernel capabilities on the runtime's endpoint, each derived from the one before it, and what revoking one reaches (`cap::Capability::derive_badged`, `process::revoke`, `mint` in `agents.rs`). Memory or device mappings made through a revoked capability become zeroed pages:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    ep["<b>init's endpoint</b><br/>SEND · RECEIVE · GRANT"]
+    svc["<b>runtime's SERVICE</b><br/>RECEIVE · SEND · GRANT"]
+    trust["<b>trust</b><br/>SEND · badge TRUST"]
+    agent["<b>agent</b><br/>SEND · badge slot + 1"]
+    minted["<b>minted</b><br/>SEND · GRANT · guest"]
+    bridge["<b>bridge</b><br/>SEND · same badge"]
+    revoke["<b>revoke(minted)</b><br/>every descendant"]
+    dead["<b>REVOKED</b><br/>bridge's next send"]
+
+    ep -->|"spawn grant"| svc
+    svc -->|"send CHANNEL"| trust
+    svc -->|"spawn_with"| agent
+    svc -->|derive| minted
+    minted -->|"BIND reply"| bridge
+    minted -->|"attempt ends"| revoke
+    revoke --> dead
+
+    classDef kernel fill:#4a148c,color:#fff,stroke:#38006b,stroke-width:1px
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b53d00,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#4f4f4f,stroke-width:1px
+    class ep,svc,minted,bridge service
+    class trust trust
+    class agent untrusted
+    class revoke,dead kernel
+    linkStyle default stroke-width:1.5px
+```
 
 ### Approval on the trusted path (#106)
 

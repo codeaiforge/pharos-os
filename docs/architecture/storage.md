@@ -215,11 +215,126 @@ All integers are little-endian. Blocks are 4 KiB (8 virtio-blk sectors).
 
 (The approved design had a third flush between data and index. Implementing it showed it adds nothing: a superblock is valid only if its index's CRC verifies, and the flush before the superblock makes data and index durable together. The crash tests include a write cache that reorders: every pending write landing except the first.)
 
+One `write`, from the client's request through the commit to the reply (`answer` and `serve` in `user/programs/src/bin/store.rs`, `Store::write_with` and `finish` in `crates/pharos-store`). A failed check answers `NO_ACCESS`, `READ_ONLY`, `IO_ERROR` (broken device), `NO_SPACE`, or `NO_BUFFER` before anything is written; a device error during the commit answers `IO_ERROR` and stops writes until the service restarts. `append`, `append_buffer`, and `delete` commit the same way:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(219,234,254) Services
+        participant C as Client
+        participant S as store
+    end
+    box rgb(243,244,246) External
+        participant D as Disk
+    end
+
+    C->>S: ATTACH(Memory cap)
+    Note over S: mem_map_cap · delete cap
+    C->>S: call write(path)
+    Note over S: namespace · read-only · reserve
+    opt a check fails
+        S-->>C: NO_SPACE / READ_ONLY / …
+    end
+    S->>D: data → free blocks
+    S->>D: index → free blocks
+    S->>D: flush
+    S->>D: superblock, generation + 1
+    S->>D: flush
+    S-->>C: OK
+```
+
 - **Free blocks** are those referenced by neither of the two valid generations, so the newest commit can always fall back to the previous one. The service builds a bitmap of them at mount.
 - **Mount:** read both slots; take the valid one with the higher generation, or the other if it is not valid; if neither is valid, the store is refused. Then check every extent is in range and no two objects share a block.
 - **Reads** check each object's CRC-32 (files: the whole content when read from start to end; streams: each record's CRC and chain value).
 - **A crash at any point** leaves either the old generation (step 1, or a torn step-2 write that fails its CRC) or the new one (step 2 complete). Nothing else is reachable.
 - **Full store:** a write that does not fit is refused (`NO_SPACE`) before anything is written. The last eighth of the blocks and of the object table is kept for the audit trail (D-046, #212): a write or append from any other namespace that would leave less than that free is refused the same way (`pharos_store::Store::leaves_reserve`, checked by the service), so no client can starve it. A device error fails the operation and the service stops accepting writes until restarted (reads continue).
+
+How the store comes back after a crash: `Store::mount` picks the generation, and the service starts only on a valid one:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    crash["<b>crash</b><br/>during a commit"]
+
+    subgraph mnt["Store::mount&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;"]
+        direction TB
+        read["<b>read_slot</b><br/>slots 0 and 1"]
+        check{{"<b>valid slots?</b>"}}
+        higher["<b>both valid</b><br/>higher generation"]
+        only["<b>one valid</b><br/>torn slot: bad CRC"]
+        refused["<b>neither valid</b><br/>store exits 1"]
+        free["<b>free-block map</b><br/>neither generation"]
+        read --> check
+        check --> higher
+        check --> only
+        check --> refused
+        higher --> free
+        only --> free
+    end
+
+    serve["<b>serve</b><br/>after ready"]
+
+    crash -->|"next boot"| mnt
+    mnt -->|"send ready"| serve
+
+    classDef kernel fill:#4a148c,color:#fff,stroke:#38006b,stroke-width:1px
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b53d00,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#4f4f4f,stroke-width:1px
+    class read,check,higher,only,refused,free,serve service
+    class crash external
+    linkStyle default stroke-width:1.5px
+```
 
 ### The storage service
 

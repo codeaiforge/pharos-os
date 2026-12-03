@@ -88,4 +88,121 @@ Each document should contain:
 6. **Alternatives** — options considered and why they were not chosen.
 7. **Open questions.**
 
-Keep documents in sync with the code: update them in the same change that alters the design, and update the diagrams in [overview.md](overview.md) when a change alters what they show. Draw diagrams in Mermaid, using the colour classes defined there, so they diff as text and render on GitHub.
+Keep documents in sync with the code: update them in the same change that alters the design, and update the diagrams in [overview.md](overview.md) when a change alters what they show. Draw diagrams as the next section says.
+
+## Diagrams
+
+Diagrams are Mermaid, so they diff as text and render on GitHub. Every diagram in these documents follows this convention; this section holds its one canonical copy.
+
+**Headers.** Paste the header for the diagram's type at the top of its block, unchanged.
+
+Flowcharts:
+
+```text
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+```
+
+Sequence diagrams (followed by `sequenceDiagram` and `autonumber`):
+
+```text
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+```
+
+**Roles and colours.** Every node gets one class. Copy these lines verbatim, keeping only the ones a diagram uses, and end every flowchart with `linkStyle default stroke-width:1.5px`:
+
+```text
+classDef kernel fill:#4a148c,color:#fff,stroke:#2e0b5a,stroke-width:1px
+classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
+classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+```
+
+| Class | Colour | Means |
+| --- | --- | --- |
+| `kernel` | purple | privileged: memory, scheduling, interrupts, IPC, capabilities |
+| `service` | blue | unprivileged system services: `init`, the store, `audit`, the gateway, the vault, the broker, `knowledge`, inference, TLS, the network, drivers, the agent runtime |
+| `trust` | green | `trust`, the trusted console, and people's decisions on it |
+| `untrusted` | orange | agents, model output, `rogue`, a foreign guest |
+| `external` | grey | devices, remote servers, the host and its tools, QEMU, firmware |
+
+In a sequence diagram, group participants by role with `box`: untrusted `rgb(255,237,213)`, services `rgb(219,234,254)`, trust `rgb(220,252,231)`, kernel `rgb(237,233,254)`, external `rgb(243,244,246)`. Use `participant` for people too (an `actor`'s name does not show on these colours).
+
+**Labels.**
+
+- A node reads `<b>name</b><br/>one short line`, at most 3 short lines, no long comma lists.
+- An edge or message carries the real operation (`ASK`, `MESSAGE_ACK`, `STOP`) plus at most one key argument: about 4 words or 30 characters, joined with ` · `. No sentences, no parenthetical lists, no "else" in a label.
+- Detail goes in one short `Note over X:` in a sequence diagram, or in the caption under the diagram. A check the receiver makes is a Note, not a self-call.
+
+**Which type.**
+
+- `flowchart LR` or `TB` for structure. `curve: step` draws right-angle lines. In an LR flowchart an edge label is at most 14 characters (one or two words), since every label widens its column; node text is at most about 22 characters a line. A chain longer than 4 steps goes TB, or in TB groups, not LR. Group related nodes in `subgraph`s; draw one edge to a group instead of repeating one label on many edges; avoid crossing edges by reordering nodes or switching LR and TB. A decision is a hexagon (`check{{"valid slots?"}}`), never a rhombus (`{...}`), which Mermaid draws several times larger than its text.
+- `sequenceDiagram` for a request flow: `alt`, `opt`, or `loop` for refusals, retries, and pauses.
+- A lifecycle is a `flowchart LR`, not `stateDiagram-v2`, which draws curved, crossing transitions and ignores the header's `curve`. States are stadium nodes (`(["<b>running</b>"])`), the final states sit in one `subgraph`, and the start is a small circle. Lifecycles use outcome colours instead of roles ([agents.md](agents.md#lifecycle-98) is the example):
+
+  ```text
+  classDef active fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+  classDef retry fill:#b45309,color:#fff,stroke:#7c3a06,stroke-width:1px
+  classDef ok fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+  classDef bad fill:#b91c1c,color:#fff,stroke:#7f1414,stroke-width:1px
+  classDef ended fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+  classDef start fill:#24292f,color:#fff,stroke:#24292f
+  ```
+
+**Planned parts.** A dashed edge `-.->` whose label says "planned", and the word planned in the node's label. A solid edge is implemented. An edge ending in a cross (`--x`) is a path that is blocked.
+
+**Width.** A flowchart's rendered width is at most 940 px, since GitHub scales a diagram down to its content column (about 945 px) and a wider one shows its text at half size or less. Measure it by rendering the block to SVG with `mmdc` and reading the width from the SVG's `viewBox` (its third number); a wider diagram is split, turned TB, or given shorter labels, with the detail moved to the caption.
+
+**Size.** At most about 12 nodes in a flowchart, and 6 participants and 12 messages in a sequence diagram. Split a diagram that cannot meet this in one picture; drop one that adds nothing over the prose.
+
+**Checked against the code.** Each node, edge, operation, and order is checked against the source it names (`kernel/src`, `crates/`, `user/programs/src`), not only the prose.
+
+**Visual review.** Before a change is reviewed, render every block it touches to PNG at its natural size doubled (`mmdc -i X.mmd -o X.png -b white -s 2`, the Mermaid CLI), which shows what GitHub shows, and look at each one. Fix and render again until every flowchart is within 940 px, no label touches or is crossed by a line (a subgraph's title included), no label wraps beyond 2 lines, no edges cross, and the spacing is even.

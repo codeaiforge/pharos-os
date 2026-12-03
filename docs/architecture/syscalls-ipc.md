@@ -120,6 +120,69 @@ Implemented in `ipc` (endpoint queues, host-tested) and `syscall` (#41). A block
 - **`call` (M2.10, #63):** send a request with a send-only capability on a reply endpoint attached, then wait for the first event on that endpoint. The caller is a receiver there before the request is delivered, so an immediate reply is never lost. An event on the reply endpoint before any server took the request ends the call with that event and withdraws the request (#204: it stayed queued until then). The reply endpoint must be idle (`IN_USE` otherwise). The reply capability is one-shot: the kernel revokes it when the call returns, so the server cannot keep it and answer a later call meant for another server (M2.10 review F1; later sends through it fail with `REVOKED`).
 - **Non-blocking `send` (M2.10, #63):** bit 0 of the sixth argument; with no receiver waiting, nothing is queued and the call returns `WOULD_BLOCK`. Services reply this way.
 
+A capability passed with `send`, then a `call` and its reply, through the kernel (`do_send`, `do_call`, and `deliver` in `kernel/src/syscall.rs`, `ipc::call_now`). Passing needs `GRANT`; the child's rights are narrowed to the mask, and a badge already set is kept. The kernel revokes the one-shot reply capability when the call returns:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(219,234,254) Services
+        participant C as Client
+    end
+    box rgb(237,233,254) Kernel
+        participant K as Kernel
+    end
+    box rgb(219,234,254) Services
+        participant S as Server
+    end
+
+    S->>K: receive(endpoint)
+    C->>K: send(endpoint, cap)
+    Note over K: GRANT · derive_badged
+    K-->>S: new handle · badge
+    S->>K: receive(endpoint)
+    C->>K: call(endpoint, reply)
+    Note over K: rights · reply idle · one-shot cap
+    K-->>S: request · badge · reply cap
+    S->>K: send(reply cap)
+    Note over K: revoke the one-shot
+    K-->>C: reply
+    S->>K: delete(reply cap)
+    Note over C,S: not taken before the timeout: withdrawn, TIMED_OUT
+```
+
 ### System calls in M2.7
 
 The entry stub is `arch::x86_64::syscall`; the handler is `syscall::handle`; per-process state (the capability table) is `process::Process`. Process address spaces refuse to map the last user page (`paging::LAST_USER_PAGE`).

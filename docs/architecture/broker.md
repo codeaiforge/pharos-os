@@ -65,14 +65,44 @@ What exists at M6.8 (checked at `2b64ebb`):
 ### Overview
 
 ```mermaid
-flowchart LR
-    agent["agent"] -- "INFER (model n)" --> runtime["runtime"]:::service
-    runtime -- "inference v1" --> broker["broker (new)"]:::service
-    broker -- "local: inference v1" --> infer["inference service"]:::service
-    broker -- "remote: client 3" --> gateway["gateway"]:::service
-    gateway -- "secret" --- vault["vault"]:::service
-    gateway -- "HTTPS" --> provider["provider or GPU host"]
-    classDef service fill:#eef,stroke:#447
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    agent["<b>agent</b>"]
+    runtime["<b>agent runtime</b><br/>grants · budgets"]
+    broker["<b>broker</b><br/>redacts remote prompts"]
+    infer["<b>infer</b><br/>local models"]
+    gateway["<b>gateway · vault</b><br/>compiled routes"]
+    provider["<b>provider</b><br/>or GPU host"]
+
+    agent -->|"INFER"| runtime
+    runtime -->|"client 1"| broker
+    broker -->|"local · 4"| infer
+    broker -->|"remote · 3"| gateway
+    gateway -->|"HTTPS"| provider
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+
+    class runtime,broker,infer,gateway service
+    class agent untrusted
+    class provider external
+    linkStyle default stroke-width:1.5px
 ```
 
 - **The broker** is an unprivileged daemon. It holds: the console, `init`'s report endpoint, `RECEIVE` on a new endpoint `Broker`, `SEND` on the inference service (its only client there), and `SEND` on the gateway as client 3. No store, no key, no audit client, no capability of any agent.

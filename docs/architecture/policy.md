@@ -27,6 +27,130 @@ What exists at M6.4 (checked at `62f52cd`):
 4. On the yes, the runtime stores the bundle at `agents/policy`, records it, and uses it from each agent's next attempt.
 5. At its start the runtime reads `agents/policy`, checks it the same way, and falls back to the compiled table, recorded, if it fails.
 
+Offering a policy load: the runtime's checks and its ask (`offer_policy` in `bin/agents.rs`):
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(220,252,231) Trusted path
+        participant P as Person
+        participant T as trust
+    end
+    box rgb(219,234,254) Services
+        participant R as agents runtime
+        participant St as store
+        participant A as audit
+    end
+
+    P->>T: policy
+    T->>R: POLICY
+    R->>St: READ incoming/policy
+    Note over R: signature · version · ceilings · diff
+    alt a check fails
+        R->>A: EVENT policy refused
+        R->>T: POLICY line
+    else passes
+        R->>A: EVENT ask offered
+        R->>T: ASK kind Policy
+        T->>P: diff, paged
+    end
+```
+
+Applying it on a yes whose digest matches the runtime's copy (`resolve_policy`):
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(220,252,231) Trusted path
+        participant P as Person
+        participant T as trust
+    end
+    box rgb(219,234,254) Services
+        participant R as agents runtime
+        participant St as store
+        participant A as audit
+    end
+
+    P->>T: yes n hex
+    T->>R: ANSWER + digest
+    alt digest matches
+        R->>A: INTENT policy applied
+        R->>St: WRITE agents/policy
+        R->>A: OUTCOME
+    else no · no answer · mismatch
+        R->>A: EVENT policy refused
+    end
+    R->>T: RESOLVED
+    R->>T: POLICY line
+    Note over R: applies from each next attempt
+```
+
 The runtime does the checks because it holds the compiled tables, the ceilings; `init` does not know them. It is already the component that checks every manifest against them.
 
 ### The bundle
@@ -90,6 +214,59 @@ ask #4: load policy version 3 (sha256 1f0c9a2e), now version 2; 2 widen, 1 narro
 
 - On the yes, the runtime writes the bundle to `agents/policy` (one store commit), records `policy applied version <v> <8 hex>`, and replaces its `Limits` from the new entries.
 - **Running attempts keep their grants until they end** (open question 3). The new policy applies from each agent's next attempt. `stop <agent>` makes a narrowing immediate.
+
+How the runtime decides an agent's request or `ASK`: the grants are the attempt's manifest within its policy entry at its start; an `ASK` is askable if the entry's `ask_*` lists it and it was not refused or revoked for the task; a refusal is recorded once a kind an attempt; a person's yes adds the grant for that task:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart LR
+    agent["<b>agent</b><br/>untrusted"]
+
+    subgraph rt["agents runtime"]
+        direction TB
+        check["<b>granted?</b><br/>the attempt's grants"]
+        askable["<b>askable?</b><br/>ask_* lists"]
+    end
+
+    subgraph decided["Decision"]
+        direction TB
+        allow["<b>allowed</b><br/>INTENT · OUTCOME"]
+        deny["<b>refused</b><br/>recorded"]
+        approve["<b>trust</b><br/>APPROVE"]
+    end
+
+    agent -->|request| check
+    agent -->|ASK| askable
+    check -->|granted| allow
+    check -->|no grant| deny
+    askable -->|not askable| deny
+    askable -->|askable| approve
+
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35300,stroke-width:1px
+    class check,askable,allow,deny service
+    class approve trust
+    class agent untrusted
+    linkStyle default stroke-width:1.5px
+```
+
 - If the store write fails, nothing changes and `trust` says so.
 
 ### At the runtime's start

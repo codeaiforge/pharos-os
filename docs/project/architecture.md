@@ -34,38 +34,57 @@ Cargo workspace (stable Rust, edition 2024)
 Implemented as drawn, on one CPU in a QEMU microVM. How the parts interact, process by process, is in [how Pharos works](../architecture/overview.md).
 
 ```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
 flowchart TB
-    classDef kernel fill:#1e3a5f,stroke:#0f1f33,color:#ffffff
-    classDef trusted fill:#d8f0dc,stroke:#2e7d32,color:#10301a
-    classDef service fill:#eceff1,stroke:#607d8b,color:#1c262b
-    classDef untrusted fill:#ffe5cc,stroke:#e65100,color:#4a1d00
-    classDef outside fill:#ffffff,stroke:#9e9e9e,color:#424242,stroke-dasharray:4 3
-
-    subgraph ring3["User space: ring 3, one address space per process"]
+    subgraph ring3["User space · ring 3 · one address space per process"]
         direction TB
-        agents["<b>Agents</b><br/>untrusted; one process<br/>per task attempt,<br/>one capability each"]:::untrusted
-        runtime["<b>Agent runtime and policy</b><br/>lifecycle, permission grants,<br/>budgets, audit before acting"]:::trusted
-        infer["<b>Inference service</b><br/>unprivileged; own no_std<br/>engine, CPU only,<br/>bounded memory"]:::service
-        services["<b>System services</b><br/>init, store, audit, trust,<br/>knowledge, network,<br/>virtio drivers"]:::trusted
+        agents["<b>agents</b><br/>one process per attempt"]
+        trust["<b>trust</b><br/>stop · revoke · approve"]
+        runtime["<b>agent runtime</b><br/>grants · budgets · audit"]
+        infer["<b>inference</b><br/>CPU only · bounded memory"]
+        services["<b>system services</b><br/>init · store · audit · net"]
         agents -->|"requests only"| runtime
-        runtime -->|"prompts in,<br/>tokens out as data"| infer
-        runtime --> services
-        infer -->|"model files, read-only"| services
+        trust -->|"STOP"| runtime
+        runtime -->|"prompts · tokens"| infer
+        runtime -->|"records · tasks"| services
     end
-
-    subgraph ring0["Kernel: ring 0"]
-        kernel["<b>Kernel</b><br/>privileged, minimal: memory,<br/>scheduling, interrupts,<br/>isolation, IPC, capabilities"]:::kernel
+    subgraph ring0["Kernel · ring 0"]
+        kernel["<b>kernel</b><br/>memory · IPC · capabilities"]
     end
+    boot["<b>Limine</b><br/>UEFI or BIOS firmware"]
+    host["<b>host tooling</b><br/>pharos CLI · cargo xtask"]
 
-    boot["<b>Boot</b><br/>UEFI or BIOS firmware, Limine"]:::outside
-    host["<b>Host tooling</b><br/>outside the OS: pharos CLI,<br/>cargo xtask, QEMU harness"]:::outside
+    ring3 -->|"system calls"| ring0
+    ring0 -->|"loaded by"| boot
+    boot -->|"built · booted in QEMU by"| host
+    classDef kernel fill:#4a148c,color:#fff,stroke:#2e0b5a,stroke-width:1px
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
 
-    ring3 ==>|"system calls:<br/>the privilege boundary"| ring0
-    kernel ---|"loaded by"| boot
-    boot ---|"built, booted, and<br/>inspected in QEMU by"| host
-
-    style ring3 fill:transparent,stroke:#78909c,stroke-dasharray:6 4
-    style ring0 fill:transparent,stroke:#1e3a5f,stroke-width:2px
+    class kernel kernel
+    class runtime,infer,services service
+    class trust trust
+    class agents untrusted
+    class boot,host external
+    linkStyle default stroke-width:1.5px
 ```
 
 ### Boundaries
@@ -94,36 +113,99 @@ Everything in this section is **planned, not implemented**. Each part names its 
 ### The cell
 
 ```mermaid
-flowchart LR
-    classDef pharos fill:#d8f0dc,stroke:#2e7d32,color:#10301a
-    classDef planned fill:#ffffff,stroke:#2e7d32,color:#10301a,stroke-dasharray:4 3
-    classDef untrusted fill:#ffe5cc,stroke:#e65100,color:#4a1d00
-    classDef outside fill:#ffffff,stroke:#9e9e9e,color:#424242,stroke-dasharray:4 3
-
-    subgraph host["KVM host (trusted until M8.2)"]
-        direction LR
-        subgraph cell["Pharos microVM: the agent cell"]
-            direction TB
-            t1["<b>Tier 1</b><br/>native agents<br/>(implemented)"]:::untrusted
-            t2["<b>Tier 2</b><br/>WASM runtime as a service<br/>(M7.5)"]:::untrusted
-            rt["<b>Agent runtime</b><br/>grants, budgets, audit<br/>(implemented)"]:::pharos
-            broker["<b>Broker</b><br/>vault and egress M6.2, approval M6.4,<br/>identity M6.5, policy M6.6,<br/>models M6.9"]:::planned
-            trust["<b>Trusted console</b><br/>approvals, stop<br/>(implemented)"]:::pharos
-            ev["<b>Evidence</b><br/>signed audit (implemented),<br/>export M6.7"]:::pharos
-            t1 --> rt
-            t2 --> rt
-            rt --> broker
-            rt --- trust
-            rt --> ev
-        end
-        guest["<b>Tier 3</b><br/>Linux microVM: foreign agent,<br/>no credentials, no network device<br/>(M6.3)"]:::untrusted
-        guest -->|"bridge through the host<br/>(D-036)"| rt
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    guest["<b>Tier 3 guest</b><br/>Linux microVM"]
+    subgraph cell["The agent cell"]
+        direction TB
+        t1["<b>Tier 1 agents</b><br/>native no_std"]
+        t2["<b>Tier 2 agents</b><br/>WASM · planned"]
+        bridge["<b>bridge</b><br/>one guest slot"]
+        trust["<b>trust</b><br/>approvals · stop"]
+        rt["<b>agent runtime</b><br/>grants · budgets · audit"]
     end
-    svc["External services<br/>and remote models"]:::outside
-    broker -->|"TLS, allow-listed,<br/>credentials injected (M6.1, M6.2)"| svc
-    auditor["Auditor"]:::outside
-    ev -->|"signed evidence"| auditor
+
+    guest -->|"frames"| bridge
+    t1 -->|"SEND"| rt
+    t2 -.->|"planned"| rt
+    bridge -->|"BIND"| rt
+    trust -->|"STOP"| rt
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
+
+    class bridge,rt service
+    class trust trust
+    class t1,t2,guest untrusted
+    linkStyle default stroke-width:1.5px
 ```
+
+The way out of the cell, through the gateway:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    subgraph cell["The agent cell"]
+        direction TB
+        subgraph clients["Gateway clients"]
+            direction LR
+            rt["<b>agent runtime</b><br/>client 1"]
+            ev["<b>evidence</b><br/>client 2"]
+            broker["<b>broker</b><br/>client 3"]
+        end
+        trust["<b>trust</b><br/>approvals"]
+        gw["<b>gateway · vault</b><br/>secrets injected"]
+    end
+    svc["<b>external services</b><br/>remote models"]
+    collector["<b>collector</b><br/>another machine"]
+
+    clients -->|"REQUEST"| gw
+    trust -->|"APPROVED"| gw
+    gw -->|"HTTPS"| svc
+    gw -->|"batches"| collector
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+
+    class rt,ev,broker,gw service
+    class trust trust
+    class svc,collector external
+    linkStyle default stroke-width:1.5px
+```
+
+Drawn from the code on `main`: the solid parts exist (`bin/bridge`, `bin/gateway`, `bin/vault`, `bin/broker`, `bin/evidence`, `cargo xtask collector`, `tools/pharos-dashboard`); only the dashed part is planned. Colours follow [the diagram convention](../architecture/README.md#diagrams).
 
 ### The broker
 

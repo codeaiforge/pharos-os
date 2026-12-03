@@ -30,23 +30,42 @@ Facts about the platform (QEMU 8.2 on the development host):
 ### Overview
 
 ```mermaid
-flowchart LR
-    classDef kernel fill:#1e3a5f,stroke:#0f1f33,color:#ffffff
-    classDef service fill:#eceff1,stroke:#607d8b,color:#1c262b
-    classDef device fill:#fff8e1,stroke:#8d6e63,color:#3e2723
-    classDef mem fill:#d8f0dc,stroke:#2e7d32,color:#10301a
-    classDef bad fill:#ffebee,stroke:#c62828,color:#4a0d0d
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    driver["<b>net driver</b><br/>user space"]
+    dev[["<b>virtio-net</b><br/>iommu_platform=on"]]
+    iommu["<b>VT-d unit</b><br/>a domain per device"]
+    own[("<b>its DMA pages</b><br/>from dma_alloc")]
+    other[("<b>other memory</b><br/>kernel · processes")]
 
-    driver["net driver<br/>(user space)"]:::service
-    dev[["virtio-net<br/>iommu_platform=on"]]:::device
-    iommu["VT-d unit<br/>context entry for 00:03.0<br/>→ domain 3"]:::kernel
-    own[("the device's own<br/>DMA pages")]:::mem
-    other[("any other memory:<br/>kernel, other processes")]:::bad
-
-    driver -->|"descriptor: any address"| dev
+    driver -->|"descriptor"| dev
     dev -->|"DMA"| iommu
-    iommu -->|"mapped: IOVA = physical"| own
-    iommu -. "not mapped: blocked,<br/>fault recorded" .-> other
+    iommu -->|"mapped"| own
+    iommu --x|"blocked · fault"| other
+    classDef kernel fill:#4a148c,color:#fff,stroke:#2e0b5a,stroke-width:1px
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+
+    class iommu,other kernel
+    class driver,own service
+    class dev external
+    linkStyle default stroke-width:1.5px
 ```
 
 - **One domain per granted device.** Each `DeviceHandle` gets its own second-level page table. It maps exactly that device's DMA buffers, at I/O virtual address = physical address (identity), so drivers and descriptors do not change. Everything else is unmapped, so the device's access to it faults.

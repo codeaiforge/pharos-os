@@ -20,49 +20,71 @@ Colours are the same in every diagram:
 
 | Colour | Means |
 | --- | --- |
-| Dark blue | The kernel: the only privileged code |
-| Green | The trusted base reviewed in M5.4 ([review](../security/review-m5.4-trusted-base.md)) |
-| Grey | Services outside the trusted base: they hold only their manifest |
+| Purple | The kernel: the only privileged code |
+| Blue | Unprivileged system services, the agent runtime among them |
+| Green | `trust`, the trusted console, and the user's decisions on it |
 | Orange | Untrusted: agents and everything a model writes |
-| Dashed arrow | A process capability (spawn, `STOP`, `WAIT`), or a capability that only some service tables give, as its label says |
+| Grey | Outside Pharos: devices, firmware, remote servers, the host |
+| Dashed arrow | Planned, as its label says; every solid arrow is implemented |
+
+The convention, and how each diagram is checked against the code, is in [the architecture guide](README.md#diagrams). The trusted base reviewed in M5.4 ([review](../security/review-m5.4-trusted-base.md)) is drawn as its own zone in [section 7](#7-trust-zones).
 
 ## 1. Layers
 
 Each layer reaches the one below only through IPC endpoints it holds as capabilities, and all of user space reaches the kernel only through system calls.
 
 ```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
 flowchart TB
-    classDef kernel fill:#1e3a5f,stroke:#0f1f33,color:#ffffff
-    classDef trusted fill:#d8f0dc,stroke:#2e7d32,color:#10301a
-    classDef service fill:#eceff1,stroke:#607d8b,color:#1c262b
-    classDef untrusted fill:#ffe5cc,stroke:#e65100,color:#4a1d00
-    classDef outside fill:#ffffff,stroke:#9e9e9e,color:#424242,stroke-dasharray:4 3
-
-    subgraph ring3["User space: ring 3, one address space per process"]
+    subgraph ring3["User space · ring 3 · one address space per process"]
         direction TB
-        agents["<b>Agents</b><br/>untrusted; one process<br/>per task attempt,<br/>one capability each"]:::untrusted
-        runtime["<b>Agent runtime and policy</b><br/>lifecycle, permission grants,<br/>budgets, audit before acting"]:::trusted
-        infer["<b>Inference service</b><br/>unprivileged; own no_std<br/>engine, CPU only,<br/>bounded memory"]:::service
-        services["<b>System services</b><br/>init, store, audit, trust,<br/>knowledge, network,<br/>virtio drivers"]:::trusted
+        agents["<b>agents</b><br/>one process per attempt"]
+        trust["<b>trust</b><br/>stop · revoke · approve"]
+        runtime["<b>agent runtime</b><br/>grants · budgets · audit"]
+        infer["<b>inference</b><br/>CPU only · bounded memory"]
+        services["<b>system services</b><br/>init · store · audit · net"]
         agents -->|"requests only"| runtime
-        runtime -->|"prompts in,<br/>tokens out as data"| infer
-        runtime --> services
-        infer -->|"model files, read-only"| services
+        trust -->|"STOP"| runtime
+        runtime -->|"prompts · tokens"| infer
+        runtime -->|"records · tasks"| services
     end
-
-    subgraph ring0["Kernel: ring 0"]
-        kernel["<b>Kernel</b><br/>privileged, minimal: memory,<br/>scheduling, interrupts,<br/>isolation, IPC, capabilities"]:::kernel
+    subgraph ring0["Kernel · ring 0"]
+        kernel["<b>kernel</b><br/>memory · IPC · capabilities"]
     end
+    boot["<b>Limine</b><br/>UEFI or BIOS firmware"]
+    host["<b>host tooling</b><br/>pharos CLI · cargo xtask"]
 
-    boot["<b>Boot</b><br/>UEFI or BIOS firmware, Limine"]:::outside
-    host["<b>Host tooling</b><br/>outside the OS: pharos CLI,<br/>cargo xtask, QEMU harness"]:::outside
+    ring3 -->|"system calls"| ring0
+    ring0 -->|"loaded by"| boot
+    boot -->|"built · booted in QEMU by"| host
+    classDef kernel fill:#4a148c,color:#fff,stroke:#2e0b5a,stroke-width:1px
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
 
-    ring3 ==>|"system calls:<br/>the privilege boundary"| ring0
-    kernel ---|"loaded by"| boot
-    boot ---|"built, booted, and<br/>inspected in QEMU by"| host
-
-    style ring3 fill:transparent,stroke:#78909c,stroke-dasharray:6 4
-    style ring0 fill:transparent,stroke:#1e3a5f,stroke-width:2px
+    class kernel kernel
+    class runtime,infer,services service
+    class trust trust
+    class agents untrusted
+    class boot,host external
+    linkStyle default stroke-width:1.5px
 ```
 
 Every arrow inside user space is IPC through an endpoint capability.
@@ -73,60 +95,157 @@ Details: [architecture overview](../project/architecture.md), decision [D-004](.
 
 This is the boot table (`pharos_services::tables::BOOT`). Every arrow is a kernel capability: `SEND` on another process's endpoint (labelled with its badge or store namespace), a device, or a process capability. A process can reach nothing it holds no arrow to. The capability audit (D-027) checks every running service against this table.
 
-Not drawn, to keep the picture readable: every service except `virtio-blk` also holds the debug console and `SEND` on `init`'s report endpoint (ready, health, and events); `init` holds every boot capability and starts every process.
+Not drawn, to keep the picture readable: every service except `virtio-blk` also holds the debug console and `SEND` on `init`'s report endpoint (ready, health, and events); the runtime also holds the root filesystem and the `EvidenceHash` key; `init` holds every boot capability and starts every process; the table's `disk` entry, a hotplugged virtio-blk driver, starts only when a disk arrives.
 
 ```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
 flowchart TB
-    classDef kernel fill:#1e3a5f,stroke:#0f1f33,color:#ffffff
-    classDef trusted fill:#d8f0dc,stroke:#2e7d32,color:#10301a
-    classDef service fill:#eceff1,stroke:#607d8b,color:#1c262b
-    classDef untrusted fill:#ffe5cc,stroke:#e65100,color:#4a1d00
-    classDef device fill:#fff8e1,stroke:#8d6e63,color:#3e2723
-    classDef person fill:#ffffff,stroke:#2e7d32,color:#10301a
+    user(["<b>user</b><br/>at virtio-console 0"])
+    trust["<b>trust</b><br/>stop · approve"]
+    init["<b>init</b><br/>slots · updates"]
+    runtime["<b>agents</b><br/>agent runtime · 64 MiB"]
+    agent["<b>agent</b><br/>at most 4 running"]
 
-    user(["User"]):::person
-    console[["virtio-console"]]:::device
-    agent["<b>agent</b><br/>one per task attempt,<br/>at most 4 running"]:::untrusted
-    trust["<b>trust</b><br/>trusted console:<br/>stop, revoke, approve"]:::trusted
-    runtime["<b>agents</b><br/>agent runtime, 64 MiB"]:::trusted
-    init["<b>init</b><br/>service manager,<br/>boot slots, updates"]:::trusted
-    infer["<b>infer</b><br/>local inference, 1 GiB"]:::service
-    knowledge["<b>knowledge</b><br/>entries with provenance"]:::service
-    audit["<b>audit</b><br/>only writer of the trail"]:::trusted
-    net["<b>net</b><br/>Ethernet, ARP, IPv4,<br/>ICMP, UDP"]:::service
-    store["<b>store</b><br/>copy-on-write,<br/>SHA-256 chains"]:::trusted
-    vblk["<b>virtio-blk</b><br/>one-shot driver"]:::service
-    disk1[("disk 1: the store")]:::device
-    disk0[("disk 0")]:::device
-    nic[["virtio-net"]]:::device
+    user -->|"typed lines"| trust
+    trust -->|"report"| init
+    trust -->|"STOP · WAIT"| agent
+    trust -->|"STOP · WAIT"| runtime
+    runtime -->|"REGISTER"| trust
+    agent -->|"SEND"| runtime
+    runtime -->|"spawn"| agent
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
 
-    user <-->|"types and reads"| console
-    console --- trust
-    agent ==>|"SEND badged with its slot:<br/>its only capability"| runtime
-    trust -.->|"STOP, WAIT on the runtime<br/>and on every agent"| runtime
-    runtime -->|"badged as<br/>the runtime"| trust
-    runtime -.->|"spawn, STOP,<br/>WAIT, GRANT"| agent
-    trust -->|"report: services, system,<br/>update, apply, rollback"| init
-
-    runtime -->|"client 1"| infer
-    trust -->|"client 2"| knowledge
-    trust -->|"client 2"| audit
-    runtime -->|"client 3"| audit
-    init -->|"client 1"| audit
-    runtime -.->|"only if a policy entry<br/>needs it; none at boot"| net
-
-    infer -->|"ns models,<br/>read-only"| store
-    knowledge -->|"ns knowledge"| store
-    audit -->|"ns audit"| store
-    runtime -->|"ns agents"| store
-    init -->|"ns system:<br/>slot record"| store
-
-    store --- disk1
-    vblk --- disk0
-    net --- nic
+    class init,runtime service
+    class user,trust trust
+    class agent untrusted
+    linkStyle default stroke-width:1.5px
 ```
 
-`ns` is a store namespace: each client's badge names the one namespace it reaches, and whether it may write it. Green is the trusted base, grey a service outside it, orange untrusted.
+Each service's clients, by badge:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart LR
+    subgraph clients["Clients"]
+        direction TB
+        runtime["<b>agents</b><br/>agent runtime"]
+        init["<b>init</b><br/>service manager"]
+        trust["<b>trust</b><br/>trusted console"]
+    end
+    subgraph servers["Services"]
+        direction TB
+        net["<b>net</b><br/>smoltcp"]
+        infer["<b>infer</b><br/>local · 1 GiB"]
+        audit["<b>audit</b><br/>the trail's writer"]
+        knowledge["<b>knowledge</b><br/>provenance"]
+    end
+    nic[["<b>virtio-net</b>"]]
+
+    runtime -->|"tests only"| net
+    runtime -->|"client 1"| infer
+    runtime -->|"client 3"| audit
+    init -->|"client 1"| audit
+    trust -->|"client 2"| audit
+    trust -->|"client 2"| knowledge
+    net -->|"device"| nic
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+
+    class runtime,init,infer,audit,knowledge,net service
+    class trust trust
+    class nic external
+    linkStyle default stroke-width:1.5px
+```
+
+The store's clients, one namespace each, and the devices:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart LR
+    subgraph holders["Store clients · namespace"]
+        direction TB
+        infer["<b>infer</b>"]
+        knowledge["<b>knowledge</b>"]
+        audit["<b>audit</b>"]
+        runtime["<b>agents</b>"]
+        trust["<b>trust</b>"]
+        init["<b>init</b>"]
+    end
+    store["<b>store</b><br/>copy-on-write"]
+    disk1[("<b>disk 1</b><br/>the store")]
+    vblk["<b>virtio-blk</b><br/>one-shot driver"]
+    disk0[("<b>disk 0</b>")]
+
+    infer -->|"models · RO"| store
+    knowledge -->|"knowledge"| store
+    audit -->|"audit"| store
+    runtime -->|"agents"| store
+    trust -->|"identity"| store
+    init -->|"system"| store
+    store -->|"device"| disk1
+    vblk -->|"device"| disk0
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+
+    class infer,knowledge,audit,runtime,init,store,vblk service
+    class trust trust
+    class disk0,disk1 external
+    linkStyle default stroke-width:1.5px
+```
+
+An arrow into the store names the client's namespace: its badge names that one namespace, and whether it may write it. Blue is a service, green the trusted path, orange untrusted, grey a device.
 
 What the picture shows:
 
@@ -134,7 +253,7 @@ What the picture shows:
 - **`trust` can stop the runtime and every agent without the runtime's help.** `init` gives it `STOP` on the runtime, and the runtime registers each agent with `trust` before answering any of its requests (D-018).
 - **Only `audit` writes the audit trail** and only `knowledge` writes namespace `knowledge`; every other writer goes through them.
 - **`infer` reads models and nothing else.** It reaches no agent, no network, and no file but `models`, read-only.
-- **At boot the runtime's policy table is empty,** so no agent runs and the runtime gets no network, files, knowledge, or update capability. Test tables give it those to test them (dashed line).
+- **At boot the runtime's policy table is empty,** so no agent runs and the runtime gets no network, files, knowledge, or update capability. Test tables give it those to test them (the arrow to `net`).
 
 Details: [services](services.md), [agents](agents.md), [storage](storage.md), [networking](networking.md), [inference](inference.md), [knowledge](knowledge.md).
 
@@ -143,52 +262,89 @@ Details: [services](services.md), [agents](agents.md), [storage](storage.md), [n
 The kernel mounts the factory image and starts `init`. `init` then picks the root image the other services run from: a signed A/B slot, or the factory image. The storage service and `trust` always come from the factory image, so a bad slot can break neither the code that falls back nor the trusted path. Every fallback happens in place, without a reboot.
 
 ```mermaid
-flowchart TD
-    classDef kernel fill:#1e3a5f,stroke:#0f1f33,color:#ffffff
-    classDef trusted fill:#d8f0dc,stroke:#2e7d32,color:#10301a
-    classDef outside fill:#ffffff,stroke:#9e9e9e,color:#424242
-    classDef fail fill:#ffebee,stroke:#c62828,color:#4a0d0d
-    classDef ok fill:#e3f2fd,stroke:#1565c0,color:#0d2a4a
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    fw["<b>firmware</b><br/>OVMF or SeaBIOS"]
+    limine["<b>Limine</b><br/>kernel · modules"]
+    kinit["<b>kernel</b><br/>memory · interrupts"]
+    root{{"root image<br/>checks out?"}}
+    copy{{"recovery copy<br/>checks out?"}}
+    spawn["<b>kernel starts init</b><br/>table · boot mode"]
+    halt["<b>boot stops</b><br/>no root filesystem"]
 
-    fw["Firmware: UEFI (OVMF) or BIOS (SeaBIOS)"]:::outside
-    limine["Limine: loads the kernel and the modules<br/>root and recovery, passes the command line"]:::outside
-    kinit["Kernel: serial, memory map, page tables,<br/>interrupts, timer, scheduler"]:::kernel
-    root{"root image<br/>passes its checks?"}
-    copy{"recovery copy<br/>passes?"}
-    halt["Boot stops:<br/>no root filesystem"]:::fail
-    spawn["Kernel starts init with the table<br/>and the mode: normal, safe, or recovery"]:::kernel
-    storesvc["init starts the store from the factory image,<br/>reads the slot record, takes its one-shot mode"]:::trusted
-    isrec{"recovery mode?"}
-    pick{"a candidate slot?<br/>active good or trying,<br/>then the other one"}
-    attempt["Write the attempt to the record<br/>before using the slot"]:::trusted
-    verify{"Ed25519 signature,<br/>SHA-256, and version<br/>check out?"}
-    bad["Slot marked bad"]:::fail
-    mount["fs_mount: the kernel copies<br/>and checks the image"]:::kernel
-    start["Start the other services from the slot,<br/>trust from the factory image"]:::trusted
-    ready{"every service ready<br/>within 20 s?"}
-    stopsvc["Stop the slot's services,<br/>count the attempt"]:::fail
-    good["Slot becomes good and active"]:::ok
-    factory["Start the services from<br/>the factory image"]:::trusted
-    fready{"ready?"}
-    report["Report to the kernel:<br/>ready, failed, image, mode"]:::ok
-
-    fw --> limine --> kinit --> root
+    fw -->|"boots"| limine
+    limine -->|"entry"| kinit
+    kinit --> root
     root -->|"yes"| spawn
     root -->|"no"| copy
-    copy -->|"yes: recovery mode"| spawn
+    copy -->|"recovery"| spawn
     copy -->|"no"| halt
-    spawn --> storesvc --> isrec
-    isrec -->|"no"| pick
-    isrec -->|"yes: slots ignored"| factory
-    pick -->|"yes"| attempt --> verify
-    pick -->|"none left"| factory
-    verify -->|"no"| bad --> pick
-    verify -->|"yes"| mount --> start --> ready
-    ready -->|"yes"| good --> report
-    ready -->|"no"| stopsvc --> pick
-    factory --> fready
-    fready -->|"yes"| report
-    fready -->|"no, in normal mode:<br/>again in recovery mode"| factory
+    classDef kernel fill:#4a148c,color:#fff,stroke:#2e0b5a,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+
+    class kinit,root,copy,spawn,halt kernel
+    class fw,limine external
+    linkStyle default stroke-width:1.5px
+```
+
+Then `init` picks the image the other services run from:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    pick{{"a candidate slot,<br/>not recovery mode?"}}
+    verify{{"signature, hash,<br/>version good?"}}
+    start["<b>mount and start</b><br/>the slot's services"]
+    ready{{"all ready<br/>within 20 s?"}}
+    good["<b>slot good</b><br/>and active"]
+    factory["<b>factory image</b><br/>its services start"]
+    report["<b>report to the kernel</b><br/>ready · image · mode"]
+
+    pick -->|"yes · recorded"| verify
+    pick -->|"no"| factory
+    verify -->|"no · bad"| pick
+    verify -->|"yes"| start
+    start --> ready
+    ready -->|"no · counted"| pick
+    ready -->|"yes"| good
+    good --> report
+    factory -->|"ready"| report
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+
+    class pick,verify,start,ready,good,factory,report service
+    linkStyle default stroke-width:1.5px
 ```
 
 - **Safe mode** (Limine entry, or `trust`'s `safe` for the next boot) starts every service but the agent runtime; **recovery** is safe mode on the factory image with the slots ignored.
@@ -202,52 +358,188 @@ Details: [boot](boot.md), and [recovery and updates](boot.md#8-recovery-and-upda
 A task comes from a control client (the test kernels' tables list one; the boot table lists none). The runtime starts one agent process per attempt. Every consequential step is recorded in the audit trail **before** it is done, and refused with `NO_AUDIT` if it cannot be recorded.
 
 ```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
 sequenceDiagram
     autonumber
-    participant C as Control client
-    participant R as Agent runtime
-    participant T as trust
-    participant K as Kernel
-    participant A as Agent
-    participant I as infer
-    participant AU as audit
-    participant S as store
+    box rgb(219,234,254) Services
+        participant C as Control client
+        participant R as Agent runtime
+        participant AU as audit
+        participant S as store
+    end
+    box rgb(220,252,231) Trust
+        participant T as trust
+    end
+    box rgb(237,233,254) Kernel
+        participant K as Kernel
+    end
 
-    C->>R: SUBMIT agent name, input
+    C->>R: SUBMIT name · input
     R->>AU: INTENT submit
-    AU->>S: append, SHA-256 chained
     R->>S: task record
     R->>AU: OUTCOME submit
     R-->>C: task ID
+    R->>T: OWNER name?
+    R->>AU: start record · owner
+    alt owner refused
+        R->>S: task failed
+    else a current person
+        R->>K: spawn · one capability
+        R->>T: REGISTER · STOP · WAIT
+        R->>AU: GRANT · each permission
+    end
+    Note over R,T: answers the agent only once<br/>trust holds its STOP
+```
 
-    Note over R,A: one process per attempt
-    R->>K: spawn the agent's program,<br/>one capability, its page limit
-    R->>AU: the attempt's grants
-    R->>T: REGISTER slot, name, STOP and WAIT
-    Note over R: answers the agent only after<br/>trust holds its STOP
+Then the agent works through the runtime:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(255,237,213) Untrusted
+        participant A as Agent
+    end
+    box rgb(219,234,254) Services
+        participant R as Agent runtime
+        participant I as infer
+        participant AU as audit
+    end
 
     A->>R: TASK
-    R-->>A: input and last checkpoint,<br/>copied into its buffer
-
-    A->>R: INFER model n, prompt in its buffer
-    Note over R: model n granted? budget left?
-    R->>AU: INTENT inference
-    R->>I: prompt, copied into<br/>the runtime's own buffer
+    R-->>A: input · last checkpoint
+    A->>R: INFER model n
+    Note over R: grant · budget · copy the prompt
+    R->>AU: INTENT infer · prompt HMAC
+    R->>I: GENERATE
     loop until done
         A->>R: NEXT
         R->>I: NEXT
         I-->>R: tokens
-        R-->>A: tokens, as data only
+        R-->>A: tokens, as data
     end
-    R->>AU: OUTCOME inference
+    R->>AU: OUTCOME · output HMAC
+```
+
+Then it checkpoints and completes:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(255,237,213) Untrusted
+        participant A as Agent
+    end
+    box rgb(219,234,254) Services
+        participant R as Agent runtime
+        participant S as store
+    end
+    box rgb(237,233,254) Kernel
+        participant K as Kernel
+    end
 
     A->>R: CHECKPOINT
     R->>S: commit
-    R-->>A: OK once committed
-
+    R-->>A: OK, once committed
     A->>R: COMPLETE result
-    R->>S: task done, with its result
-    R->>K: process_stop the agent
+    R->>S: task done · result
+    R->>K: process_stop
 ```
 
 - **A crash or a hang** (no request for `progress_ms`) ends the attempt; the runtime starts a new one with the last checkpoint, up to the entry's attempts, then fails the task.
@@ -258,43 +550,131 @@ Details: [agents](agents.md#lifecycle-98), [the runtime's interface](agents.md#t
 
 ## 5. A sensitive tool call
 
-`send` is the one sensitive tool: each call needs the user's yes on the trusted console. The runtime never waits; the agent polls with the same call. `trust` writes the prompt from structured fields, so no agent or model text reaches the user's screen.
+`send` is the one sensitive tool: each call needs the user's yes on the trusted console. The runtime never waits; the agent polls with the same call. `trust` writes the prompt's own lines from structured fields, and shows the call's bytes escaped and paged, then their SHA-256 prefix, which the yes must name ([approval](approval.md)).
 
 ```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
 sequenceDiagram
     autonumber
-    actor U as User
-    participant T as trust
-    participant R as Agent runtime
-    participant A as Agent
-    participant AU as audit
-    participant N as net
-
-    A->>R: TOOL send, the call's text in its buffer
-    Note over R: copy the call out, parse the strict JSON subset,<br/>validate it against the schema, then check:<br/>tool listed? net grant for the destination? budgets?
-    alt malformed, not listed, no grant, or over budget
-        R-->>A: BAD_REQUEST, NO_ACCESS, or OVER_LIMIT
-    else checks pass
-        R->>T: CONFIRM request n, agent, task,<br/>destination, byte count
-        R-->>A: PENDING
-        T->>U: confirm #n: worker task 12 wants to send<br/>37 bytes to 10.0.2.2:47000? (yes n / no n)
-        U->>T: yes n
-        T->>AU: the user's answer
-        T->>R: ANSWER, non-blocking send
-        A->>R: TOOL send, the same call again
-        R->>AU: INTENT tool send, never the payload
-        alt the trail cannot record it
-            R-->>A: NO_AUDIT, nothing sent
-        else recorded
-            R->>N: one UDP datagram
-            R->>AU: OUTCOME
-            R-->>A: OK
-        end
+    box rgb(255,237,213) Untrusted
+        participant A as Agent
     end
-    Note over U,R: no, no answer in 60 s, a full queue, or trust<br/>unreachable mean REFUSED. Revoking the destination<br/>while it waits means NO_ACCESS. A yes runs that<br/>one call once.
+    box rgb(219,234,254) Services
+        participant R as Agent runtime
+        participant AU as audit
+    end
+    box rgb(220,252,231) Trust
+        participant T as trust
+        participant U as User
+    end
+
+    A->>R: TOOL send
+    Note over R: parse · schema · tool · grant · budget
+    alt refused
+        R-->>A: BAD_REQUEST / NO_ACCESS
+    else checks pass
+        R->>AU: APPROVE ask n
+        R->>T: BUFFER · ASK n
+        R-->>A: PENDING
+        T->>U: bytes paged · SHA-256 prefix
+        U->>T: yes n · 8 hex digits
+        T->>R: ANSWER n · digest
+        R->>T: RESOLVED
+    end
 ```
 
-The network leg exists only in test tables today: the boot table gives the runtime no network capability (section 2).
+The agent then repeats the call:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(255,237,213) Untrusted
+        participant A as Agent
+    end
+    box rgb(219,234,254) Services
+        participant R as Agent runtime
+        participant AU as audit
+        participant N as net
+    end
+
+    A->>R: TOOL send, again
+    Note over R: answered yes · same bytes
+    R->>AU: INTENT tool send
+    alt not recorded
+        R-->>A: NO_AUDIT
+    else recorded
+        R->>N: one UDP datagram
+        R->>AU: OUTCOME
+        R-->>A: OK
+    end
+```
+
+The network leg exists only in test tables today: the boot table gives the runtime no network capability (section 2). A no, no answer in 60 s, or `trust` unreachable means `REFUSED`; a full queue `BUSY`; revoking the destination while the call waits, `NO_ACCESS`. `trust` records each person's `APPROVE`, and a yes runs that one call once.
 
 Details: [tools](tools.md), [approval on the trusted path](capabilities.md#approval-on-the-trusted-path-106).
 
@@ -303,43 +683,84 @@ Details: [tools](tools.md), [approval on the trusted path](capabilities.md#appro
 Pharos has two kinds of authority. **Kernel capabilities** are held by processes and checked by the kernel on every system call. **Permissions** are grants the runtime keeps for each task attempt and checks on every request; an agent never holds them as capabilities.
 
 ```mermaid
-flowchart LR
-    classDef kernel fill:#1e3a5f,stroke:#0f1f33,color:#ffffff
-    classDef trusted fill:#d8f0dc,stroke:#2e7d32,color:#10301a
-    classDef service fill:#eceff1,stroke:#607d8b,color:#1c262b
-    classDef untrusted fill:#ffe5cc,stroke:#e65100,color:#4a1d00
-    classDef person fill:#ffffff,stroke:#2e7d32,color:#10301a
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    k["<b>kernel</b><br/>checks every call"]
+    i["<b>init</b><br/>every boot capability"]
+    s["<b>each service</b><br/>exactly its manifest"]
+    rt["<b>agent runtime</b><br/>GRANT on its endpoint"]
+    ag["<b>agent</b><br/>one badged SEND"]
 
-    subgraph caps["Kernel capabilities: held by processes, checked by the kernel"]
-        direction TB
-        k["Kernel"]:::kernel
-        i["<b>init</b><br/>every boot capability,<br/>MOUNT on the root"]:::trusted
-        s["<b>Each service</b><br/>exactly its manifest,<br/>checked by the capability audit"]:::service
-        rt["<b>Agent runtime</b><br/>its manifest, and GRANT<br/>on its own endpoint"]:::trusted
-        ag["<b>Agent</b><br/>one badged SEND<br/>on the runtime"]:::untrusted
-        k -->|"at boot"| i
-        i -->|"spawn: rights only narrow,<br/>a badge is set once"| s
-        i -->|"spawn"| rt
-        rt -->|"spawn"| ag
+    k -->|"at boot"| i
+    i -->|"spawn"| s
+    i -->|"spawn"| rt
+    rt -->|"spawn"| ag
+    classDef kernel fill:#4a148c,color:#fff,stroke:#2e0b5a,stroke-width:1px
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
+
+    class k kernel
+    class i,s,rt service
+    class ag untrusted
+    linkStyle default stroke-width:1.5px
+```
+
+Permissions, kept by the runtime per task attempt:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    subgraph sources["Where a permission comes from"]
+        entry["<b>policy entry</b><br/>the ceiling"]
+        man["<b>agent manifest</b><br/>less, never more"]
+        approve(["<b>user's yes</b><br/>on trust"])
+        deleg["<b>delegation</b><br/>up to 4, from a supervisor"]
     end
+    grants["<b>the attempt's grants</b><br/>model · data · net · file"]
+    ag["<b>agent</b><br/>one badged SEND"]
 
-    subgraph perms["Permissions: kept by the runtime, per task attempt"]
-        direction TB
-        entry["<b>Policy entry</b><br/>what the agent gets,<br/>and what it may ask for"]:::trusted
-        man["<b>Agent manifest</b><br/>may ask for less,<br/>never more"]:::untrusted
-        approve(["<b>User's yes on trust</b><br/>to an ASK for an<br/>askable permission"]):::person
-        deleg["<b>Delegation</b><br/>up to 4 of a<br/>supervisor's permissions"]:::trusted
-        grants["<b>The attempt's grants</b><br/>model, data, net, file,<br/>channel, knowledge,<br/>update propose"]:::trusted
-        entry --> grants
-        man -->|"narrows"| grants
-        approve --> grants
-        deleg --> grants
-    end
+    sources -->|"make up"| grants
+    ag -->|"every request checked"| grants
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
 
-    ag ==>|"every request is<br/>checked against"| grants
-
-    style caps fill:transparent,stroke:#1e3a5f,stroke-dasharray:6 4
-    style perms fill:transparent,stroke:#2e7d32,stroke-dasharray:6 4
+    class entry,deleg,grants service
+    class approve trust
+    class man,ag untrusted
+    linkStyle default stroke-width:1.5px
 ```
 
 Authority is taken away in five ways, none of which needs the agent's help:
@@ -363,50 +784,59 @@ Details: [capabilities](capabilities.md), [coordination](coordination.md#delegat
 Who must be correct for the system's guarantees to hold, and what is checked where untrusted data crosses into trusted code.
 
 ```mermaid
-flowchart LR
-    classDef kernel fill:#1e3a5f,stroke:#0f1f33,color:#ffffff
-    classDef trusted fill:#d8f0dc,stroke:#2e7d32,color:#10301a
-    classDef service fill:#eceff1,stroke:#607d8b,color:#1c262b
-    classDef untrusted fill:#ffe5cc,stroke:#e65100,color:#4a1d00
-
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
     subgraph U["Untrusted"]
-        direction TB
-        u1["Agents"]:::untrusted
-        u2["Model output"]:::untrusted
-        u4["Granted file contents"]:::untrusted
-        u3["Model files"]:::untrusted
-        u5["Network peers"]:::untrusted
-        u6["Slot and incoming images,<br/>until verified"]:::untrusted
+        ua["<b>agents</b><br/>output · files"]
+        um["<b>model files</b>"]
+        un["<b>network peers</b>"]
+        ui["<b>slot images</b><br/>until verified"]
+    end
+    subgraph C["Contained"]
+        c1["<b>infer</b>"]
+        c3["<b>knowledge</b><br/>virtio-blk"]
+        c2["<b>net</b>"]
+    end
+    subgraph T["Trusted base · M5.4"]
+        t1["<b>runtime</b><br/>enforces policy"]
+        t2["<b>trust</b><br/>console"]
+        t3["<b>init · store</b><br/>audit"]
+        t4["<b>kernel</b><br/>boot chain"]
     end
 
-    subgraph C["Contained: hold only their manifest"]
-        direction TB
-        c1["infer"]:::service
-        c2["net"]:::service
-        c3["knowledge, virtio-blk"]:::service
-    end
+    ua -->|"checked first"| t1
+    um -->|"hash · shape"| c1
+    un -->|"default deny"| c2
+    ui -->|"Ed25519"| t3
+    C -->|"capabilities"| T
+    t1 -->|"fields"| t2
+    t3 -->|"system calls"| t4
+    classDef kernel fill:#4a148c,color:#fff,stroke:#2e0b5a,stroke-width:1px
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
 
-    subgraph T["Trusted base, reviewed in M5.4"]
-        direction TB
-        t1["Agent runtime:<br/>enforces agent policy"]:::trusted
-        t2["trust:<br/>the user's console"]:::trusted
-        t3["init, store, audit"]:::trusted
-        t4["Kernel, Limine, firmware"]:::kernel
-    end
-
-    u1 -->|"copied out, parsed, checked<br/>against its grants, audited<br/>before acting"| t1
-    u2 -->|"data only, never commands"| t1
-    u4 -->|"passed to the agent as data;<br/>the runtime never reads it"| t1
-    u3 -->|"SHA-256, size, and shape<br/>against a compiled table"| c1
-    u5 -->|"default deny,<br/>per destination"| c2
-    u6 -->|"Ed25519, SHA-256,<br/>version floor"| t3
-    C -->|"only through the<br/>capabilities they hold"| T
-    t1 -->|"structured fields only;<br/>trust writes the text"| t2
-    t3 -->|"system calls: decoded,<br/>rights checked"| t4
-
-    style U fill:transparent,stroke:#e65100,stroke-dasharray:6 4
-    style C fill:transparent,stroke:#607d8b,stroke-dasharray:6 4
-    style T fill:transparent,stroke:#2e7d32,stroke-width:2px
+    class t4 kernel
+    class c1,c2,c3,t1,t3 service
+    class t2 trust
+    class ua,um,un,ui untrusted
+    linkStyle default stroke-width:1.5px
 ```
 
 - **The agent runtime is in the trusted base for agent policy,** since it holds and checks every agent's permissions, and it is also tested as compromised: the `compromised` test kernel runs a hostile program under the runtime's exact manifest and checks that it can do nothing beyond it (86 probes, all refused), and the same for `infer` (83).

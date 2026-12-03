@@ -36,22 +36,68 @@ What exists today (M6.5, checked at `9731b39`):
 ### Overview
 
 ```mermaid
-flowchart LR
-    agent["agent<br/>(REQUEST or send)"]:::untrusted
-    runtime["agent runtime<br/>(holds the call, asks)"]:::service
-    trust["trust<br/>(copies, shows, hashes,<br/>collects yes)"]:::service
-    console["trusted console<br/>(approvers)"]:::device
-    gateway["gateway<br/>(approved hashes,<br/>used once)"]:::service
-    agent -- "call (PENDING until answered)" --> runtime
-    runtime -- "PAYLOAD into trust's buffer, then ASK" --> trust
-    trust -- "pages, then sha256 prefix" --> console
-    console -- "yes n hex (each approver)" --> trust
-    trust -- "APPROVED (digest, approvers)" --> gateway
-    trust -- "RESOLVED (digest)" --> runtime
-    runtime -- "REQUEST (after the agent repeats it)" --> gateway
-    classDef untrusted fill:#fde2e2,stroke:#b91c1c
-    classDef service fill:#e0f2fe,stroke:#0369a1
-    classDef device fill:#f3f4f6,stroke:#4b5563
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(255,237,213) Untrusted
+        participant A as Agent
+    end
+    box rgb(219,234,254) Services
+        participant R as Agent runtime
+        participant G as gateway
+    end
+    box rgb(220,252,231) Trust
+        participant T as trust
+        participant P as Approvers
+    end
+
+    A->>R: REQUEST or send
+    R->>T: BUFFER · ASK n
+    R-->>A: PENDING
+    T->>P: bytes paged · SHA-256 prefix
+    loop one or two approvers
+        P->>T: yes n · 8 hex digits
+    end
+    opt HTTPS request
+        T->>G: APPROVED · digest
+        G-->>T: OK
+    end
+    T->>R: ANSWER n · digest
+    R->>T: RESOLVED
+    A->>R: same call, again
+    R->>G: REQUEST · used once
 ```
 
 An approval finishes before the request reaches the gateway. A `two` approval can take 10 minutes, and the gateway's 30 s budget runs only from when it takes the request. This is how `send` already works: the call is held, the agent repeats it, and only an answered call goes on.

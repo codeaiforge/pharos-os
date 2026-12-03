@@ -28,28 +28,55 @@ Facts this design relies on:
 ### Overview
 
 ```mermaid
-flowchart LR
-    classDef kernel fill:#1e3a5f,stroke:#0f1f33,color:#ffffff
-    classDef service fill:#eceff1,stroke:#607d8b,color:#1c262b
-    classDef untrusted fill:#ffe5cc,stroke:#e65100,color:#4a1d00
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    agent["<b>agent</b><br/>route · path · body"]
+    runtime["<b>agent runtime</b><br/>checks the grant"]
+    trust["<b>trust</b><br/>approvals"]
+    gateway["<b>gateway</b><br/>routes · injection"]
+    kernel["<b>kernel</b><br/>secrets from fw_cfg"]
+    vault["<b>vault</b><br/>secrets in memory"]
+    tls["<b>tls</b>"]
+    server["<b>HTTPS server</b>"]
 
-    agent["agent<br/>(names a route, a path, a body)"]:::untrusted
-    runtime["agent runtime<br/>(checks the grant)"]:::service
-    gateway["egress gateway<br/>routes, HTTP/1.1,<br/>injection, stripping"]:::service
-    vault["vault<br/>(secrets in memory)"]:::service
-    tls["TLS service"]:::service
-    audit["audit service"]:::service
-    kernel["kernel<br/>(the secrets file from fw_cfg)"]:::kernel
-    server["HTTPS server"]:::untrusted
+    agent -->|"REQUEST"| runtime
+    runtime -->|"client 1"| gateway
+    trust -->|"APPROVED"| gateway
+    kernel -->|"secrets_read"| vault
+    gateway -->|"RELEASE"| vault
+    gateway -->|"OPEN · READ"| tls
+    tls -->|"HTTPS"| server
+    classDef kernel fill:#4a148c,color:#fff,stroke:#2e0b5a,stroke-width:1px
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef trust fill:#2e7d32,color:#fff,stroke:#1f5a23,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
 
-    agent -- "REQUEST" --> runtime
-    runtime -- "REQUEST (client 1)" --> gateway
-    gateway -- "RELEASE route" --> vault
-    kernel -. "secrets_read, once per start" .-> vault
-    gateway -- "OPEN, WRITE, READ" --> tls
-    tls --> server
-    runtime & gateway & vault --> audit
+    class kernel kernel
+    class runtime,gateway,vault,tls service
+    class trust trust
+    class agent untrusted
+    class server external
+    linkStyle default stroke-width:1.5px
 ```
+
+The runtime, the gateway, and the vault each record `INTENT` and `OUTCOME` at `audit` (not drawn).
 
 An agent never names a host, a header, or a secret. It names a route it was granted, a path the route's pattern allows, and a body. The secret exists in the vault, briefly in the gateway while it writes the request, and in the TLS service's plaintext. It never reaches the runtime, an agent, a model, the store, or the audit trail.
 

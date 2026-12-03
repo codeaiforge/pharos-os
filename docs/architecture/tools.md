@@ -83,6 +83,70 @@ A reviewed table in the runtime, `TOOLS`:
 
 - **Refusals** at steps 2 to 5 are recorded once per kind per attempt, as other refusals (#110), with their first example: `tool malformed`, `tool not listed`, `no grant`, `over files` (and the other budgets'); a call the user did not confirm is recorded with the answer (#128).
 - *Implemented (#126):* `Request::Tool` (`pharos_proto::agents`, the reply `[OK, length]`), `pharos_programs::tools::plan` (parse, validate, the tool list, and the permission a call needs: `file <name>` or `net <to>`, where an argument that is not a file name or `a.b.c.d:port` is `BAD_REQUEST`), the policy entry's `tools` and the manifest key `tools` (tool names; both optional keys, absent meaning none), and the audit action `tool` (15): `Intent tool <agent> … file <name> files … read_file`, then its outcome. A call past the agent's buffer is `NO_BUFFER`, recorded as `malformed`. Differences from the text above: a `BAD_REQUEST` says nothing of the fault (the agent can parse its own text; the offset would only help a model probe the parser); a refused call is recorded only by its own kind, never also as a request not for agents. Until #128, `send` was refused after its grant was checked.
+
+A `read_file` call through the runtime's checks, in the order `bin/agents.rs` makes them:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(255,237,213) Untrusted
+        participant Ag as Agent
+    end
+    box rgb(219,234,254) Services
+        participant R as agents runtime
+        participant A as audit
+        participant F as store files
+    end
+
+    Ag->>R: TOOL read_file
+    Note over R: copy · parse · validate
+    alt malformed
+        R-->>Ag: BAD_REQUEST
+    else not listed · no grant
+        R-->>Ag: NO_ACCESS
+    else allowed
+        R->>F: STAT name
+        Note over R: charge rate · file_kb
+        R->>A: INTENT tool read_file
+        R->>F: READ name
+        R->>A: OUTCOME
+        R-->>Ag: OK + length
+    end
+```
+
 - **The result is data.** The runtime never reads a file's contents or acts on them; an injected instruction in a file reaches the agent and its model as text, and anything it causes the model to write is one more call through the same checks.
 - **`SEND_TO` and `DATA_GET` stay.** An agent with the permission can still use them; a tool adds no authority, and the checks are the same either way.
 
@@ -96,6 +160,75 @@ A reviewed table in the runtime, `TOOLS`:
 - *Implemented (#128):* `trust` operation `CONFIRM` (9: request number, agent, task, tool number, address, port, byte count), statuses `PENDING` (34) and `REFUSED` (35) in `agents`, and in the runtime one waiting call per agent slot (destination and payload, compared with each repeat). `trust` shows `confirm #<n>: <agent> task <id> wants to send <bytes> bytes to <a.b.c.d:port>? (yes <n> / no <n>)` and ends it with `confirm #<n>: confirmed`, `refused`, `no answer; refused`, or `the task ended`; `yes <n>` and `no <n>` answer it as an approval. Audited: `approve` or `refuse` (with `user`, `no answer`, or `task ended`) for the destination, then the send as `Intent tool … net <a.b.c.d:port> net … send` and its outcome. Differences from the text above: the budget is charged when the confirmed call is sent, not before asking (a refused call costs nothing, and a call the user confirmed can still be refused `OVER_LIMIT`); a call the user confirmed but the agent replaced with another before repeating it is dropped, and the new one is asked for; while any approval or confirmation of the agent waits, a new call is `BUSY`; revoking the destination while a call waits shows it as `refused`, since the trusted console has no other word for it. A call the user confirmed but the agent has not yet repeated is dropped too when its destination is revoked or expires (#234), so the yes does not hold for the destination granted again; the repeat is asked for anew.
 
 - *Since #324 (M6.4, [approval.md](approval.md)):* `CONFIRM` is gone, and with it the rule that the payload is never shown. The runtime writes the call's approved bytes (`10.0.2.2:47000 ‖ 0 ‖ <data>`) into a buffer `trust` gave it and sends `ASK` (14). `trust` copies them, shows `ask #<n>: <agent> task <id> (owner <o>) wants to send to <a.b.c.d:port>, 1 approver`, then every byte on its own escaped lines (`| <offset> ...`), then `#<n>: <len> bytes, sha256 <8 hex>; yes <n> <8 hex> / no <n>`. Only `yes <n> <8 hex>` approves, typed by a person shown that line since their login; the `ANSWER` carries the digest, and the runtime sends only if it equals its own copy's. The ends read `ask #<n>: approved`, `refused`, `no answer; refused`, or `the task ended`. The agent still cannot write what `trust` says: its bytes appear only escaped, on lines no line of `trust`'s own looks like.
+
+A `send` call held for a person's yes on the trusted console, then sent once; it is charged just before its `INTENT`:
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    primaryColor: "#1f4e79"
+    primaryTextColor: "#24292f"
+    actorBkg: "#1f4e79"
+    actorBorder: "#163a5c"
+    actorTextColor: "#ffffff"
+    actorLineColor: "#57606a"
+    primaryBorderColor: "#163a5c"
+    lineColor: "#57606a"
+    signalColor: "#24292f"
+    signalTextColor: "#24292f"
+    noteBkgColor: "#fff8c5"
+    noteTextColor: "#24292f"
+    noteBorderColor: "#d4a72c"
+    labelBoxBkgColor: "#f6f8fa"
+    labelBoxBorderColor: "#d0d7de"
+    labelTextColor: "#24292f"
+    loopTextColor: "#24292f"
+    activationBkgColor: "#ddf4ff"
+  sequence:
+    mirrorActors: false
+    actorMargin: 70
+    boxMargin: 12
+    messageMargin: 42
+    noteMargin: 12
+    wrap: true
+    width: 170
+---
+sequenceDiagram
+    autonumber
+    box rgb(255,237,213) Untrusted
+        participant Ag as Agent
+    end
+    box rgb(219,234,254) Services
+        participant R as agents runtime
+        participant A as audit
+        participant N as net
+    end
+    box rgb(220,252,231) Trusted path
+        participant T as trust
+        participant P as Person
+    end
+
+    Ag->>R: TOOL send
+    R->>A: EVENT approve ask
+    R->>T: ASK kind Send
+    Note over Ag,R: PENDING until answered
+    T->>P: every byte, paged
+    P->>T: yes n hex
+    T->>R: ANSWER + digest
+    Ag->>R: TOOL send again
+    alt approved
+        R->>A: INTENT tool send
+        R->>N: SEND datagram
+        R->>A: OUTCOME
+        R-->>Ag: OK
+    else no · timeout · mismatch
+        R-->>Ag: REFUSED
+    end
+```
 
 ## 4. Security
 

@@ -28,31 +28,46 @@ Facts this design relies on (checked 2026-11-24):
 ### Overview
 
 ```mermaid
-flowchart LR
-    classDef kernel fill:#1e3a5f,stroke:#0f1f33,color:#ffffff
-    classDef service fill:#eceff1,stroke:#607d8b,color:#1c262b
-    classDef untrusted fill:#ffe5cc,stroke:#e65100,color:#4a1d00
-    classDef host fill:#f3e5f5,stroke:#6a1b9a,color:#2a0a3a
-
-    subgraph guestvm["guest VM (Linux, no network, no disk)"]
-        agent["LangGraph agent<br/>+ pharos_bridge.py"]:::untrusted
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: "trebuchet ms, verdana, arial, sans-serif"
+    fontSize: 15px
+    lineColor: "#57606a"
+    edgeLabelBackground: "#ffffff"
+    clusterBkg: "#f6f8fa"
+    clusterBorder: "#d0d7de"
+  flowchart:
+    curve: step
+    nodeSpacing: 30
+    rankSpacing: 55
+    padding: 18
+    wrappingWidth: 420
+---
+flowchart TB
+    launch["<b>cargo xtask</b><br/>launches · checks both VMs"]
+    subgraph guestvm["Guest VM · Linux · no network"]
+        agent["<b>LangGraph agent</b><br/>pharos_bridge.py"]
     end
-    sock["host unix socket<br/>(two QEMUs, no relay)"]:::host
-    subgraph pharos["Pharos VM"]
-        bridge["bridge service<br/>(frames, one slot)"]:::service
-        runtime["agent runtime<br/>(grants, budgets, approvals)"]:::service
-        audit["audit service"]:::service
-        gw["gateway, store, ..."]:::service
-    end
-    launch["cargo xtask<br/>(launch tool, QMP checks)"]:::host
+    sock["<b>host unix socket</b><br/>no relay"]
+    bridge["<b>bridge</b><br/>Pharos · one slot"]
+    runtime["<b>agent runtime</b><br/>grants · budgets · approvals"]
+    svcs["<b>audit · gateway · store</b>"]
+    bridge -->|"BIND · slot badge"| runtime
+    runtime -->|"the agent's requests"| svcs
 
-    agent -- "virtserialport" --> sock
-    sock -- "virtconsole (2nd virtio-serial)" --> bridge
-    bridge -- "agents v1, badged with the guest's slot" --> runtime
-    runtime --> audit
-    runtime --> gw
-    launch -. "writes and checks both VMs" .-> guestvm
-    launch -.-> pharos
+    launch -->|"command line · QMP"| guestvm
+    agent -->|"virtserialport"| sock
+    sock -->|"virtconsole"| bridge
+    classDef service fill:#1f4e79,color:#fff,stroke:#163a5c,stroke-width:1px
+    classDef untrusted fill:#ef6c00,color:#fff,stroke:#b35200,stroke-width:1px
+    classDef external fill:#757575,color:#fff,stroke:#525252,stroke-width:1px
+
+    class bridge,runtime,svcs service
+    class agent untrusted
+    class sock,launch external
+    linkStyle default stroke-width:1.5px
 ```
 
 The guest sees one named port. Everything it says arrives at the runtime as an agent's request from the guest agent's slot, and is checked, budgeted, approved, and recorded as any Tier 1 agent's is. The bridge holds the device and a capability for one slot at a time, nothing else.
