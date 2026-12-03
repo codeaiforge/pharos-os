@@ -6392,9 +6392,10 @@ fn channels_audit(image: &Path) -> Result<()> {
     channels_depth_audit(lines)?;
     channels_pause_audit(lines)?;
     let ack = store_image::read(image, b"agents/ch/spammer/outsider/ack")?;
-    if ack.as_deref() != Some(&b"PACK\x01\x04\0\0\0\0\0\0\0"[..]) {
+    // `stamp` (#387) is the fifth.
+    if ack.as_deref() != Some(&b"PACK\x01\x05\0\0\0\0\0\0\0"[..]) {
         return Err(format!(
-            "spammer's channel to outsider acknowledged {ack:?}, expected 4"
+            "spammer's channel to outsider acknowledged {ack:?}, expected 5"
         ));
     }
     let outcomes = lines
@@ -8290,17 +8291,14 @@ mod tests {
         assert!(parse(args(&["bench-infer", "--runs", "0"])).is_err());
         assert!(parse(args(&["bench", "ipc", "infer"])).is_err());
         assert!(parse(args(&["bench", "nope"])).is_err());
-        // A planned benchmark says so rather than run; `tenants` runs
-        // since #385.
-        assert!(
-            parse(args(&["bench", "durable"]))
-                .unwrap_err()
-                .contains("planned")
-        );
-        assert_eq!(
-            parse(args(&["bench", "tenants"])),
-            bench(&["tenants"], None, false)
-        );
+        // `tenants` runs since #385; `broker`, `remote`, `durable`, and
+        // `boot` since #387.
+        for name in ["tenants", "broker", "remote", "durable", "boot"] {
+            assert_eq!(
+                parse(args(&["bench", name, "--runs", "5"])),
+                bench(&[name], Some(5), false)
+            );
+        }
         assert!(parse(args(&["fs"])).is_err());
         assert!(parse(args(&["fs", "build", "dir"])).is_err());
         assert!(parse(args(&["fs", "ls"])).is_err());

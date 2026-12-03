@@ -26,7 +26,9 @@ must hold no planted secret), as `POST <path> auth=<ok|wrong> body <body>`:
   POST /v1/down              503 with the same check, for the fallback
 
 The answers' texts, models, and token counts are
-`pharos_services::MOCK_MESSAGES` and `MOCK_CHAT`.
+`pharos_services::MOCK_MESSAGES` and `MOCK_CHAT`. After each provider
+request the log has `time <path> <us> us`: the server's own time, from its
+headers read to its answer written (#387, `cargo xtask bench remote`).
 
 The secret is read from the secrets file the machine gets (the value of
 `test-token`). The log names each request and whether its header was the
@@ -40,6 +42,7 @@ import http.server
 import json
 import ssl
 import sys
+import time
 
 # pharos_services::MOCK_MESSAGES and MOCK_CHAT: text, model, input and
 # output tokens.
@@ -147,9 +150,16 @@ def main():
                 self.answer(503, "unavailable")
 
         def do_POST(self):
+            # The server's own time (#387): from its request's headers read
+            # to its answer written, which `cargo xtask bench remote`
+            # takes off the guest's time.
+            start = time.perf_counter_ns()
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             if self.path in providers:
                 self.provider(body)
+                self.wfile.flush()
+                took = (time.perf_counter_ns() - start) // 1000
+                log.write(f"time {self.path} {took} us\n")
                 return
             digest = hashlib.sha256(body).hexdigest()[:16]
             if self.path == "/once":

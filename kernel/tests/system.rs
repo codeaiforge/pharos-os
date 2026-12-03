@@ -12,7 +12,8 @@
 //! the runtime, and `trust` within the runtime's restart delay; both must
 //! come back with `trust` holding the new runtime's STOP (#213). The runner then checks the trusted console
 //! and the audit trail: ready, each event one line and one record, and
-//! each service's state. Runs under UEFI (D-009).
+//! each service's state. Prints `bench boot_system_ready` for `cargo
+//! xtask bench boot` (#387). Runs under UEFI (D-009).
 
 #![no_std]
 #![no_main]
@@ -206,6 +207,15 @@ fn run(t: &mut TestRun) {
             Step::Ready => {
                 summary = ipc::poll(&report, Duration::from_millis(1)).map(|m| m.bytes().to_vec());
                 if summary.is_some() {
+                    // `cargo xtask bench boot` (#387): the kernel's clock
+                    // from its start to `init`'s summary, which `trust`
+                    // shows as `system ready`.
+                    let us = time::uptime().as_micros();
+                    kprintln!(
+                        "bench boot_system_ready {}.{} ms",
+                        us / 1000,
+                        us % 1000 / 100
+                    );
                     match manifests::Audit::new(init, &report, pharos_services::BOOT) {
                         Ok(a) => audit = Some(a),
                         Err(why) => kprintln!("  audit: {why}"),

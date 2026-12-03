@@ -1,8 +1,13 @@
 //! `cargo xtask bench [<name>] [--runs <N>] [--check]` (#384, tenants.md):
 //! `ipc`, the IPC round trip under KVM against D-004's 2 µs budget (#81),
 //! `infer`, scenario S1 through the inference service under KVM (#90)
-//! (`bench-ipc` and `bench-infer` are their old names), and `tenants`, the
-//! `tenants` test kernel's three numbers under KVM (#385). Each prints one
+//! (`bench-ipc` and `bench-infer` are their old names), `tenants`, the
+//! `tenants` test kernel's three numbers under KVM (#385), and since #387
+//! `broker` (what the model broker adds to S1's first token, with the real
+//! model), `remote` (a remote request's time in Pharos, from the release
+//! `broker` kernel and its mock provider), `durable` (a durable message,
+//! from the release `channels` kernel), and `boot` (boot to `system
+//! ready`, from the release `system` kernel). Each prints one
 //! `bench <metric> <value> <unit>` line per metric of [`BUDGET`], D-042's
 //! table; a value past its ceiling fails. With `--check`, each is also
 //! compared with this CPU model's value in [`BASELINE_FILE`], which the
@@ -20,7 +25,7 @@ use std::time::Duration;
 use crate::{
     KERNEL_PACKAGE, KERNEL_TARGET, MODEL_ENV, Paths, Result, STORE_BLOCKS, STORE_IMAGE,
     TENANTS_REFUSED, TENANTS_SCRIPT, TENANTS_STOP_STEP, TESTS_MARKER, bench_value, boot_headless,
-    build_user_programs, console, evaluate_boot, image, kernel_modules, run, store_image,
+    build_user_programs, console, evaluate_boot, image, kernel_modules, matrix, run, store_image,
     tenants_files, tenants_store, test_modules,
 };
 
@@ -317,6 +322,156 @@ fn tenants(paths: &Paths, runs: u32) -> Result<Vec<(&'static str, f64)>> {
     ])
 }
 
+/// The `inference` kernel built with `PHAROS_INFER_BROKER` (#387): the
+/// model broker started in front of the inference service, and S1's first
+/// token taken five times in turn, directly and through the broker, with
+/// the real model under KVM. Each boot prints the broker's mean over the
+/// direct mean, less 100 %; the median of the runs.
+fn broker(paths: &Paths, runs: u32) -> Result<Vec<(&'static str, f64)>> {
+    kvm()?;
+    let model = env::var_os(MODEL_ENV).map(PathBuf::from).ok_or(format!(
+        "{MODEL_ENV} must name qwen2.5-0.5b-instruct-q8_0.gguf (inference-evaluation.md says where to get it)"
+    ))?;
+    let elf = release_kernel(paths, "inference", ("PHAROS_INFER_BROKER", "1"))?;
+    let out = paths.runner_dir("bench-broker");
+    std::fs::create_dir_all(&out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    let modules = test_modules(&build_user_programs(paths)?);
+    let iso = image(paths, Some(elf), &modules, &out, Some(""))?;
+    store_image::s1(&out.join(STORE_IMAGE), &model)?;
+    let qemu = [
+        "-enable-kvm".into(),
+        "-cpu".into(),
+        "host".into(),
+        "-m".into(),
+        "2G".into(),
+    ];
+    let timeout = Duration::from_secs(300);
+    let mut values = Vec::new();
+    for i in 1..=runs {
+        let log = out.join(format!("run-{i}.log"));
+        let boot = boot_headless(&iso, &out.join("ovmf-vars.fd"), &log, false, timeout, &qemu)?;
+        let at = |e: String| format!("run {i}: {e} (log: {})", log.display());
+        evaluate_boot(&boot, TESTS_MARKER, timeout).map_err(at)?;
+        let times = boot
+            .log
+            .lines()
+            .find_map(|l| l.split("S1 first token, ").nth(1))
+            .ok_or_else(|| at("no first-token line".to_owned()))?;
+        let value = bench_value(&boot.log, "broker_first_token_overhead")
+            .ok_or_else(|| at("no bench broker_first_token_overhead line".to_owned()))?;
+        println!(
+            "  run {i}: first token {}; the broker adds {value} % (KVM)",
+            times.trim_end()
+        );
+        values.push(value);
+    }
+    values.sort_by(f64::total_cmp);
+    Ok(vec![(
+        "broker_first_token_overhead",
+        values[values.len() / 2],
+    )])
+}
+
+/// Runs test kernel `name`, built for release, as `cargo xtask test` runs
+/// it (its image, store, host servers, trusted console, and every check
+/// after the boot), under KVM: Cargo's runner in the `kvm` cell. Its
+/// serial log.
+fn release_test(paths: &Paths, name: &str) -> Result<String> {
+    kvm()?;
+    let log =
+        (paths.target.join("xtask").join("logs").join("kvm")).join(format!("test-{name}.log"));
+    let _ = std::fs::remove_file(&log);
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    run(
+        Command::new(cargo)
+            .current_dir(&paths.root)
+            .env(matrix::CELL_ENV, "kvm")
+            .args(["test", "--locked", "--release", "--package", KERNEL_PACKAGE])
+            .args(["--target", KERNEL_TARGET, "--test", name]),
+        true,
+    )?;
+    std::fs::read_to_string(&log).map_err(|e| format!("cannot read {}: {e}", log.display()))
+}
+
+/// The median of `runs` boots of release test kernel `name` under KVM,
+/// each printing `bench <metric> <value> <unit>` (#387): `boot`'s `system`
+/// kernel and `durable`'s `channels` kernel.
+fn release_metric(
+    paths: &Paths,
+    name: &str,
+    metric: &'static str,
+    runs: u32,
+) -> Result<Vec<(&'static str, f64)>> {
+    let mut values = Vec::new();
+    for i in 1..=runs {
+        let log = release_test(paths, name)?;
+        let value = bench_value(&log, metric)
+            .ok_or_else(|| format!("run {i}: the {name} kernel printed no bench {metric} line"))?;
+        println!("  run {i}: {metric} {value} ms (KVM)");
+        values.push(value);
+    }
+    values.sort_by(f64::total_cmp);
+    Ok(vec![(metric, values[values.len() / 2])])
+}
+
+/// The mock provider's routes of `remoter`'s timed models (#387): 32's
+/// Messages, 33's Chat.
+const REMOTE_ROUTES: [(u32, &str); 2] = [(32, "/v1/messages"), (33, "/v1/chat/completions")];
+
+/// A remote request's time in Pharos (#387), in ms: for each of
+/// [`REMOTE_ROUTES`], `remoter`'s `remote request <model>: <us> us` (the
+/// guest's clock, from its `INFER` to the whole text) less the mock
+/// provider's `time <path> <us> us` (its own clock, from the request's
+/// headers read to its answer written); the slower of the two.
+fn remote_ms(log: &str, server: &str) -> Option<f64> {
+    let micros = |text: &str, head: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|l| l.split(head).nth(1))?
+            .split(' ')
+            .next()?
+            .parse()
+            .ok()
+    };
+    REMOTE_ROUTES
+        .iter()
+        .map(|&(model, path)| {
+            let guest = micros(log, &format!("remote request {model}: "))?;
+            let own = micros(server, &format!("time {path} "))?;
+            Some(guest.checked_sub(own)? as f64 / 1e3)
+        })
+        .try_fold(0.0, |most: f64, v| Some(most.max(v?)))
+}
+
+/// The `broker` kernel in release under KVM (#387), with its mock
+/// provider: [`remote_ms`] per boot, the median.
+fn remote(paths: &Paths, runs: u32) -> Result<Vec<(&'static str, f64)>> {
+    let mut values = Vec::new();
+    for i in 1..=runs {
+        let log = release_test(paths, "broker")?;
+        let file = paths
+            .runner_dir("broker")
+            .join("tls")
+            .join("vault-server.log");
+        let server = std::fs::read_to_string(&file)
+            .map_err(|e| format!("run {i}: cannot read {}: {e}", file.display()))?;
+        let ms = remote_ms(&log, &server).ok_or_else(|| {
+            format!(
+                "run {i}: no remote request time in the log, or none in {}",
+                file.display()
+            )
+        })?;
+        println!(
+            "  run {i}: a remote request's time in Pharos, the slower of two, {ms:.1} ms (KVM)"
+        );
+        values.push(ms);
+    }
+    values.sort_by(f64::total_cmp);
+    Ok(vec![(
+        "remote_request",
+        (values[values.len() / 2] * 10.0).round() / 10.0,
+    )])
+}
+
 /// D-042's budget: every row of tenants.md's table, measured or planned.
 /// `stop all` in every CI cell (TCG) is not here: the `exhaustion` runner
 /// holds it to `EXHAUSTION_BOUND` (200 ms, never raised, #333).
@@ -359,7 +514,7 @@ pub const BUDGET: &[Metric] = &[
         limit: Some(5.0),
         threshold: 10,
         budget: "the broker adds at most 5 % to S1's first token, the same day",
-        planned: Some("needs a release kernel running S1 through the broker; no kernel does yet"),
+        planned: None,
     },
     Metric {
         name: "remote_request",
@@ -369,9 +524,7 @@ pub const BUDGET: &[Metric] = &[
         limit: Some(100.0),
         threshold: 25,
         budget: "a remote request's time in Pharos, the server's excluded, at most 100 ms",
-        planned: Some(
-            "needs a release kernel timing broker, gateway, and TLS against the test HTTPS server; no kernel prints it yet",
-        ),
+        planned: None,
     },
     Metric {
         name: "durable_message",
@@ -381,7 +534,7 @@ pub const BUDGET: &[Metric] = &[
         limit: Some(50.0),
         threshold: 25,
         budget: "a durable message, send to receive, at most 50 ms",
-        planned: Some("needs a release kernel timing durable channels; no kernel prints it yet"),
+        planned: None,
     },
     Metric {
         name: "agents_busy",
@@ -421,7 +574,7 @@ pub const BUDGET: &[Metric] = &[
         limit: None,
         threshold: 25,
         budget: "boot to `system ready`, measured and stated",
-        planned: Some("needs a release kernel timing boot to `system ready`; none prints it yet"),
+        planned: None,
     },
 ];
 
@@ -627,6 +780,10 @@ pub fn bench(paths: &Paths, benches: &[&str], runs: Option<u32>, check: bool) ->
             "ipc" => ipc(paths, runs.unwrap_or(5))?,
             "infer" => infer(paths, runs.unwrap_or(3))?,
             "tenants" => tenants(paths, runs.unwrap_or(3))?,
+            "broker" => broker(paths, runs.unwrap_or(3))?,
+            "remote" => remote(paths, runs.unwrap_or(3))?,
+            "durable" => release_metric(paths, "channels", "durable_message", runs.unwrap_or(3))?,
+            "boot" => release_metric(paths, "system", "boot_system_ready", runs.unwrap_or(5))?,
             other => return Err(format!("bench {other} has no runner")),
         });
     }
@@ -760,25 +917,32 @@ mod tests {
         ] {
             assert_eq!(row(n).threshold, t, "{n}");
         }
-        // Names are unique; what needs new code is planned, never
-        // measured; each runnable bench has a runner (the `tenants`
-        // kernel's since #385).
+        // Names are unique; since #387 every row is measured, each by a
+        // bench with a runner.
         for (i, m) in BUDGET.iter().enumerate() {
             assert!(BUDGET[..i].iter().all(|o| o.name != m.name), "{}", m.name);
-            let measured = matches!(m.bench, "ipc" | "infer" | "tenants");
-            assert_eq!(m.planned.is_none(), measured, "{}", m.name);
-        }
-        for n in [
-            "broker_first_token_overhead",
-            "remote_request",
-            "durable_message",
-        ] {
-            assert!(row(n).planned.is_some(), "{n}");
+            assert!(m.planned.is_none(), "{}", m.name);
+            assert!(
+                matches!(
+                    m.bench,
+                    "ipc" | "infer" | "tenants" | "broker" | "remote" | "durable" | "boot"
+                ),
+                "{}",
+                m.name
+            );
         }
         for n in ["agents_busy", "tenant_memory", "stop_all_kvm"] {
             assert_eq!(row(n).bench, "tenants", "{n}");
-            assert!(row(n).planned.is_none(), "{n}");
         }
+        for (n, bench) in [
+            ("broker_first_token_overhead", "broker"),
+            ("remote_request", "remote"),
+            ("durable_message", "durable"),
+            ("boot_system_ready", "boot"),
+        ] {
+            assert_eq!(row(n).bench, bench, "{n}");
+        }
+        assert_eq!(limit("boot_system_ready"), None);
     }
 
     #[test]
@@ -787,10 +951,44 @@ mod tests {
         assert_eq!(select(Some("ipc")), Ok(vec!["ipc"]));
         assert_eq!(select(Some("infer")), Ok(vec!["infer"]));
         assert_eq!(select(Some("tenants")), Ok(vec!["tenants"]));
-        assert!(select(Some("durable")).unwrap_err().contains("planned"));
+        for b in ["broker", "remote", "durable", "boot"] {
+            assert_eq!(select(Some(b)), Ok(vec![b]));
+        }
         let unknown = select(Some("nope")).unwrap_err();
         assert!(unknown.contains("ipc, infer"), "{unknown}");
-        assert!(unknown.contains("tenants"), "{unknown}");
+        assert!(
+            unknown.ends_with("ipc, infer, broker, remote, durable, tenants, boot"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn reads_the_new_kernels_numbers() {
+        // `inferclient` 7's and the `system` and `channels` kernels' lines
+        // (#387), as the serial log has them.
+        let log = "process 9: S1 first token, direct 6400123 us, broker 6410456 us\r\n\
+                   process 9: bench broker_first_token_overhead -0.12 %\n\
+                   bench boot_system_ready 1234.5 ms\n\
+                   process 4: bench durable_message 3.456 ms\n";
+        assert_eq!(bench_value(log, "broker_first_token_overhead"), Some(-0.12));
+        assert_eq!(bench_value(log, "boot_system_ready"), Some(1234.5));
+        assert_eq!(bench_value(log, "durable_message"), Some(3.456));
+    }
+
+    #[test]
+    fn takes_the_server_s_time_off_a_remote_request() {
+        let log = "process 7: agents: remoter: remote request 32: 41500 us\n\
+                   process 7: agents: remoter: remote request 33: 30250 us\n";
+        let server = "ready\nPOST /v1/messages auth=ok body x\ntime /v1/messages 1500 us\n\
+                      POST /v1/chat/completions auth=ok body y\ntime /v1/chat/completions 250 us\n";
+        // 40 ms and 30 ms: the slower.
+        assert_eq!(remote_ms(log, server), Some(40.0));
+        let faster = log.replace("41500", "20500");
+        assert_eq!(remote_ms(&faster, server), Some(30.0));
+        // Either side missing, or the server's longer than the guest's.
+        assert_eq!(remote_ms(log, "ready\ntime /v1/messages 1500 us\n"), None);
+        assert_eq!(remote_ms("process 7: nothing", server), None);
+        assert_eq!(remote_ms(log, &server.replace("1500 us", "50000 us")), None);
     }
 
     #[test]
@@ -838,7 +1036,6 @@ mod tests {
         parse_baselines(include_str!("../bench-baseline.txt")).unwrap();
         for bad in [
             format!("nope 1 {CPU}"),
-            format!("durable_message 10 {CPU}"),
             format!("ipc_round_trip x {CPU}"),
             format!("ipc_round_trip 0 {CPU}"),
             format!("ipc_round_trip -5 {CPU}"),

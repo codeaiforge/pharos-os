@@ -12,13 +12,17 @@
 //!
 //! Built with `PHAROS_INFER_S1` set (`cargo xtask bench-infer`, #90), it
 //! instead runs scenario S1 with the real model: `inferclient` mode 3 times
-//! it, and the kernel samples the service's mapped memory.
+//! it, and the kernel samples the service's mapped memory. Built with
+//! `PHAROS_INFER_BROKER` set (`cargo xtask bench broker`, #387), it starts
+//! the model broker in front of the service and runs `inferclient` mode 7,
+//! S1's first token directly and through the broker in turn.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -47,13 +51,16 @@ const LIMITED: u32 = 3;
 
 /// Set by `cargo xtask bench-infer`: run S1 instead of the checks.
 const S1: bool = option_env!("PHAROS_INFER_S1").is_some();
+/// Set by `cargo xtask bench broker` (#387): S1's first token directly and
+/// through the model broker, instead of the checks.
+const BROKER: bool = option_env!("PHAROS_INFER_BROKER").is_some();
 
 /// Runs `inferclient` in mode `arg`, sampling `service`'s mapped pages
 /// every 100 ms; its exit code, lines, and the most pages seen.
 fn client(
     programs: &fs::Fs,
     arg: u64,
-    caps: Vec<alloc::sync::Arc<Capability>>,
+    caps: Vec<Arc<Capability>>,
     service: Option<TaskId>,
 ) -> (Option<u64>, Vec<Vec<u8>>, u64) {
     let start = time::uptime();
@@ -98,6 +105,58 @@ fn lines(id: TaskId) -> Vec<Vec<u8>> {
         kprintln!("  {id}: {}", core::str::from_utf8(l).unwrap_or("?"));
     }
     lines
+}
+
+/// `cargo xtask bench broker` (#387): the model broker started as `init`
+/// starts it in the `broker` table (its manifest's handles, the gateway an
+/// endpoint nobody receives on, since argument 0 names no remote model),
+/// then `inferclient` 7 takes S1's first token directly and through it.
+fn broker_overhead(
+    t: &mut TestRun,
+    programs: &fs::Fs,
+    infer: &Arc<Capability>,
+    store: &Arc<Capability>,
+) {
+    let (endpoint, report, gateway) = (Endpoint::new(), Endpoint::new(), Endpoint::new());
+    let caps = vec![
+        Capability::new(Object::DebugConsole, WRITE),
+        Capability::new(Object::Endpoint(endpoint.clone()), RECEIVE),
+        Capability::new(Object::Endpoint(report.clone()), SEND),
+        infer.derive_badged(SEND, pharos_services::INFER_BROKER),
+        Capability::new(Object::Endpoint(gateway), SEND)
+            .derive_badged(SEND, pharos_services::GATEWAY_BROKER as u32),
+    ];
+    let limit = u64::from(pharos_services::BROKER_LIMIT);
+    let broker = process::spawn_elf_limited(programs, b"bin/broker", 0, caps, limit);
+    t.check("the model broker started", broker.is_ok());
+    let ready = ipc::poll(&report, Duration::from_secs(10));
+    t.check(
+        "it reported ready",
+        ready.is_some_and(|m| m.bytes() == b"ready"),
+    );
+    let root = Capability::new(Object::Endpoint(endpoint), SEND);
+    let caps = vec![
+        Capability::new(Object::DebugConsole, WRITE),
+        infer.derive_badged(SEND, CLIENT),
+        store.derive_badged(SEND, MODELS_READ_ONLY | 1 << 17),
+        root.derive_badged(SEND, OTHER),
+    ];
+    let (code, out, _) = client(programs, 7, caps, None);
+    steps(
+        t,
+        &out,
+        &[
+            "read the S1 prompt and the host's text",
+            "S1: load model 1",
+            "S1's first token, directly and through the broker, starts the host's text",
+        ],
+    );
+    t.check(
+        "the client printed the broker's overhead",
+        out.iter()
+            .any(|l| l.starts_with(b"bench broker_first_token_overhead ")),
+    );
+    t.check("the client exited with no failures", code == Some(0));
 }
 
 fn run(t: &mut TestRun) {
@@ -171,6 +230,10 @@ fn run(t: &mut TestRun) {
         ready.is_some_and(|m| m.bytes() == b"ready"),
     );
     let root = Capability::new(Object::Endpoint(infer.clone()), SEND);
+    if BROKER {
+        broker_overhead(t, &programs, &root, &store);
+        return;
+    }
     if S1 {
         let caps = vec![
             Capability::new(Object::DebugConsole, WRITE),

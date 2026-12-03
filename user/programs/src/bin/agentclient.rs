@@ -24,7 +24,9 @@
 //! (#380) `spammer` `keep`, `outsider` `unacked` (the kernel replaces the
 //! runtime once it logs `ready to stop`), and after it `outsider`
 //! `redeliver`; then (#381) `spammer` `relay` and `outsider` `chain`;
-//! then (#383) `talker` `stall`, which the kernel stops while it is paused.
+//! then (#383) `talker` `stall`, which the kernel stops while it is paused;
+//! then (#387) `spammer` `stamp` and `outsider` `time`, whose results'
+//! times it prints as `bench durable_message <ms> ms`.
 //! Argument
 //! 11: the `groups` kernel (#134): a `boss` task. Argument 12: the
 //! `deputy` kernel (#138): three `boss` goals, one after the other.
@@ -194,6 +196,32 @@ impl Client {
         let got = self.run(input, want.2);
         self.step(name, got == Some((want.0, want.1, true)));
     }
+}
+
+/// The decimal number `digits` (#387): an agent's timing in its result.
+fn micros(digits: &[u8]) -> Option<u64> {
+    if digits.is_empty() || digits.len() > 12 {
+        return None;
+    }
+    digits.iter().try_fold(0u64, |n, &d| {
+        d.is_ascii_digit().then(|| n * 10 + u64::from(d - b'0'))
+    })
+}
+
+/// Appends `n` in decimal (#387; `format!` would bring in unwinding).
+fn decimal(out: &mut Vec<u8>, n: u64) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    let mut n = n;
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[i..]);
 }
 
 fn main(arg: u64) -> u64 {
@@ -494,6 +522,29 @@ fn main(arg: u64) -> u64 {
                 s.state == State::Cancelled && r == b"stopped"
             });
         c.step("a stop ends an agent paused on a full channel", stalled);
+        // A durable message's time (#387, `cargo xtask bench durable`):
+        // `spammer` sends `stamp`, its `MESSAGE_SEND` timed, then
+        // `outsider` takes it, its `MESSAGE_RECEIVE` timed.
+        let timed = |agent: &[u8], input: &[u8], head: &[u8]| {
+            let (s, r) = c.submit(agent, input).ok().and_then(|t| c.wait(t, 60))?;
+            let digits = r.strip_prefix(head).filter(|_| s.state == State::Done)?;
+            micros(digits)
+        };
+        let sent = timed(b"spammer", b"stamp", b"stamp sent ");
+        let received = sent.and_then(|_| timed(b"outsider", b"time", b"stamp received "));
+        if let (Some(sent), Some(received)) = (sent, received) {
+            let us = sent + received;
+            let mut line = Vec::from(&b"bench durable_message "[..]);
+            decimal(&mut line, us / 1000);
+            line.push(b'.');
+            line.extend_from_slice(&[0, 1, 2].map(|i| b'0' + (us / [100, 10, 1][i] % 10) as u8));
+            line.extend_from_slice(b" ms");
+            let _ = debug_write(CONSOLE, &line);
+        }
+        c.step(
+            "a durable message is sent and received, each call timed",
+            received.is_some(),
+        );
         let _ = send(REPORT, b"done", 0, 0, 0);
         return c.failed;
     }

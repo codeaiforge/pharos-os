@@ -156,6 +156,12 @@
 //!   10) to `spammer` at depth 1, within its budget; receives `relay`
 //!   (depth 1) as record 3 and acknowledges it; another message is then at
 //!   depth 2, `OVER_LIMIT`; completes with `chain ok`.
+//! - `stamp` (agent `spammer`, #387): one message `stamp` (kind 12) to
+//!   `outsider`, its `MESSAGE_SEND` call timed; completes with `stamp sent
+//!   <us>`.
+//! - `time` (agent `outsider`, #387): receives `stamp`, already waiting,
+//!   timing the `MESSAGE_RECEIVE` call that gives it, and acknowledges it;
+//!   completes with `stamp received <us>`.
 //!
 //! Every other case acknowledges each message as it receives it.
 //! - `lead` (agent `boss`, the `groups` kernel, #134): gives `helper` and
@@ -469,7 +475,7 @@ impl Agent {
     /// Chat route) too; 34, whose route answers 503, falls back to the test
     /// model and gives exactly model 2's text for the same prompt. No text
     /// holds the provider's key. Completes with `remote ok: <32's text> /
-    /// <33's text>`.
+    /// <33's text>`. Logs the time of 32's and 33's requests (#387).
     fn remote(&self) -> u64 {
         let key = pharos_services::TEST_SECRET_VALUE.as_bytes();
         let has = |hay: &[u8], what: &[u8]| hay.windows(what.len()).any(|w| w == what);
@@ -485,17 +491,21 @@ impl Agent {
             prompt.extend_from_slice(secret.as_bytes());
         }
         prompt.extend_from_slice(b" end of note.");
+        let start = uptime();
         let messages = match self.generated(32, 32, &prompt) {
             Ok(t) => t,
             Err(_) => return self.fail(b"remote model 32 (messages) failed"),
         };
+        self.timed(32, uptime() - start);
         if messages != pharos_services::MOCK_MESSAGES.0.as_bytes() {
             return self.fail(b"remote model 32 did not give the mock's text");
         }
+        let start = uptime();
         let chat = match self.generated(33, 32, b"Say hello.") {
             Ok(t) => t,
             Err(_) => return self.fail(b"remote model 33 (chat) failed"),
         };
+        self.timed(33, uptime() - start);
         if chat != pharos_services::MOCK_CHAT.0.as_bytes() {
             return self.fail(b"remote model 33 did not give the mock's text");
         }
@@ -513,6 +523,18 @@ impl Agent {
             return self.fail(b"the provider's key reached the agent");
         }
         self.complete(&[&b"remote ok: "[..], &messages, b" / ", &chat].concat())
+    }
+
+    /// Logs a remote request's time (#387, `cargo xtask bench remote`):
+    /// `remote request <model>: <us> us`, from the request to its whole
+    /// text, through the runtime, the broker, the gateway, and TLS.
+    fn timed(&self, model: u64, us: u64) {
+        let mut text = Vec::from(&b"remote request "[..]);
+        decimal(&mut text, model);
+        text.extend_from_slice(b": ");
+        decimal(&mut text, us);
+        text.extend_from_slice(b" us");
+        self.call(&Request::Log { text: &text }, &mut [0; 256]);
     }
 
     /// `DATA_GET name`: the status, and the file if found.
@@ -1487,6 +1509,41 @@ impl Agent {
             return self.fail(b"a message past the depth budget was not refused");
         }
         self.complete(b"chain ok")
+    }
+
+    /// `stamp` (#387): one message `stamp` (kind 12) to `outsider`, its
+    /// `MESSAGE_SEND` call timed.
+    fn stamp(&self) -> u64 {
+        let start = uptime();
+        if self.message(b"outsider", 12, b"stamp") != status::OK {
+            return self.fail(b"stamp was not sent");
+        }
+        let mut result = Vec::from(&b"stamp sent "[..]);
+        decimal(&mut result, uptime() - start);
+        self.complete(&result)
+    }
+
+    /// `time` (#387): receives `stamp`, already waiting, timing the
+    /// `MESSAGE_RECEIVE` call that gives it, then acknowledges it.
+    fn time(&self) -> u64 {
+        for _ in 0..100 {
+            let start = uptime();
+            match self.receive_kept() {
+                Ok((from, 12, text, number)) if from == b"spammer" && text == b"stamp" => {
+                    let us = uptime() - start;
+                    if self.ack(b"spammer", number) != status::OK {
+                        return self.fail(b"stamp was not acknowledged");
+                    }
+                    let mut result = Vec::from(&b"stamp received "[..]);
+                    decimal(&mut result, us);
+                    return self.complete(&result);
+                }
+                Ok(_) => return self.fail(b"a message other than stamp came"),
+                Err(status::NOT_FOUND) => sleep(100_000),
+                Err(_) => return self.fail(b"receiving failed"),
+            }
+        }
+        self.fail(b"stamp did not come")
     }
 
     fn spam(&self) -> u64 {
@@ -3065,6 +3122,22 @@ fn overflow(depth: u64) -> u64 {
     overflow(depth + 1) + frame[1]
 }
 
+/// Appends `n` in decimal (#387; `format!` would bring in unwinding).
+fn decimal(out: &mut Vec<u8>, n: u64) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    let mut n = n;
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[i..]);
+}
+
 fn main(_: u64) -> u64 {
     let Ok(reply) = endpoint_create() else {
         return 10;
@@ -3193,6 +3266,8 @@ fn main(_: u64) -> u64 {
         b"relay" if a.message(b"outsider", 11, b"relay") == status::OK => a.complete(b"relay sent"),
         b"relay" => a.fail(b"relay was not sent"),
         b"chain" => a.chain(),
+        b"stamp" => a.stamp(),
+        b"time" => a.time(),
         b"tools-plain"
             if a.read_file("report.txt").0 == status::NO_ACCESS
                 && a.propose(b"image").0 == status::NO_ACCESS =>

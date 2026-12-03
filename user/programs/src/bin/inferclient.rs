@@ -38,6 +38,8 @@
 //!   9 (the service's `NO_MODEL`) are refused; "hello
 //!   hello" with the test model gives the host's text; `RESULT` is the
 //!   service's record; `ORIGIN` is `NOT_FOUND` for it (#369).
+//! - 7 (#387): what the model broker adds to S1's first token; handle 4
+//!   is the broker in front of the same service ([`overhead`]).
 
 #![no_std]
 #![no_main]
@@ -783,6 +785,129 @@ fn s1(f: &mut u64) {
     report(f, "S1: the text is the host's", text == want);
 }
 
+/// Mode 7's handle 4: the model broker, as its client 2 (#387).
+const BROKER: Handle = 4;
+
+/// S1's first token through `to` (the service or the broker), the model
+/// loaded: microseconds from sending `GENERATE` (one new token) to the
+/// answer of the `NEXT` that holds it, at this client, and its text.
+fn first_token(to: Handle, reply: Handle, prompt_len: u32) -> Option<(u64, Vec<u8>)> {
+    let generate = Request::Generate {
+        model: 1,
+        max_new: 1,
+        prompt_len,
+    };
+    let start = uptime();
+    let (r, n) = call_to(to, reply, generate, GENERATE_US);
+    let session = Started::parse(&r[..n])?.session;
+    let mut text = Vec::new();
+    let mut at = None;
+    loop {
+        let (r, n) = call_to(to, reply, Request::Next { session }, NEXT_US);
+        let t = Tokens::parse(&r[..n])?;
+        at.get_or_insert_with(|| uptime() - start);
+        text.extend_from_slice(t.text);
+        if t.stop.is_some() {
+            return Some((at?, text));
+        }
+    }
+}
+
+/// Appends `hundredths` as a signed decimal with two places.
+fn hundredths(out: &mut Vec<u8>, hundredths: i64) {
+    if hundredths < 0 {
+        out.push(b'-');
+    }
+    let n = hundredths.unsigned_abs();
+    decimal(out, n / 100);
+    out.push(b'.');
+    out.extend_from_slice(&[b'0' + (n / 10 % 10) as u8, b'0' + (n % 10) as u8]);
+}
+
+/// Mode 7 (#387, tenants.md's budget): what the model broker adds to S1's
+/// first token. Handles as mode 3, and 4 the broker (client 2) in front
+/// of the same service. Loads model 1 directly, then takes S1's first
+/// token five times, directly, through the broker, directly, through the
+/// broker, directly, so neither path is always first; each must start the
+/// host's text. Prints the times and `bench broker_first_token_overhead
+/// <p> %`: the broker's mean over the direct mean, less 100 %.
+fn overhead(f: &mut u64) {
+    let Ok(reply) = endpoint_create() else {
+        report(f, "create a reply endpoint", false);
+        return;
+    };
+    let (prompt, want) = (read(reply, b"s1.prompt"), read(reply, b"s1.expected"));
+    report(
+        f,
+        "read the S1 prompt and the host's text",
+        prompt.is_some() && want.is_some(),
+    );
+    let (Some(prompt), Some(want)) = (prompt, want) else {
+        return;
+    };
+    let mut msg = [0u8; 32];
+    let n = encode(&Request::Attach { len: 4096 }, &mut msg).unwrap_or(0);
+    let buffers = [SERVICE, BROKER].map(|to| attach(to, &msg[..n], 4096));
+    let [Some(direct), Some(brokered)] = buffers else {
+        report(
+            f,
+            "attach a prompt buffer to the service and the broker",
+            false,
+        );
+        return;
+    };
+    // Load the model directly, outside every timed request.
+    direct.write_bytes(0, b"Hi");
+    report(
+        f,
+        "S1: load model 1",
+        first_token(SERVICE, reply, 2).is_some(),
+    );
+    direct.write_bytes(0, &prompt);
+    brokered.write_bytes(0, &prompt);
+    let mut times = [0u64; 5];
+    let mut same = true;
+    for (i, time) in times.iter_mut().enumerate() {
+        let to = if i % 2 == 0 { SERVICE } else { BROKER };
+        match first_token(to, reply, prompt.len() as u32) {
+            Some((us, text)) => {
+                *time = us;
+                same &= !text.is_empty() && want.starts_with(&text);
+            }
+            None => same = false,
+        }
+    }
+    report(
+        f,
+        "S1's first token, directly and through the broker, starts the host's text",
+        same,
+    );
+    if !same {
+        return;
+    }
+    let mut line = Vec::from(&b"S1 first token"[..]);
+    for (i, us) in times.iter().enumerate() {
+        line.extend_from_slice(if i % 2 == 0 {
+            b", direct "
+        } else {
+            b", broker "
+        });
+        decimal(&mut line, *us);
+        line.extend_from_slice(b" us");
+    }
+    let _ = debug_write(CONSOLE, &line);
+    // The means: three direct, two through the broker.
+    let direct = (times[0] + times[2] + times[4]) as i64;
+    let broker = (times[1] + times[3]) as i64;
+    let mut line = Vec::from(&b"bench broker_first_token_overhead "[..]);
+    hundredths(
+        &mut line,
+        (3 * broker - 2 * direct) * 10_000 / (2 * direct).max(1),
+    );
+    line.extend_from_slice(b" %");
+    let _ = debug_write(CONSOLE, &line);
+}
+
 /// Generates [`PROMPT`] with the test model and pulls every token: the
 /// text, or `None` if any step failed.
 fn pull(reply: Handle) -> Option<Vec<u8>> {
@@ -944,6 +1069,7 @@ fn main(arg: u64) -> u64 {
         4 => supervised(&mut f),
         5 => admission(&mut f),
         6 => broker(&mut f),
+        7 => overhead(&mut f),
         _ => f = 0xbad,
     }
     f

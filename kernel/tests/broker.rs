@@ -23,7 +23,9 @@
 //! and checks after the boot that its log holds every redaction marker
 //! and none of the planted secrets, and that the trail records each
 //! remote call with its tokens, agent, and owner, the fallback as `f2`,
-//! and the key nowhere.
+//! and the key nowhere. `remoter` logs the time of 32's and 33's requests,
+//! and the mock provider its own time of each, for `cargo xtask bench
+//! remote` (#387).
 //!
 //! `init` sends the broker `RELEASE` for `inferclient`'s badge when it
 //! exits. Then every live service must hold exactly its manifest: the broker its

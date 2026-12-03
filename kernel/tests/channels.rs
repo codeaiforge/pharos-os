@@ -17,7 +17,10 @@
 //! which no longer runs, until it pauses, and the kernel stops it there,
 //! as `trust`'s `stop` does: the runtime must end the paused request and
 //! the attempt within a second. `cargo xtask` checks each pause is
-//! recorded once at its start and once at its end.
+//! recorded once at its start and once at its end. Last (#387),
+//! `spammer`'s `stamp` and `outsider`'s `time` time one durable message's
+//! send and receive calls: the client prints `bench durable_message` for
+//! `cargo xtask bench durable`.
 //! Runs under UEFI (D-009).
 
 #![no_std]
@@ -140,6 +143,7 @@ fn run(t: &mut TestRun) {
         "a message kept across a runtime restart is delivered again until acknowledged",
         "a chain past its depth budget is refused",
         "a stop ends an agent paused on a full channel",
+        "a durable message is sent and received, each call timed",
     ] {
         let want = alloc::format!("ok {step}");
         t.check(step, passed.iter().any(|l| l == want.as_bytes()));
