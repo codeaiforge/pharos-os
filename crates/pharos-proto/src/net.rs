@@ -55,6 +55,12 @@ pub mod op {
     /// Version 2: `TCP_READ` answered at once: `NOT_FOUND` if nothing has
     /// arrived (or it is still connecting).
     pub const TCP_POLL: u8 = 13;
+    /// Version 2: deferred until one of the client's connections has news
+    /// (#389): its state changed, more bytes arrived, or a full send
+    /// buffer has room again; answered at once if there was news since the
+    /// last answer. The reply is `[OK]`, and says only "poll now": the TLS
+    /// service waits for it instead of polling on a timer.
+    pub const TCP_WAIT: u8 = 14;
 }
 
 pub const OK: u8 = status::OK;
@@ -174,6 +180,7 @@ pub enum Request<'a> {
         offset: u32,
         max: u32,
     },
+    TcpWait,
     AllowTcp {
         client: u16,
         dests: Allowed,
@@ -220,6 +227,7 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Refused> {
             range(&mut r).map(|(conn, offset, max)| Request::TcpRead { conn, offset, max })
         }
         op::TCP_CLOSE if tcp => r.u8().map(|conn| Request::TcpClose { conn }),
+        op::TCP_WAIT if tcp => Some(Request::TcpWait),
         op::ALLOW_TCP if tcp => {
             allowed(&mut r).map(|(client, dests)| Request::AllowTcp { client, dests })
         }
@@ -296,6 +304,7 @@ pub fn encode(req: &Request<'_>, out: &mut [u8]) -> Option<usize> {
             w.u32(offset)?;
             w.u32(max)?;
         }
+        Request::TcpWait => w.bytes(&[TCP_VERSION, op::TCP_WAIT])?,
     }
     Some(w.len())
 }
@@ -444,6 +453,7 @@ mod tests {
                 offset: 2048,
                 max: 8192,
             },
+            Request::TcpWait,
             Request::AllowTcp {
                 client: 40_100,
                 dests: Allowed::new(&[([10, 0, 2, 2], 443); MAX_ALLOWED]).unwrap(),
@@ -462,6 +472,7 @@ mod tests {
                     | Request::TcpClose { .. }
                     | Request::TcpConnect { .. }
                     | Request::TcpPoll { .. }
+                    | Request::TcpWait
                     | Request::AllowTcp { .. }
             );
             assert_eq!(
@@ -528,7 +539,13 @@ mod tests {
             Err(Refused::Bad),
             "no connection"
         );
-        // Bytes 0-15 reach every operation, the TCP ones (7-13) included.
+        assert_eq!(
+            parse(&[VERSION, op::TCP_WAIT]),
+            Err(Refused::Bad),
+            "TCP_WAIT needs version 2"
+        );
+        assert_eq!(parse(&[TCP_VERSION, op::TCP_WAIT]), Ok(Request::TcpWait));
+        // Bytes 0-15 reach every operation, the TCP ones (7-14) included.
         crate::fuzz(100_000, 16, |m| {
             let mut v = [0u8; 302];
             v[0] = if m.first().is_some_and(|b| b & 1 == 0) {

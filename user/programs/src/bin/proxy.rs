@@ -8,7 +8,9 @@
 //!   taken, and every `TCP_POLL` answered with a count of `u32::MAX`, far
 //!   more than was asked for (F1);
 //! - the success outcome of an intent naming `dest 5` is refused with
-//!   `UNWRITABLE`, as from a full trail (F5).
+//!   `UNWRITABLE`, as from a full trail (F5);
+//! - `TCP_WAIT` (#389) is refused with `BAD_REQUEST`, so the TLS service
+//!   behind it polls on its timer, as with a network service without it.
 //!
 //! The TLS service shares its buffer without `GRANT`, so the proxy cannot
 //! pass it on: it attaches a buffer of its own at the network service and
@@ -86,6 +88,10 @@ fn main(_: u64) -> u64 {
                     conn: FAKE, len, ..
                 }) => Some(&encode_count(net::OK, len)),
                 Ok(NetRequest::TcpClose { conn: FAKE }) => Some(&[net::OK]),
+                // Refused (#389): passed on, it would hold the proxy, and
+                // every other request of the TLS service's, in the network
+                // service's deferred answer. The TLS service then polls.
+                Ok(NetRequest::TcpWait) => Some(&[status::BAD_REQUEST]),
                 _ => None,
             },
             2 => match audit::parse(msg) {

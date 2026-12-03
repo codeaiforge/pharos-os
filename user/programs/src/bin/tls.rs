@@ -17,6 +17,10 @@
 //! (`NO_RANDOM`, `NO_CLOCK`, `NO_AUDIT`) before a byte is sent. The
 //! network service is polled (`TCP_POLL`, `TCP_CONNECT`): a deferred call
 //! would stop this single-threaded service from answering anyone else.
+//! Between polls it waits for news from the network service (`TCP_WAIT`,
+//! #389) in a call whose reply endpoint is its own: the news or a
+//! client's request, whichever comes first, ends the wait. A network
+//! service that refuses `TCP_WAIT` is polled every [`TICK_US`] instead.
 
 #![no_std]
 #![no_main]
@@ -76,7 +80,8 @@ const HANDSHAKE_US: u64 = 10_000_000;
 /// this long is closed (tls.md, budgets; review F3, #274); a nonzero
 /// argument sets it in seconds instead (the `tls` kernel's 3, #277).
 const IDLE_US: u64 = 60_000_000;
-/// How often open connections are polled.
+/// How often open connections are polled when the network service does
+/// not answer `TCP_WAIT` (#389).
 const TICK_US: u64 = 10_000;
 /// How long the network and audit services may take to answer.
 const CALL_US: u64 = 1_000_000;
@@ -164,6 +169,9 @@ struct Service {
     net_buffer: Option<Mapped>,
     reply: Handle,
     idle_us: u64,
+    /// The network service answers `TCP_WAIT` (#389); false once it
+    /// refuses it.
+    waits: bool,
 }
 
 fn say(msg: &[u8]) {
@@ -234,6 +242,53 @@ impl Service {
         let mut out = [0u8; 256];
         let len = self.call(NET, &msg[..n], &mut out)?;
         Some((out, len))
+    }
+
+    /// When the next deadline of a live connection passes: a handshake's,
+    /// or an open connection's idle time (`poll` ends both).
+    fn next_deadline(&self) -> u64 {
+        let live = self.conns.iter().flatten();
+        live.filter_map(|c| match c.phase {
+            Phase::Handshake { deadline, .. } => Some(deadline),
+            Phase::Open => Some(c.active + self.idle_us),
+            Phase::Dead => None,
+        })
+        .min()
+        .unwrap_or(u64::MAX)
+    }
+
+    /// Waits while connections are live (#389): for news from the network
+    /// service (`TCP_WAIT`, its reply on [`SERVICE`]), a client's request,
+    /// or the next deadline, whichever comes first. A wait that cannot be
+    /// made is a receive for at most [`TICK_US`], as before `TCP_WAIT`.
+    fn wait(&mut self, buf: &mut [u8; 256]) -> Result<Received, pharos_user::Error> {
+        let left = self.next_deadline().saturating_sub(uptime()).max(1);
+        let mut msg = [0u8; 8];
+        let n = net::encode(&NetRequest::TcpWait, &mut msg).unwrap_or(0);
+        if !self.waits || n == 0 {
+            return receive_timeout(SERVICE, buf, TICK_US.min(left));
+        }
+        match call_timeout(NET, &msg[..n], SERVICE, buf, left) {
+            // The network service's answer: it comes through the call's
+            // one-shot reply, so with no capability and this endpoint's own
+            // badge, 0; a client's request carries its reply capability.
+            Ok(Received::Message {
+                len,
+                cap: 0,
+                badge: 0,
+            }) => {
+                if buf.get(..len) != Some(&[net::OK][..]) {
+                    say(b"tls: the network service refused TCP_WAIT; polling instead");
+                    self.waits = false;
+                }
+                Ok(Received::Notification(0))
+            }
+            // A request already waits here.
+            Err(pharos_user::Error::InUse) => receive_timeout(SERVICE, buf, 0),
+            Err(pharos_user::Error::TimedOut) => Err(pharos_user::Error::TimedOut),
+            Err(_) => receive_timeout(SERVICE, buf, TICK_US.min(left)),
+            other => other,
+        }
     }
 
     /// Records how an `OPEN` ended: the intent's outcome, or on a quiet
@@ -800,6 +855,7 @@ fn main(arg: u64) -> u64 {
             0 => IDLE_US,
             s => s.saturating_mul(1_000_000),
         },
+        waits: true,
     };
     if send(REPORT, b"ready", 0, 0, 0).is_err() {
         return 1;
@@ -808,8 +864,12 @@ fn main(arg: u64) -> u64 {
     let mut out = [0u8; 256];
     loop {
         let live = (s.conns.iter().flatten()).any(|c| !matches!(c.phase, Phase::Dead));
-        let wait = if live { TICK_US } else { pharos_user::FOREVER };
-        match receive_timeout(SERVICE, &mut buf, wait) {
+        let got = if live {
+            s.wait(&mut buf)
+        } else {
+            receive_timeout(SERVICE, &mut buf, pharos_user::FOREVER)
+        };
+        match got {
             Ok(Received::Message { len, cap, badge }) => {
                 let n = len.min(buf.len());
                 let msg = buf;

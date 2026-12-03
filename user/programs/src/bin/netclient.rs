@@ -698,6 +698,18 @@ fn tcp(reply: Handle) -> u64 {
                 max: HELLO.len() as u32,
             })
         };
+        // `TCP_WAIT` (#389): answered when the connection has news (it
+        // connected, the echo came), never by running out its time.
+        let wait = || {
+            let mut msg = [0u8; 8];
+            let n = encode(&Request::TcpWait, &mut msg).unwrap_or(0);
+            let mut out = [0u8; 8];
+            match pharos_user::call_timeout(NET, &msg[..n], reply, &mut out, 2_000_000) {
+                Ok(pharos_user::Received::Message { len: 1, .. }) => out[0] == OK,
+                _ => false,
+            }
+        };
+        let mut woken = true;
         // Writes take nothing until it is connected; then the echo.
         let mut sent = false;
         let mut back = None;
@@ -714,10 +726,15 @@ fn tcp(reply: Handle) -> u64 {
                     back = Some(n);
                     break;
                 }
-                Some((NOT_FOUND, _)) => pharos_user::sleep(10_000),
+                Some((NOT_FOUND, _)) => woken &= wait(),
                 _ => break,
             }
         }
+        report(
+            &mut f,
+            "tcper: TCP_WAIT answers OK when the connection has news",
+            woken && back.is_some(),
+        );
         let mut echo = [0u8; HELLO.len()];
         buffer.read_bytes(2048, &mut echo);
         report(

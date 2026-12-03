@@ -323,11 +323,13 @@ const BOOT_ENTRIES: [Service; 9] = [
 
 /// The TLS service's capabilities (tls.md): its device, its endpoint, the
 /// root filesystem for its roots, the network service, then the audit
-/// service when the table has one.
+/// service when the table has one. Its endpoint with `SEND` too: it is the
+/// reply endpoint of its `TCP_WAIT` calls, so a client's request ends the
+/// wait (#389).
 const TLS_CAPS: [Give; 6] = [
     CONSOLE,
     device(VIRTIO_RNG, 0),
-    receive(Ep::Tls),
+    give(Object::Endpoint(Ep::Tls), RECEIVE | SEND, Badge::None),
     REPORT,
     ROOT,
     send(Ep::Net, TLS_NET_PORT),

@@ -27,7 +27,7 @@ use pharos_kernel::{fs, ipc, kprintln, mm, pci, process, sched, storage, time};
 pharos_kernel::test_kernel!(run);
 
 /// Client steps that must pass.
-const STEPS: [&str; 37] = [
+const STEPS: [&str; 38] = [
     "echoer: registered",
     "sender: non-blocking send with nobody waiting: WOULD_BLOCK",
     "sender: ping 10.0.2.2 answered",
@@ -55,6 +55,7 @@ const STEPS: [&str; 37] = [
     "tcper: a destination not listed for TCP refused with NO_ACCESS",
     "tcper: a listed port nothing listens on answers REFUSED",
     "tcper: TCP_CONNECT answers at once with a connection",
+    "tcper: TCP_WAIT answers OK when the connection has news",
     "tcper: TCP_POLL gets the echo, NOT_FOUND until then",
     "tcper: TCP_POLL on a refused TCP_CONNECT answers REFUSED",
     "tcper: a refused TCP_CONNECT closed unpolled frees its slot, five times",

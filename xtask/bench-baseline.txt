@@ -15,13 +15,14 @@
 # `cargo xtask bench <name> --runs 15` under KVM, the median of 15 boots
 # (stop_all_kvm and agents_busy: the worst of 15, as `bench tenants`
 # reports them; broker_first_token_overhead with PHAROS_MODEL set to
-# qwen2.5-0.5b-instruct-q8_0.gguf). remote_request is over its 100 ms
-# ceiling (#389): its line tracks regressions until that is fixed.
+# qwen2.5-0.5b-instruct-q8_0.gguf). remote_request was 113.1 ms, over its
+# 100 ms ceiling; its line is the 15-boot median after #389's TCP_WAIT
+# (runs 58.3 to 88.5 ms).
 ipc_round_trip 1849 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
 agents_busy 0 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
 tenant_memory 188 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
 stop_all_kvm 20.3 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
 durable_message 5.3 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
 boot_system_ready 2293.7 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
-remote_request 113.1 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
+remote_request 62.2 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz
 broker_first_token_overhead -0.1 Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz

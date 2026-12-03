@@ -25,6 +25,7 @@ use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use pharos_programs::net::wait::{Seen, Wait, Waiter, news};
 use pharos_programs::net::{OUR_IP, STATS, stat};
 use pharos_programs::virtio_net::Net;
 use pharos_proto::net::{
@@ -165,6 +166,8 @@ struct Client {
     icmp: SocketHandle,
     /// The shared buffer for TCP data (`ATTACH`).
     buffer: Option<Mapped>,
+    /// Its `TCP_WAIT` (#389).
+    wait: Waiter<Handle>,
 }
 
 struct Read {
@@ -187,6 +190,8 @@ struct Conn {
     /// When the client closed it (it is no longer the client's).
     closed: Option<u64>,
     active: u64,
+    /// What [`Service::notice`] last saw of it (#389).
+    seen: Seen<tcp::State>,
 }
 
 struct Service {
@@ -273,6 +278,7 @@ impl Service {
             udp,
             icmp,
             buffer: None,
+            wait: Waiter::new(),
         });
         Some(self.clients.len() - 1)
     }
@@ -502,6 +508,12 @@ impl Service {
             read: None,
             closed: None,
             active: t,
+            seen: Seen {
+                state: tcp::State::SynSent,
+                refused: false,
+                queued: 0,
+                writable: false,
+            },
         });
         if !deferred {
             // At most MAX_CONNS (16) slots.
@@ -723,6 +735,14 @@ impl Service {
                 let out = self.tcp_poll(port, conn, offset, max);
                 answer(&mut self.stats, reply, &out);
             }
+            Request::TcpWait => match self.clients[i].wait.wait(reply) {
+                Wait::Now(reply) => answer(&mut self.stats, reply, &[OK]),
+                Wait::Kept(old) => {
+                    if let Some(old) = old {
+                        let _ = delete(old);
+                    }
+                }
+            },
             Request::TcpWrite { conn, offset, len } => {
                 let out = self.tcp_write(port, conn, offset, len);
                 answer(&mut self.stats, reply, &out);
@@ -768,6 +788,43 @@ impl Service {
                 answer(&mut self.stats, reply, &[status]);
             }
             Request::Allow { .. } | Request::AllowTcp { .. } | Request::Attach { .. } => {}
+        }
+    }
+
+    /// Tells each client with a `TCP_WAIT` whose connections have news
+    /// since the last look (#389). A wait whose call already ended (its
+    /// reply is revoked) is told at the client's next `TCP_WAIT`.
+    fn notice(&mut self) {
+        let mut owners = [0u16; MAX_CONNS];
+        let mut n = 0;
+        for conn in self.conns.iter_mut().flatten() {
+            if conn.closed.is_some() {
+                continue;
+            }
+            let socket = self.sockets.get::<tcp::Socket>(conn.socket);
+            let now = Seen {
+                state: socket.state(),
+                refused: conn.refused,
+                queued: socket.recv_queue(),
+                writable: socket.can_send(),
+            };
+            if news(&conn.seen, &now) && !owners[..n].contains(&conn.owner) {
+                owners[n] = conn.owner;
+                n += 1;
+            }
+            conn.seen = now;
+        }
+        for owner in &owners[..n] {
+            let Some(c) = self.clients.iter_mut().find(|c| c.port == *owner) else {
+                continue;
+            };
+            if let Some(reply) = c.wait.news() {
+                // Not counted as a dropped reply: the client moved on.
+                if try_send(reply, &[OK]).is_err() {
+                    c.wait.missed();
+                }
+                let _ = delete(reply);
+            }
         }
     }
 
@@ -882,5 +939,6 @@ fn main(_: u64) -> u64 {
         s.serve();
         // Replies and data `serve` queued go out now, not at the next event.
         s.iface.poll(now(), &mut s.dev, &mut s.sockets);
+        s.notice();
     }
 }

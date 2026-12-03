@@ -109,3 +109,131 @@ pub mod stat {
     /// Datagrams dropped from a full client queue.
     pub const QUEUE_FULL: usize = 5;
 }
+
+/// `TCP_WAIT` (#389, tls.md, networking.md): how the network service tells
+/// a client that one of its TCP connections has news, so the TLS service
+/// waits for that instead of polling on a timer. Host-tested; the service
+/// keeps one [`Waiter`] per client and one [`Seen`] per connection.
+pub mod wait {
+    /// What the service last saw of a connection: its TCP state (any
+    /// comparable value), whether it was refused, the bytes waiting to be
+    /// read, and whether its send buffer had room.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Seen<S> {
+        pub state: S,
+        pub refused: bool,
+        pub queued: usize,
+        pub writable: bool,
+    }
+
+    /// Whether `now` is news after `before`: a new state, a refusal, more
+    /// bytes to read, or room to send after none. Fewer bytes to read (the
+    /// client read them) and a send buffer filling up are not: they are
+    /// the client's own doing.
+    pub fn news<S: PartialEq>(before: &Seen<S>, now: &Seen<S>) -> bool {
+        now.state != before.state
+            || now.refused != before.refused
+            || now.queued > before.queued
+            || (now.writable && !before.writable)
+    }
+
+    /// What to do with a `TCP_WAIT`.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Wait<H> {
+        /// Answer it at once: there was news since the last answer.
+        Now(H),
+        /// Kept until news; a replaced older reply (its call has ended,
+        /// since a client makes one call at a time) is to be let go.
+        Kept(Option<H>),
+    }
+
+    /// One client's `TCP_WAIT`: the reply kept, or news not yet told.
+    #[derive(Debug, Default)]
+    pub struct Waiter<H> {
+        reply: Option<H>,
+        pending: bool,
+    }
+
+    impl<H> Waiter<H> {
+        pub const fn new() -> Self {
+            Self {
+                reply: None,
+                pending: false,
+            }
+        }
+
+        /// A `TCP_WAIT` with reply capability `reply`.
+        pub fn wait(&mut self, reply: H) -> Wait<H> {
+            if core::mem::take(&mut self.pending) {
+                return Wait::Now(reply);
+            }
+            Wait::Kept(self.reply.replace(reply))
+        }
+
+        /// News: the kept reply to answer, if any; else it is told at the
+        /// next `TCP_WAIT`.
+        pub fn news(&mut self) -> Option<H> {
+            let reply = self.reply.take();
+            self.pending |= reply.is_none();
+            reply
+        }
+
+        /// The answer [`Self::news`] gave could not be delivered (the
+        /// client's call had already ended): told at the next `TCP_WAIT`,
+        /// so no news is lost between a poll and a wait.
+        pub fn missed(&mut self) {
+            self.pending = true;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn seen(state: u8, refused: bool, queued: usize, writable: bool) -> Seen<u8> {
+            Seen {
+                state,
+                refused,
+                queued,
+                writable,
+            }
+        }
+
+        #[test]
+        fn news_is_a_change_from_outside() {
+            let before = seen(1, false, 10, true);
+            assert!(!news(&before, &before), "nothing new");
+            assert!(news(&before, &seen(2, false, 10, true)), "a new state");
+            assert!(news(&before, &seen(1, true, 10, true)), "refused");
+            assert!(news(&before, &seen(1, false, 11, true)), "more bytes");
+            assert!(
+                !news(&before, &seen(1, false, 0, true)),
+                "read by the client"
+            );
+            assert!(
+                !news(&before, &seen(1, false, 10, false)),
+                "the client filled it"
+            );
+            let full = seen(1, false, 10, false);
+            assert!(news(&full, &before), "room again");
+        }
+
+        #[test]
+        fn a_wait_ends_at_news_and_none_is_lost() {
+            let mut w = Waiter::new();
+            assert_eq!(w.wait(1), Wait::Kept(None), "nothing yet: kept");
+            assert_eq!(w.news(), Some(1), "news answers the kept reply");
+            assert_eq!(w.news(), None, "news with no wait is kept");
+            assert_eq!(w.wait(2), Wait::Now(2), "and told at the next wait");
+            assert_eq!(w.wait(3), Wait::Kept(None), "told once");
+            assert_eq!(w.wait(4), Wait::Kept(Some(3)), "a newer wait replaces it");
+            assert_eq!(w.news(), Some(4));
+            w.missed();
+            assert_eq!(
+                w.wait(5),
+                Wait::Now(5),
+                "an answer not delivered is not lost"
+            );
+        }
+    }
+}
