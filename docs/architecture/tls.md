@@ -101,7 +101,7 @@ flowchart TB
 ### The TLS service and `tls` v1
 
 - **Started by `init`** after the network and audit services, with: its endpoint; `SEND` on the network service with TCP destinations; `SEND` on `audit` (client 4); the virtio-rng device; the root set (below); and a page limit. No store capability and no device but virtio-rng. *As built (#271),* in handle order: the console, the virtio-rng device, `RECEIVE` on its endpoint, the report endpoint, `READ` on the root filesystem, the network service (badged port 40443), and the audit service as client 4 (without it every `OPEN` is `NO_AUDIT`).
-- **A client's capability** is `SEND` on the TLS service's endpoint, badged by `init` with a client number (1–8). In M6.1 only services and test programs get one; the agent runtime gets none, so no agent reaches HTTPS before the egress gateway (M6.2).
+- **A client's capability** is `SEND` on the TLS service's endpoint, badged by `init` with a client number (1–8). In M6.1 only services and test programs get one; the agent runtime gets none, so no agent reaches HTTPS before the egress gateway (M6.2). Since #282 the gateway is client 1, and agents reach HTTPS only through it ([gateway.md](gateway.md)).
 - **Destinations come from `init`, never from the client.** `ALLOW` (badge 0 only) sets, for one client, destination *i*: an address, a port, and the server name used both for SNI and for the certificate check (at most 64 bytes, a DNS name; no IP-address names). A client opens a connection by **index**, so it can neither name another host nor make the service check a certificate against a name of its choosing. There is no DNS.
 - **Operations** (each request starts with the version, 1):
 

@@ -17,7 +17,7 @@ Each document's own Status section says what is **implemented**, **placeholder**
 - [System calls and IPC](syscalls-ipc.md) — processes, the system-call interface, capabilities, and IPC (M2.7, D-004, D-012, D-014).
 - [The user execution environment](user-environment.md) — vector state, user memory, timeouts, and shared memory for user programs (M3.0, D-016).
 - [DMA isolation](iommu.md) — a VT-d driver for QEMU's `intel-iommu`: one domain per device, blocked by default (M5.2, D-044; implemented).
-- [Release integrity](release-integrity.md) — the per-VM device secret, the signed audit head, the slot record's MAC, Secure Boot, and signed release artifacts (M5.5, D-047; design approved, implementation planned).
+- [Release integrity](release-integrity.md) — the per-VM device secret, the signed audit head, the slot record's MAC, Secure Boot, and signed release artifacts (M5.5, D-047; design approved, implemented).
 
 **System services**
 
@@ -25,16 +25,16 @@ Each document's own Status section says what is **implemented**, **placeholder**
 - [Drivers and device access](drivers.md) — Rust user programs and the ELF loader, PCI discovery, device interrupts, MMIO and DMA capabilities, virtio drivers, and hotplug (M2.9, M4.4; D-008).
 - [Processes and system services](services.md) — process creation from user space, badges, notifications, `init`, supervision, manifests, configuration, and health (M2.10, M4.1–M4.6; D-015, D-026 to D-031).
 - [Networking](networking.md) — the virtio-net driver, the minimal network stack, network capabilities, and the host test endpoint (M2.10, D-015).
-- [TCP and TLS](tls.md) — smoltcp in the network service, the TLS service, its interface, the pinned roots, time, randomness, and the new trust boundary (M6.1, D-034; accepted, planned).
-- [The credential vault and the egress gateway](gateway.md) — secrets from the host at each boot, the vault, routes, the gateway's HTTP/1.1, injection and stripping, and the new trust boundary (M6.2, D-035; accepted, planned).
-- [Identity, owners, and actor resolution](identity.md) — people in the store, changed only from the trusted path; `login` with a passphrase; an owner for every agent; roles as data only; actors resolved from the trail (M6.5, D-038; accepted, planned).
-- [Payload approval, four eyes, and timeouts](approval.md) — every byte of a payload paged on `trust`; its SHA-256 approved and checked where the bytes leave; routes marked `none`, `one`, or `two`; two distinct approvers, neither the requester; no answer denies (M6.4, D-037; accepted, planned).
+- [TCP and TLS](tls.md) — smoltcp in the network service, the TLS service, its interface, the pinned roots, time, randomness, and the new trust boundary (M6.1, D-034; accepted, implemented).
+- [The credential vault and the egress gateway](gateway.md) — secrets from the host at each boot, the vault, routes, the gateway's HTTP/1.1, injection and stripping, and the new trust boundary (M6.2, D-035; accepted, implemented).
+- [Identity, owners, and actor resolution](identity.md) — people in the store, changed only from the trusted path; `login` with a passphrase; an owner for every agent; roles as data only; actors resolved from the trail (M6.5, D-038; accepted, implemented).
+- [Payload approval, four eyes, and timeouts](approval.md) — every byte of a payload paged on `trust`; its SHA-256 approved and checked where the bytes leave; routes marked `none`, `one`, or `two`; two distinct approvers, neither the requester; no answer denies (M6.4, D-037; accepted, implemented).
 - [Runtime policy](policy.md) — signed, versioned bundles within the compiled ceilings; the diff on the trusted console; applied on a yes (M6.6, D-039; accepted, implemented).
 - [Evidence](evidence.md) — the `evidence` service streams records and signed heads through a quiet gateway route to a collector off the host; OTLP, the report, and the verifier on the host (M6.7, D-040; accepted, implemented).
-- [The read-only dashboard](dashboard.md) — a static page from the collector's copy, outside the trusted base: agents, grants, pending approvals, spend, refusals, drift, and narrowing proposals approved only through `trust` (M6.8, D-040; accepted, planned).
-- [The model broker](broker.md) — an unprivileged `broker` in front of the inference service: local models passed on, remote ones from a compiled table through the gateway, every prompt redacted before it leaves, the model that answered recorded (M6.9, D-041; accepted, planned).
-- [Tenants, durable channels, and the performance budget](tenants.md) — one `agents` runtime per tenant with its own endpoint and badges, durable channels with acknowledged offsets, runtime-set correlation and depth, idempotency keys for gateway actions, backpressure as a pause, the measured budget and its tracking, SMP deferred (M6.10, D-042; accepted, planned).
-- [The foreign-agent bridge](bridge.md) — a Linux guest with no network, one virtio-serial port joined by a host socket, the bridge service and `BIND`, frames, the launch tool's checks, and the guest image (M6.3, D-036; accepted, planned).
+- [The read-only dashboard](dashboard.md) — a static page from the collector's copy, outside the trusted base: agents, grants, pending approvals, spend, refusals, drift, and narrowing proposals approved only through `trust` (M6.8, D-040; accepted, implemented).
+- [The model broker](broker.md) — an unprivileged `broker` in front of the inference service: local models passed on, remote ones from a compiled table through the gateway, every prompt redacted before it leaves, the model that answered recorded (M6.9, D-041; accepted, implemented).
+- [Tenants, durable channels, and the performance budget](tenants.md) — one `agents` runtime per tenant with its own endpoint and badges, durable channels with acknowledged offsets, runtime-set correlation and depth, idempotency keys for gateway actions, backpressure as a pause, the measured budget and its tracking, SMP deferred (M6.10, D-042; accepted, implemented (#378–#385) except the metrics that need new benchmark kernels, which are planned).
+- [The foreign-agent bridge](bridge.md) — a Linux guest with no network, one virtio-serial port joined by a host socket, the bridge service and `BIND`, frames, the launch tool's checks, and the guest image (M6.3, D-036; accepted, implemented).
 
 **AI and agents**
 

@@ -109,8 +109,8 @@ Implemented in `ipc` (endpoint queues, host-tested) and `syscall` (#41). A block
 - **`send(endpoint, buffer, len, cap, rights)`:**
   - copies the message into a kernel buffer owned by the sending thread;
   - blocks until a receiver takes it, or hands it over at once if a receiver is waiting.
-- **`receive(endpoint, buffer, max_len)`:**
-  - blocks until a message arrives, then copies it out;
+- **`receive(endpoint, buffer, max_len, timeout)`:**
+  - blocks until a message arrives, then copies it out; the timeout is in microseconds (`u64::MAX` forever, 0 do not block; M3.0), and nothing arriving by then returns `TIMED_OUT`;
   - returns its length and, if a capability came with it, its new handle (in `rdx` as `len | handle << 32`).
 - **Badges and notifications (M2.10, #60; [services.md](services.md)):**
   - every message carries the 24-bit badge of the capability it was sent through, in bits 40–63 of `receive`'s value. `send` sets a badge on the capability it passes (bits 32–55 of its rights argument) if that capability has none;

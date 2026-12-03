@@ -1,6 +1,6 @@
 # Architecture
 
-This document has three parts: what is **implemented** in v0.5.0, component by component; the implemented architecture (its layers, boundaries, and capability model); and the **planned** agent cell of [D-033](decision-log.md#d-033-repositioning-pharos-as-an-agent-cell-and-authority-broker-and-the-three-tiers): the broker and the three tiers, rewritten in M6.0 (#265). [How Pharos works](../architecture/overview.md) shows how the implemented parts interact; the [vision](vision.md) says why, and the [comparison](comparison.md) how it differs from the alternatives.
+This document has three parts: what is **implemented** in v0.5.0, component by component; the implemented architecture (its layers, boundaries, and capability model); and the agent cell of [D-033](decision-log.md#d-033-repositioning-pharos-as-an-agent-cell-and-authority-broker-and-the-three-tiers): the broker and the three tiers, rewritten in M6.0 (#265), **implemented** in Phase 6 except the parts labelled **planned**. [How Pharos works](../architecture/overview.md) shows how the implemented parts interact; the [vision](vision.md) says why, and the [comparison](comparison.md) how it differs from the alternatives.
 
 ## Implemented architecture
 
@@ -106,9 +106,9 @@ Agents start with no authority. The user or a policy grants specific capabilitie
 
 The kernel style is decided (decision D-004, accepted 2026-10-27): a **capability-based microkernel**. The kernel keeps address spaces, threads and scheduling, IPC, capabilities, and interrupt delivery, while drivers, filesystems, networking, and AI services run in user space. Inside the kernel, `unsafe` code is confined to a small hardware layer. The decision, its IPC budget, the evidence that would reopen it, and the constraints it places on kernel code are in the [decision log](decision-log.md#d-004-kernel-architecture-and-privilege-boundaries).
 
-## Planned: the agent cell (D-033)
+## The agent cell (D-033)
 
-Everything in this section is **planned, not implemented**. Each part names its milestone and its open decision record; the design is decided in that record, so what follows is the shape D-033 sets, not the design.
+The broker's parts for M6.1 to M6.9 are **implemented**; M6.10's are **implemented** in part (the milestone is current); Tier 2 (WASM, M7.5) and Pharos as the hypervisor (M8.2) are **planned**. Each part names its milestone and its decision record; the design is decided in that record, so what follows is the shape D-033 sets, not the design.
 
 ### The cell
 
@@ -211,23 +211,23 @@ Drawn from the code on `main`: the solid parts exist (`bin/bridge`, `bin/gateway
 
 | Part | What it does | Milestone | Decision |
 | --- | --- | --- | --- |
-| TCP and TLS | user-space services, so an allowed action reaches an HTTPS service; agents never hold sockets | M6.1 | D-034 |
-| Credential vault and egress gateway | secrets held as capabilities, put on requests at the boundary only when an allow-list permits the endpoint, method, and path; agents never see them | M6.2 | D-035 |
-| Foreign-agent bridge | the channel from a Tier 3 guest to the runtime, and what the host must guarantee | M6.3 | D-036 |
-| Payload approval | the human approves the full payload, not only its destination and size, routed by risk | M6.4 | D-037 |
-| Identity and organization | principals, roles, tenants, and ownership, mapped onto the runtime's badges | M6.5 | D-038 |
-| Runtime policy | a signed, versioned policy within the compiled ceilings | M6.6 | D-039 |
-| Evidence | export of the signed trail an auditor can read, and its anchoring outside the system | M6.7, M6.8 | D-040 |
-| Model broker | local or remote models reached only through Pharos, their output untrusted | M6.9 | D-041 |
-| Scale | one runtime per tenant, more concurrent agents, the SMP decision | M6.10 | D-042 |
+| TCP and TLS | user-space services, so an allowed action reaches an HTTPS service; agents never hold sockets | M6.1 (implemented) | D-034 |
+| Credential vault and egress gateway | secrets held as capabilities, put on requests at the boundary only when an allow-list permits the endpoint, method, and path; agents never see them | M6.2 (implemented) | D-035 |
+| Foreign-agent bridge | the channel from a Tier 3 guest to the runtime, and what the host must guarantee | M6.3 (implemented) | D-036 |
+| Payload approval | the human approves the full payload, not only its destination and size, routed by risk | M6.4 (implemented) | D-037 |
+| Identity and organization | principals, roles, tenants, and ownership, mapped onto the runtime's badges | M6.5 (implemented) | D-038 |
+| Runtime policy | a signed, versioned policy within the compiled ceilings | M6.6 (implemented) | D-039 |
+| Evidence | export of the signed trail an auditor can read, and its anchoring outside the system | M6.7, M6.8 (implemented) | D-040 |
+| Model broker | local or remote models reached only through Pharos, their output untrusted | M6.9 (implemented) | D-041 |
+| Scale | one runtime per tenant, more concurrent agents, the SMP decision | M6.10 (current: per-tenant runtimes, durable channels, and the benchmark harness implemented, #378–#384) | D-042 |
 
 ### Trusted base by tier
 
 | Tier | Trusted base for the agent's limits |
 | --- | --- |
 | 1. Native (implemented) | the Pharos kernel, `init`, the agent runtime, `trust`, `audit`, `store`, and the host (which runs the VM and holds the device key) |
-| 2. WASM (M7.5) | as Tier 1, plus the WASM runtime, itself an unprivileged service holding only what it is granted |
-| 3. Foreign (M6.3) | as Tier 1 for every external action; for the guest's containment, the host kernel and hypervisor too, until Pharos is the hypervisor (M8.2) |
+| 2. WASM (M7.5, planned) | as Tier 1, plus the WASM runtime, itself an unprivileged service holding only what it is granted |
+| 3. Foreign (M6.3, implemented; M8.2 planned) | as Tier 1 for every external action; for the guest's containment, the host kernel and hypervisor too, until Pharos is the hypervisor (M8.2) |
 
 ### Rules for the planned parts
 

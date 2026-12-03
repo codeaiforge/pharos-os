@@ -212,7 +212,7 @@ ask #4: load policy version 3 (sha256 1f0c9a2e), now version 2; 2 widen, 1 narro
 
 ### Applying
 
-- On the yes, the runtime writes the bundle to `agents/policy` (one store commit), records `policy applied version <v> <8 hex>`, and replaces its `Limits` from the new entries.
+- On the yes, the runtime records an intent, action `policy` with detail `ask #<n> applied <v> <8 hex>` (#361), writes the bundle to `agents/policy` (one store commit), records the outcome with the same detail, and replaces its `Limits` from the new entries.
 - **Running attempts keep their grants until they end** (open question 3). The new policy applies from each agent's next attempt. `stop <agent>` makes a narrowing immediate.
 
 How the runtime decides an agent's request or `ASK`: the grants are the attempt's manifest within its policy entry at its start; an `ASK` is askable if the entry's `ask_*` lists it and it was not refused or revoked for the task; a refusal is recorded once a kind an attempt; a person's yes adds the grant for that task:

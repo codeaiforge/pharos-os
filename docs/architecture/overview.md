@@ -770,7 +770,7 @@ Authority is taken away in five ways, none of which needs the agent's help:
 | `revoke <agent> <permission>` | the user, on `trust` | that permission, from every task of the agent that has not ended: a running attempt at once, a waiting one at its next start; inference sessions and network flows opened with it end, and a waiting confirmation ends with `NO_ACCESS` |
 | Expiry | the runtime | a grant past its deadline, checked on every use, as if revoked |
 | `stop <agent>`, `stop group <group>` | the user, on `trust` | `process_stop` on the agent's processes, done by `trust` itself, without the runtime |
-| `stop all` | the user, on `trust` | the runtime, and with it every agent; `init` restarts nothing that was stopped until the next boot |
+| `stop all` | the user, on `trust` | every tenant's runtime, and with them every agent (#379); `init` restarts nothing that was stopped until the next boot |
 | Kernel `revoke` of memory or a device | the holder of the original capability (for example `init`, taking a device from a driver) | every mapping made through it or a capability derived from it, in every process, before `revoke` returns; the pages become private zeroed memory |
 
 - **Rights only narrow** as a capability is passed on, and a badge, once set, cannot be changed, so a service can tell its clients apart and no client can pose as another.
