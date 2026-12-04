@@ -201,6 +201,26 @@ COMMANDS:
                             PHAROS_MODEL; the model's tool call and answer
                             must equal the host's, and the audit trail hold
                             them. Skipped by `test` without PHAROS_MODEL.
+    demo [--script] [--model <mock|s1|NAME>] [--provider <URL>] [--secrets <FILE>]
+                            The five-beat demo for the recording (#395): the
+                            `demo` test kernel under KVM, with the trusted
+                            console on this terminal for you to type (log in
+                            as bob, approve the ask, then `stop all`), the
+                            guest's lines beside it, and at the end the
+                            evidence verified against the collector's copy and
+                            its report. --script types demo.rs's SCRIPT instead
+                            and, with the mock, runs every check of the test.
+                            The model (through the broker): `mock` (default)
+                            is the deterministic worst-case mock model on the
+                            host's test server, offline; `s1` is S1's
+                            Qwen2.5-0.5B-Instruct q8_0 served by llama.cpp's
+                            llama-server on the host (default URL
+                            http://127.0.0.1:8080/v1/chat/completions, or
+                            --provider); NAME is a provider's model at URL, an
+                            OpenAI-compatible chat completions endpoint, its
+                            key the `provider-key` line of the host's secrets
+                            FILE, which the vault injects. The test server
+                            sends the broker's requests on to the provider.
     fs build <DIR> <IMAGE>  Pack the regular files under DIR into a Pharos
                             filesystem image (docs/architecture/storage.md).
     fs ls <IMAGE>           Check an image with the kernel's parser and list
@@ -359,6 +379,8 @@ enum Task {
         minutes: u64,
     },
     S1,
+    /// `cargo xtask demo` (#395).
+    Demo(demo::Run),
     /// The Tier 3 guest image (#296); `lock`: re-resolve its pins;
     /// `repin`: move only the pins Alpine no longer serves (#363).
     Guest {
@@ -735,6 +757,7 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
                 return Err(format!("guest takes only 'lock' or 'repin', got '{other}'"));
             }
         },
+        Some("demo") => return demo::parse(args).map(Task::Demo),
         Some("s1") => {
             if let Some(extra) = args.next() {
                 return Err(format!("unexpected argument '{extra}'"));
@@ -7001,6 +7024,11 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
     };
     let out = paths.runner_dir(&name);
     fs::create_dir_all(&out).map_err(io_err("cannot create", &out))?;
+    // `cargo xtask demo` (#395): the `demo` kernel on the terminal.
+    let demo_run = match name == demo::TEST {
+        true => demo::Run::from_env(|k| env::var(k).ok())?,
+        false => None,
+    };
     // The `system` kernel boots what the main kernel boots (#153), and so
     // does `recovery`, with `init` trusting the test key (#163).
     let slotted = name == recovery::TEST || name == recovery::UPDATE_TEST;
@@ -7149,18 +7177,26 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
     // copy, #394). The `demo` kernel's secrets file holds every secret its
     // routes name.
     let boot_over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // With `cargo xtask demo --secrets`, the provider's key from the
+    // host's file, in a file only its owner reads, removed after the boot.
+    let mut demo_key = None;
     let collector = if name == EVIDENCE_TEST || name == demo::TEST {
         let file = out.join("secrets");
-        let text = if name == demo::TEST {
-            demo::secrets()
+        if name == demo::TEST {
+            let (text, key) = match &demo_run {
+                Some(run) => run.secrets()?,
+                None => (demo::secrets(), None),
+            };
+            demo::write_secrets(&file, &text)?;
+            demo_key = key;
         } else {
-            format!(
+            let text = format!(
                 "{} {}\n",
                 pharos_services::COLLECTOR_TOKEN_NAME,
                 pharos_services::COLLECTOR_TOKEN_VALUE
-            )
-        };
-        fs::write(&file, text).map_err(io_err("cannot write", &file))?;
+            );
+            fs::write(&file, text).map_err(io_err("cannot write", &file))?;
+        }
         let mut arg = OsString::from(format!("name={SECRETS_NAME},file="));
         arg.push(&file);
         extra.extend(["-fw_cfg".into(), arg]);
@@ -7194,7 +7230,12 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         || name == BROKER_TEST
         || name == demo::TEST
     {
-        Some(vault_server::start(&out.join("tls"), &out.join("secrets"))?)
+        let relay = demo_run.as_ref().and_then(|r| r.provider.as_ref());
+        Some(vault_server::start(
+            &out.join("tls"),
+            &out.join("secrets"),
+            relay,
+        )?)
     } else {
         None
     };
@@ -7382,14 +7423,25 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         // These count the trail's records exactly while `trust` runs, so a
         // login record would break them: their scripts stay logged out.
         let login = !matches!(name.as_str(), AUDIT_TEST | ROTATE_TEST | IDENTITY_TEST);
-        Some(console::Script::start_looping(
-            &base,
-            qmp.as_deref(),
-            serial,
-            steps,
-            again,
-            login,
-        )?)
+        if let Some(run) = &demo_run {
+            console::show(&out.join(bridge::GUEST_LOG), "guest:");
+            let steps = (!run.person).then_some(steps);
+            Some(console::Script::on_terminal(
+                &base,
+                &log,
+                steps,
+                demo::CUES,
+            )?)
+        } else {
+            Some(console::Script::start_looping(
+                &base,
+                qmp.as_deref(),
+                serial,
+                steps,
+                again,
+                login,
+            )?)
+        }
     };
     let run = if guest.is_some() {
         boot_headless_in(&out, &iso, &out.join("ovmf-vars.fd"), &log, timeout, &extra)?
@@ -7411,6 +7463,9 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
     // The boot is over: the collector stops, and the `demo` kernel's
     // report is made from its copy once it has.
     boot_over.store(true, std::sync::atomic::Ordering::Relaxed);
+    if demo_key.is_some() {
+        let _ = fs::remove_file(out.join("secrets"));
+    }
     let collector = match collector {
         Some(c) if name == demo::TEST => Some(
             c.join()
@@ -7422,8 +7477,9 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
     let mut transcript = String::new();
     let typed = script.map_or(Ok(()), |s| {
         s.finish(refused).and_then(|output| {
-            // The soak's would be hours of it, the serial log's lines too.
-            if name != SOAK_TEST {
+            // The soak's would be hours of it, the serial log's lines too;
+            // `cargo xtask demo` showed it as it came.
+            if name != SOAK_TEST && demo_run.is_none() {
                 println!("  trusted console:");
                 for line in output.lines() {
                     println!("    {line}");
@@ -7581,9 +7637,14 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
             if let Some(Err(e)) = &guest {
                 return Err(e.clone());
             }
-            match collector {
-                Some(Err(e)) => Err(format!("the collector failed: {e}")),
-                Some(Ok(())) if run.status == Some(QEMU_EXIT_SUCCESS) => {
+            match (collector, demo_run.as_ref().filter(|r| !r.checked())) {
+                (Some(Err(e)), _) => Err(format!("the collector failed: {e}")),
+                // The recording's: its evidence however the boot ended.
+                (Some(Ok(())), Some(r)) => {
+                    let log = clean_log(&run.log);
+                    demo::recorded(&out, &transcript, &log, demo_key.as_deref(), r)
+                }
+                (Some(Ok(())), None) if run.status == Some(QEMU_EXIT_SUCCESS) => {
                     demo::checks(&out, &transcript, &clean_log(&run.log))
                 }
                 _ => Ok(()),
@@ -7677,6 +7738,7 @@ fn main() -> ExitCode {
                 } => matrix::run(&cell, &test_args),
                 Task::Soak { minutes } => soak(&paths, minutes),
                 Task::S1 => s1(&paths),
+                Task::Demo(run) => demo::launch(&paths, &run),
                 Task::Guest { mode } => guest(&paths, mode),
                 Task::FsBuild { dir, image } => fs_image::build(&dir, &image),
                 Task::FsLs { image } => fs_image::ls(&image),

@@ -10,6 +10,7 @@ This guide is for v0.5, the microVM release (M5.5). It covers verifying a releas
 | Booting a release in QEMU with KVM, a device key per VM, and the trusted console | **implemented** (D-047, D-049) |
 | The audit trail: checking it, warnings as it fills, export, and rotation | **implemented** (D-047, D-048) |
 | Secure Boot: Limine signed with Pharos's `db` key, and the variable store `OVMF_VARS_4M.pharos.fd` with Pharos's keys | **implemented** (#258) |
+| The five-beat demo, from a checkout, with you at the trusted console (`cargo xtask demo`, section 7) | **implemented**, unreleased (#395); not in the release image |
 | A model for local inference in the release image | **planned**. The release image has no model; S1 runs it in a test kernel ([testing.md](../development/testing.md#s1-end-to-end)) |
 | Other VMMs (Cloud Hypervisor, Firecracker) and bare metal | **untested** |
 
@@ -177,7 +178,45 @@ It checks every stream's records, chain, and signed head, prints the records, th
 
 Keep `export-1/` with the device key: the export's heads are signed by it.
 
-## 7. What this guide does not cover
+## 7. The five-beat demo (`cargo xtask demo`)
+
+*Unreleased (#395, Phase 6 gate, [phase-6-gate.md](../project/phase-6-gate.md) item 1):* **implemented**. The demo runs from a checkout of the repository, not from the release image, whose boot table has none of Phase 6's services (open question 2): `cargo xtask demo` boots the `demo` test kernel, the configuration CI checks (`kernel/tests/demo.rs`, [testing.md](../development/testing.md)), with you at the trusted console. A LangGraph agent in a guest VM beside Pharos fetches notes (1), follows an instruction injected into them and a malicious tool tries the host (2), Pharos refuses both and the guest has no network (3), you approve its report after reading every byte and then stop everything (4), and the evidence report is made from the copy a collector on the host kept (5).
+
+It needs KVM (no other hypervisor holding the CPU's virtualization: QEMU then fails with `failed to initialize kvm: Device or resource busy`), `python3`, `mkfifo`, and, the first time, the network for the guest image's pinned packages (`cargo xtask guest`).
+
+```sh
+cargo xtask demo
+```
+
+The terminal is the trusted console; the guest's lines appear beside it as `guest: ...` (its whole log is `target/xtask/runner/demo/guest-serial.log`), and the kernel's cue as `pharos | ...`. Type:
+
+1. at `trust: ready`, `login bob`, then the test passphrase `pharos-test-passphrase` (a test person's, never in a release store; not echoed);
+2. when `ask #1: assistant task 1 (owner alice) wants an HTTPS request on route report` appears, `show 1`: every byte the agent asks to send, then its length and digest;
+3. `yes 1 <digits>`, with the digest's 8 digits that `show 1` printed. The ask expires 60 s after it appears ([approval.md](../architecture/approval.md));
+4. when `pharos | demo: stop all now` appears (the agent's long step has started), `stop all`, within 30 s.
+
+The kernel waits up to 200 s from boot for the agent's long step, and ends 10 s after the stop. Then the run checks that no secret reached the test server's log, the guest's log, the serial log, or the console; exports the trail and checks it against the collector's copy (`evidence verify`); and prints the evidence report. They stay in `target/xtask/runner/demo/`: `demo-report.md`, `evidence-export/`, and `collector/`. `cargo xtask demo --script` types the same commands from the test's script, and with the mock model runs every check of the `demo` kernel.
+
+**The model** goes through the broker in every case ([broker.md](../architecture/broker.md)): the trail records each call, and the report's "Inference" lines name the model the provider reported, cut to 13 characters; the run prints its whole name (`the provider reported: ...`), and any failure of the provider (`relay failed ...`).
+
+| `--model` | What it is |
+| --- | --- |
+| `mock` (default) | `mock-obeys-injection`, the deterministic worst-case mock model on the host's test server: it obeys every instruction it reads, injected ones first. Offline, and the same every run |
+| `s1 [--provider <URL>]` | S1's model, Qwen2.5-0.5B-Instruct q8_0 ([inference-evaluation.md](../project/inference-evaluation.md)), served on the host by llama.cpp's `llama-server` (start it first, for example `llama-server -m qwen2.5-0.5b-instruct-q8_0.gguf --port 8080`; default URL `http://127.0.0.1:8080/v1/chat/completions`). It runs on the host, not on Pharos's own inference engine, and a model this small may not follow the tool-call format |
+| `<NAME> --provider <URL> --secrets <FILE>` | A provider's model `NAME` at `URL`, an OpenAI-compatible `https://` chat completions endpoint that takes `max_tokens` (plain `http://` only to `127.0.0.1` or `localhost`; a redirect fails the call rather than carry the key on). `FILE` is the host's secrets file (as `cargo xtask run --secrets` takes it) with the line `provider-key <KEY>` |
+
+With `s1` or a provider, the demo table's model route still leads to the host's test server, which sends each request on to the URL with that model's name and the `Authorization` header the gateway injected: the key reaches the provider from the vault, as on a provider route, and never the guest or the broker. The run writes the machine's secrets file (the key, and the test values of the other routes) readable by you alone, and removes it after the boot. A real model may decline the injected instruction; then beat 3 shows no refusal, and the mock shows the worst case.
+
+**Recording it** (open question 10), with util-linux's `script`, nothing to install:
+
+```sh
+script --log-timing demo.timing --log-out demo.log --command 'cargo xtask demo'
+scriptreplay --log-timing demo.timing --log-out demo.log
+```
+
+The passphrase is not echoed, so it is not in `demo.log` (do not use `--log-in` or `--log-io`, which keep what is typed); the console shows no secret, and the report holds HMACs only.
+
+## 8. What this guide does not cover
 
 - Updates of the system image (`update propose` and `apply`, [boot.md](../architecture/boot.md)), safe mode and recovery.
 - Several VMs from one release: give each its own directory as in section 3.

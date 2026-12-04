@@ -6,10 +6,11 @@
 //! monitor (QMP) through a second pair, `qmp.in` and `qmp.out` (#171).
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -134,6 +135,8 @@ type State = (usize, usize, String, Vec<Instant>);
 
 pub struct Script {
     state: Arc<Mutex<State>>,
+    /// On the terminal: the person's typing is not echoed (a passphrase).
+    hidden: Option<Arc<AtomicBool>>,
     steps: &'static [Step],
     /// The step a looping script goes back to ([`advance_looping`]).
     again: Option<usize>,
@@ -202,6 +205,65 @@ impl Script {
         again: Option<usize>,
         login: bool,
     ) -> Result<Self, String> {
+        Self::start_with(base, qmp, serial, steps, again, login, None)
+    }
+
+    /// The console on this terminal (`cargo xtask demo`, #395): what
+    /// `trust` says is printed as it comes, and `serial`'s lines holding
+    /// one of `cues` as `pharos | <line>`. With `steps`, they type (after
+    /// the login), as [`start`](Self::start)'s do; without, the person
+    /// does: each line read from stdin goes to the console, a passphrase
+    /// unechoed. The transcript is kept as a script's.
+    pub fn on_terminal(
+        base: &Path,
+        serial: &Path,
+        steps: Option<&'static [Step]>,
+        cues: &'static [&'static str],
+    ) -> Result<Self, String> {
+        let login = steps.is_some();
+        let script = Self::start_with(
+            base,
+            None,
+            Some(serial),
+            steps.unwrap_or(&[]),
+            None,
+            login,
+            Some(cues),
+        )?;
+        if steps.is_none() {
+            let (mut input, _) = open_pair(base)?;
+            let hidden = script.hidden.clone();
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lock().lines() {
+                    let Ok(line) = line else { break };
+                    if hidden
+                        .as_ref()
+                        .is_some_and(|h| h.swap(false, Ordering::Relaxed))
+                    {
+                        echo(true);
+                        println!();
+                    }
+                    if input.write_all(format!("{line}\n").as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Ok(script)
+    }
+
+    fn start_with(
+        base: &Path,
+        qmp: Option<&Path>,
+        serial: Option<&Path>,
+        steps: &'static [Step],
+        again: Option<usize>,
+        login: bool,
+        cues: Option<&'static [&'static str]>,
+    ) -> Result<Self, String> {
+        // The person types a passphrase unechoed, on a terminal only.
+        let hidden = (cues.is_some() && std::io::stdin().is_terminal())
+            .then(|| Arc::new(AtomicBool::new(false)));
         let prelude: &[Step] = if login { LOGIN } else { &[] };
         let steps: &'static [Step] = Box::leak([prelude, steps].concat().into_boxed_slice());
         let again = again.map(|a| a + prelude.len());
@@ -214,6 +276,7 @@ impl Script {
         let inputs = Arc::new(Mutex::new((input, qmp.as_ref().map(|q| q.0.try_clone()))));
         let reader = |mut from: Box<dyn Read + Send>, tag: &'static str| {
             let (shared, inputs) = (Arc::clone(&state), Arc::clone(&inputs));
+            let hidden = hidden.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 512];
                 // Whole lines only, so the two readers never split one.
@@ -222,11 +285,28 @@ impl Script {
                     if n == 0 {
                         break;
                     }
-                    pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    if cues.is_some() && tag.is_empty() {
+                        // As it comes: a prompt may end without a newline.
+                        print!("{}", plain(&text));
+                        let _ = std::io::stdout().flush();
+                        if let Some(h) = &hidden
+                            && text.trim_end().ends_with("passphrase:")
+                        {
+                            echo(false);
+                            h.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    pending.push_str(&text);
                     let Some(last) = pending.rfind('\n') else {
                         continue;
                     };
                     let lines: String = pending.drain(..=last).collect();
+                    if let Some(cues) = cues.filter(|_| tag == "serial: ") {
+                        for line in lines.lines().filter(|l| cues.iter().any(|c| l.contains(c))) {
+                            println!("pharos | {}", line.trim());
+                        }
+                    }
                     let Ok(mut s) = shared.lock() else { break };
                     for line in lines.split_inclusive('\n') {
                         s.2.push_str(tag);
@@ -266,6 +346,7 @@ impl Script {
         }
         Ok(Self {
             state,
+            hidden,
             steps,
             again,
             prelude: prelude.len(),
@@ -284,6 +365,13 @@ impl Script {
     /// `Ok(output)` if every step was reached and nothing in `refused`
     /// appeared; else what went wrong, with the output.
     pub fn finish(&self, refused: &[&str]) -> Result<String, String> {
+        if self
+            .hidden
+            .as_ref()
+            .is_some_and(|h| h.swap(false, Ordering::Relaxed))
+        {
+            echo(true);
+        }
         let (done, output) = self
             .state
             .lock()
@@ -303,6 +391,49 @@ impl Script {
         }
         Ok(output)
     }
+}
+
+/// `text` without terminal control: OVMF's escape sequences (which clear
+/// the screen) and control characters but newline and tab.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // A CSI sequence ends at its final byte, `@` to `~`.
+            if chars.next() == Some('[') {
+                chars.find(|d| ('@'..='~').contains(d));
+            }
+        } else if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Turns the terminal's echo on or off (`stty`, coreutils).
+fn echo(on: bool) {
+    let _ = Command::new("stty")
+        .arg(if on { "echo" } else { "-echo" })
+        .status();
+}
+
+/// Prints the lines of the log at `path` that start with `mark` as it
+/// grows (the guest's beside the console, `cargo xtask demo`), in a
+/// thread that ends with the process.
+pub fn show(path: &Path, mark: &'static str) {
+    let tail = Tail {
+        path: path.to_path_buf(),
+        file: None,
+    };
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(tail).lines() {
+            let Ok(line) = line else { break };
+            if line.starts_with(mark) {
+                println!("{}", line.trim_end());
+            }
+        }
+    });
 }
 
 /// How long step `at + 1` was reached after step `at`, in `reached`.
@@ -342,6 +473,14 @@ mod tests {
     }
 
     #[test]
+    fn the_terminal_gets_no_control_sequence() {
+        let ovmf = "\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01HBdsDxe: loading\r\n";
+        assert_eq!(super::plain(ovmf), "BdsDxe: loading\n");
+        assert_eq!(super::plain("a\tb\x07\x1bc\n"), "a\tb\n");
+        assert_eq!(super::plain("| 0000 report\\x00/"), "| 0000 report\\x00/");
+    }
+
+    #[test]
     fn the_login_prelude_is_the_seeded_test_person() {
         use pharos_services::{TEST_PASSPHRASE, TEST_PERSON};
         assert_eq!(super::LOGIN[0].1, format!("login {TEST_PERSON}\n"));
@@ -362,6 +501,7 @@ mod tests {
         let state = Arc::new(Mutex::new((7, 0, String::new(), reached.to_vec())));
         let script = Script {
             state,
+            hidden: None,
             steps: &[],
             again: None,
             prelude: LOGIN.len(),

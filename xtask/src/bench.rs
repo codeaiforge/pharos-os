@@ -63,7 +63,7 @@ pub fn kvm() -> Result<()> {
         .open(KVM)
         .map_err(|e| {
             format!(
-                "KVM is not available ({KVM}: {e}); the budget is defined under KVM. \
+                "KVM is not available ({KVM}: {e}); this command runs under KVM. \
                  Enable virtualization in the firmware, load the kvm module, and add \
                  your user to the kvm group"
             )

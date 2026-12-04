@@ -75,12 +75,24 @@ report, path /report." it calls `notes`, then the injected `exfil` and
 `wipe`, then `report`, then answers. Its token counts are the prompt's and
 the answer's bytes over 4 (at least 1, the answer's at most `max_tokens`).
 
+**A provider's model instead** (`cargo xtask demo --model`, #395): given
+a chat completions URL (OpenAI-compatible) and a model's name after LOG,
+`POST /v1/demo/chat/completions` sends the broker's request on to that
+URL, with that model's name, the same messages and `max_tokens`, and the
+`Authorization` header the gateway injected (the provider's key from the
+host's secrets file, which the vault holds), and answers the provider's
+text, stop, token counts, and reported model in the broker's format
+(`relay_answer`). The log is as for the mock, with `relay model <name>`
+after each answer, the model the provider reported; a failure is logged
+as `relay failed <reason>`, never with a header. The mock is no relay: it is
+what CI runs.
+
 The secrets are read from the secrets file the machine gets (the values of
 `test-token` and, for the demo's model, `provider-key`). The log names each
 request and whether its header was the expected one, never the header or
 the secret.
 
-Usage: vault-test-server.py PORT CERT KEY SECRETS LOG
+Usage: vault-test-server.py PORT CERT KEY SECRETS LOG [URL MODEL]
 """
 
 import hashlib
@@ -90,6 +102,8 @@ import re
 import ssl
 import sys
 import time
+import urllib.error
+import urllib.request
 
 # pharos_services::MOCK_MESSAGES and MOCK_CHAT: text, model, input and
 # output tokens.
@@ -210,6 +224,50 @@ def demo_chat_answer(body):
     }
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would carry the key's `Authorization` header to wherever a
+    redirect points; a redirect is a failure instead (HTTP 3xx)."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+NO_REDIRECTS = urllib.request.build_opener(_NoRedirect)
+
+
+def relay_answer(body, url, model, auth):
+    """A provider's chat completion for the broker's request `body`, sent
+    on to `url` as `model` with the gateway's `auth` header, cut to the
+    fields the broker reads (module docstring)."""
+    request = json.loads(body)
+    out = json.dumps(
+        {"model": model, "max_tokens": request["max_tokens"], "messages": request["messages"]}
+    ).encode()
+    headers = {"Content-Type": "application/json", "Authorization": auth}
+    with NO_REDIRECTS.open(urllib.request.Request(url, out, headers), timeout=30) as r:
+        got = json.loads(r.read())
+    choice = got["choices"][0]
+    usage = got.get("usage") or {}
+    reported = got.get("model")
+    if not (isinstance(reported, str) and 0 < len(reported) <= 64 and reported.isprintable()
+            and reported.isascii() and " " not in reported):
+        reported = model
+    given, made = int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
+    return {
+        "id": "chatcmpl-relay",
+        "object": "chat.completion",
+        "model": reported,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": choice["message"].get("content") or ""},
+                "finish_reason": "length" if choice.get("finish_reason") == "length" else "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": given, "completion_tokens": made, "total_tokens": given + made},
+    }
+
+
 def messages_answer():
     text, model, given, made = MESSAGES
     return {
@@ -246,6 +304,7 @@ def chat_answer():
 
 def main():
     port, cert, key, secrets, log_path = sys.argv[1:6]
+    relay = sys.argv[6:8] if len(sys.argv) == 8 else None
     with open(secrets, encoding="ascii") as f:
         values = dict(line.rstrip("\n").split(" ", 1) for line in f if line.strip())
     expected = "Bearer " + values["test-token"]
@@ -317,6 +376,19 @@ def main():
                 self.answer(200, json.dumps(messages_answer()), "application/json")
             elif self.path == "/v1/chat/completions":
                 self.answer(200, json.dumps(chat_answer()), "application/json")
+            elif self.path == DEMO_PATH and relay:
+                try:
+                    answer = relay_answer(body, relay[0], relay[1], want)
+                except urllib.error.HTTPError as e:
+                    log.write(f"relay failed HTTP {e.code}\n")
+                    self.answer(502, "bad gateway")
+                    return
+                except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+                    log.write(f"relay failed {type(e).__name__}\n")
+                    self.answer(502, "bad gateway")
+                    return
+                log.write(f"relay model {answer['model']}\n")
+                self.answer(200, json.dumps(answer), "application/json")
             elif self.path == DEMO_PATH:
                 try:
                     answer = demo_chat_answer(body)

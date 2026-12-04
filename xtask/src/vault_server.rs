@@ -22,8 +22,10 @@ impl Drop for Server {
 
 /// Starts the server with `dir`'s `good.pem` and `good.key` (made by
 /// `tls_server::make`) and the secrets file `secrets`, logging to
-/// `dir/vault-server.log`.
-pub fn start(dir: &Path, secrets: &Path) -> Result<Server> {
+/// `dir/vault-server.log`. With `relay` (a chat completions URL and a
+/// model's name, `cargo xtask demo --model`, #395), the demo's model path
+/// sends each request on to that provider instead of the mock model.
+pub fn start(dir: &Path, secrets: &Path, relay: Option<&(String, String)>) -> Result<Server> {
     let port = pharos_services::VAULT_SERVER.1;
     if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
         return Err(format!(
@@ -42,6 +44,7 @@ pub fn start(dir: &Path, secrets: &Path) -> Result<Server> {
         .arg(dir.join("good.key"))
         .arg(secrets)
         .arg(&log)
+        .args(relay.iter().flat_map(|(url, name)| [url, name]))
         .stdin(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot run python3 for the vault test server: {e}"))?;

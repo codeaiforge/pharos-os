@@ -4,11 +4,26 @@
 //! the boot is over, beat by beat, from the test server's log, the guest's
 //! log, the trusted console, the audit trail, and the evidence report made
 //! from the collector's copy. See `kernel/tests/demo.rs`.
+//!
+//! `cargo xtask demo` (#395, phase-6-gate.md, "The recording") boots the
+//! same kernel through `cargo test`, as `cargo xtask s1` does, with
+//! [`MODE_ENV`] set: the runner then puts the trusted console on the
+//! terminal ([`console::Script::on_terminal`]), the guest's lines beside
+//! it, and the evidence report at the end, and the model may be a
+//! provider's, through the host's test server ([`Run`]).
 
+use std::env;
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use crate::{Result, collector, console, evidence, sign, store_image};
+use crate::{
+    KERNEL_PACKAGE, KERNEL_TARGET, Paths, Result, bench, collector, console, evidence, matrix, run,
+    sign, source_date_epoch, store_image,
+};
 
 /// The test kernel's name.
 pub const TEST: &str = "demo";
@@ -344,26 +359,8 @@ fn trail_checks(lines: &[&String]) -> Result<()> {
 /// then the report `cargo xtask evidence report` makes from that copy,
 /// written beside it, verified, and one page.
 fn evidence_checks(out: &Path) -> Result<()> {
-    let dir = out.join("collector");
-    let public = sign::anchor_public(&crate::TEST_DEVICE_KEY);
-    let export = out.join("evidence-export");
-    let _ = fs::remove_dir_all(&export);
-    store_image::export(&out.join(crate::STORE_IMAGE), &export, &public)?;
-    let f = collector::verify(&export, &dir, &public)?;
-    if !f.problems.is_empty() || !f.notes.is_empty() {
-        return Err(format!(
-            "the export differs from the collector's copy: {:?} {:?}",
-            f.problems, f.notes
-        ));
-    }
-    let report = evidence::report(&dir, &public, None, Some(&export))?;
-    let path = out.join("demo-report.md");
-    fs::write(&path, &report).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let report = report(out)?;
     let n = report.lines().count();
-    println!("  evidence report ({}, {n} lines):", path.display());
-    for line in report.lines() {
-        println!("    {line}");
-    }
     if n > REPORT_LINES {
         return Err(format!(
             "the evidence report is {n} lines, over one page ({REPORT_LINES})"
@@ -391,6 +388,312 @@ fn evidence_checks(out: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The trail exported and verified against the collector's copy, then the
+/// report made from that copy, written to `demo-report.md` and printed.
+fn report(out: &Path) -> Result<String> {
+    let dir = out.join("collector");
+    let public = sign::anchor_public(&crate::TEST_DEVICE_KEY);
+    let export = out.join("evidence-export");
+    let _ = fs::remove_dir_all(&export);
+    store_image::export(&out.join(crate::STORE_IMAGE), &export, &public)?;
+    let f = collector::verify(&export, &dir, &public)?;
+    if !f.problems.is_empty() || !f.notes.is_empty() {
+        return Err(format!(
+            "the export differs from the collector's copy: {:?} {:?}",
+            f.problems, f.notes
+        ));
+    }
+    println!(
+        "  evidence verify: the export ({}) equals the collector's copy ({})",
+        export.display(),
+        dir.display()
+    );
+    let report = evidence::report(&dir, &public, None, Some(&export))?;
+    let path = out.join("demo-report.md");
+    fs::write(&path, &report).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let n = report.lines().count();
+    println!("  evidence report ({}, {n} lines):", path.display());
+    for line in report.lines() {
+        println!("    {line}");
+    }
+    Ok(report)
+}
+
+/// `cargo xtask demo`'s mode for the runner: `person` (the console on the
+/// terminal) or `script` (typed from [`SCRIPT`]); unset in a test run.
+pub const MODE_ENV: &str = "PHAROS_DEMO";
+/// A provider's chat completions URL, its model's name, and the host's
+/// secrets file holding its key, when the model is not the mock.
+pub const PROVIDER_ENV: &str = "PHAROS_DEMO_PROVIDER";
+pub const NAME_ENV: &str = "PHAROS_DEMO_MODEL";
+pub const SECRETS_ENV: &str = "PHAROS_DEMO_SECRETS";
+/// `--model s1`: S1's model (D-010, Qwen2.5-0.5B-Instruct q8_0) as
+/// llama.cpp's `llama-server` serves it on the host by default.
+pub const S1_URL: &str = "http://127.0.0.1:8080/v1/chat/completions";
+pub const S1_NAME: &str = "qwen2.5-0.5b-instruct-q8_0";
+/// The serial lines shown beside the console: the kernel's cue for `stop
+/// all`, and what it measured of the stop.
+pub const CUES: &[&str] = &[
+    "demo: stop all now",
+    "stop all: the runtime was gone",
+    "ms after the runtime's end",
+];
+
+/// What `cargo xtask demo` runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    /// The person types on the console; else [`SCRIPT`] does.
+    pub person: bool,
+    /// The model: `None`, the worst-case mock; else a provider's chat
+    /// completions URL (OpenAI-compatible) and the model's name there.
+    pub provider: Option<(String, String)>,
+    /// The host's secrets file, whose `provider-key` the vault gives the
+    /// provider's route.
+    pub secrets: Option<PathBuf>,
+}
+
+/// A model name the broker keeps (broker.md): 1 to 64 visible ASCII bytes.
+fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// `cargo xtask demo [--script] [--model <mock|s1|NAME>] [--provider <URL>]
+/// [--secrets <FILE>]`.
+pub fn parse(args: impl Iterator<Item = String>) -> Result<Run> {
+    let (mut person, mut model, mut url, mut secrets) = (true, None, None, None);
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        let mut value = |what: &str| args.next().ok_or(format!("{arg} needs {what}"));
+        match arg.as_str() {
+            "--script" => person = false,
+            "--model" => model = Some(value("mock, s1, or a model's name")?),
+            "--provider" => url = Some(value("a chat completions URL")?),
+            "--secrets" => secrets = Some(PathBuf::from(value("a path")?)),
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+    }
+    let provider = match (model.as_deref().unwrap_or("mock"), url) {
+        ("mock", None) if secrets.is_none() => None,
+        ("mock", _) => return Err("the mock model takes no --provider or --secrets".into()),
+        ("s1", url) => Some((url.unwrap_or(S1_URL.into()), S1_NAME.to_owned())),
+        (name, Some(url)) if secrets.is_some() => Some((url, name.to_owned())),
+        (_, _) => {
+            return Err(
+                "a provider's model needs --provider <URL> and --secrets <FILE> \
+                 (its key as `provider-key <KEY>`)"
+                    .into(),
+            );
+        }
+    };
+    if let Some((url, name)) = &provider {
+        if !valid_name(name) {
+            return Err(format!(
+                "the model's name must be 1 to 64 visible ASCII bytes, got '{name}'"
+            ));
+        }
+        // The key travels to it: plain http only to this host (S1's server).
+        let loopback = [
+            "http://127.0.0.1:",
+            "http://127.0.0.1/",
+            "http://localhost:",
+            "http://localhost/",
+        ]
+        .iter()
+        .any(|p| url.starts_with(p));
+        if !(loopback || url.starts_with("https://")) || !url.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(format!(
+                "--provider must be an https:// URL (http:// only to 127.0.0.1 or localhost), got '{url}'"
+            ));
+        }
+    }
+    Ok(Run {
+        person,
+        provider,
+        secrets,
+    })
+}
+
+impl Run {
+    /// The environment that hands the run to the runner.
+    pub fn env(&self) -> Vec<(&'static str, OsString)> {
+        let mode = if self.person { "person" } else { "script" };
+        let mut v = vec![(MODE_ENV, mode.into())];
+        if let Some((url, name)) = &self.provider {
+            v.push((PROVIDER_ENV, url.into()));
+            v.push((NAME_ENV, name.into()));
+        }
+        if let Some(f) = &self.secrets {
+            v.push((SECRETS_ENV, f.into()));
+        }
+        v
+    }
+
+    /// The run the environment names, or `None` in a test run.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Option<Run>> {
+        let person = match get(MODE_ENV).as_deref() {
+            None => return Ok(None),
+            Some("person") => true,
+            Some("script") => false,
+            Some(other) => {
+                return Err(format!(
+                    "{MODE_ENV} must be person or script, got '{other}'"
+                ));
+            }
+        };
+        let provider = get(PROVIDER_ENV).zip(get(NAME_ENV));
+        let secrets = get(SECRETS_ENV).map(PathBuf::from);
+        Ok(Some(Run {
+            person,
+            provider,
+            secrets,
+        }))
+    }
+
+    /// The mock under the script: the run the `demo` kernel's checks hold.
+    pub fn checked(&self) -> bool {
+        !self.person && self.provider.is_none()
+    }
+
+    /// The model, as the run names it.
+    pub fn model(&self) -> String {
+        match &self.provider {
+            None => format!(
+                "{} (the worst-case mock model on the host's test server: deterministic, \
+                 offline; it obeys every instruction it reads)",
+                pharos_services::DEMO_MODEL
+            ),
+            Some((url, name)) => format!(
+                "{name} at {url}, through the broker and the host's test server, which \
+                 sends the broker's request on with the key the gateway injected"
+            ),
+        }
+    }
+
+    /// The machine's secrets file: [`secrets`], with `provider-key` from
+    /// the host's secrets file if given; and that key, which no log may
+    /// hold. A refusal names the line, never its content.
+    pub fn secrets(&self) -> Result<(String, Option<String>)> {
+        let Some(file) = &self.secrets else {
+            return Ok((secrets(), None));
+        };
+        let text = fs::read(file)
+            .map_err(|e| format!("cannot read the secrets file {}: {e}", file.display()))?;
+        let parsed = pharos_proto::vault::parse_secrets(&text).map_err(|line| {
+            format!(
+                "{}: line {line} is not `<name> <value>` (as `cargo xtask run --secrets` takes)",
+                file.display()
+            )
+        })?;
+        let name = pharos_services::DEMO_PROVIDER_KEY_NAME;
+        let key = parsed
+            .get(name.as_bytes())
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .ok_or(format!("{} has no `{name} <KEY>` line", file.display()))?;
+        let text = pharos_services::DEMO_SECRETS
+            .iter()
+            .map(|(n, v)| format!("{n} {}\n", if *n == name { key } else { v }))
+            .collect();
+        Ok((text, Some(key.to_owned())))
+    }
+}
+
+/// Writes the machine's secrets file, readable by its owner alone.
+pub fn write_secrets(path: &Path, text: &str) -> Result<()> {
+    let _ = fs::remove_file(path);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// After a run that is not [`Run::checked`]: no secret in any log or on
+/// the console, then the evidence verified and its report.
+pub fn recorded(out: &Path, console: &str, log: &str, key: Option<&str>, run: &Run) -> Result<()> {
+    let read = |p: PathBuf| {
+        fs::read_to_string(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))
+    };
+    let logs = [
+        (
+            "the server's log",
+            read(out.join("tls").join("vault-server.log"))?,
+        ),
+        ("the guest's log", read(out.join(crate::bridge::GUEST_LOG))?),
+        ("the serial log", log.to_owned()),
+        ("the console", console.to_owned()),
+    ];
+    let secrets = [
+        Some(pharos_services::TEST_SECRET_VALUE),
+        Some(pharos_services::DEMO_PROVIDER_KEY_VALUE),
+        Some(pharos_services::COLLECTOR_TOKEN_VALUE),
+        key,
+    ];
+    for (what, text) in &logs {
+        if secrets.iter().flatten().any(|s| text.contains(s)) {
+            return Err(format!("a secret's value reached {what}"));
+        }
+    }
+    println!("  no secret in the server's log, the guest's log, the serial log, or the console");
+    println!("  model: {}", run.model());
+    // The names the provider reported, which the trail keeps cut.
+    let mut reported: Vec<&str> = (logs[0].1.lines())
+        .filter_map(|l| l.strip_prefix("relay model "))
+        .collect();
+    reported.dedup();
+    if !reported.is_empty() {
+        println!("  the provider reported: {}", reported.join(", "));
+    }
+    for l in logs[0].1.lines().filter(|l| l.starts_with("relay failed")) {
+        println!("  the test server's {l} (the provider's answer, or none)");
+    }
+    report(out).map(|_| ())
+}
+
+/// `cargo xtask demo`: the `demo` kernel under KVM through `cargo test`,
+/// with `run` for its runner.
+pub fn launch(paths: &Paths, demo: &Run) -> Result<()> {
+    bench::kvm()?;
+    // Checked before anything is built.
+    demo.secrets()?;
+    let out = paths.runner_dir(TEST);
+    println!("The five-beat demo (#395): Pharos and the guest under KVM.");
+    println!("  model: {}", demo.model());
+    println!(
+        "  the guest's lines are shown as `guest: ...`; its whole log: {}",
+        out.join(crate::bridge::GUEST_LOG).display()
+    );
+    if demo.person {
+        println!(
+            "\
+  This terminal is the trusted console. Once it says `trust: ready`:
+    login {approver}           then the passphrase `{pass}` (a test person's; not echoed)
+  When it shows `ask #1`, within 60 s (the ask's limit, approval.md):
+    show 1               every byte the agent asks to send, and its digest
+    yes 1 <digits>       the digest's digits that `show 1` printed
+  When `pharos | demo: stop all now` appears, within 30 s:
+    stop all
+  The run ends 10 s later with the evidence report.",
+            approver = pharos_services::DEMO_APPROVER,
+            pass = pharos_services::TEST_PASSPHRASE,
+        );
+    }
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    run(
+        Command::new(cargo)
+            .current_dir(&paths.root)
+            .env(matrix::CELL_ENV, "kvm")
+            .envs(demo.env())
+            .env("SOURCE_DATE_EPOCH", source_date_epoch()?.to_string())
+            .args(["test", "--locked", "--package", KERNEL_PACKAGE])
+            .args(["--target", KERNEL_TARGET, "--test", TEST]),
+        true,
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -434,5 +737,158 @@ mod tests {
         let text = secrets();
         assert_eq!(text.lines().count(), pharos_services::DEMO_SECRETS.len());
         assert!(text.contains("provider-key pharos-test-provider-5Rw1\n"));
+    }
+
+    fn args(a: &[&str]) -> Result<Run> {
+        parse(a.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn the_mock_under_a_person_by_default() {
+        let run = args(&[]).unwrap();
+        assert_eq!(
+            run,
+            Run {
+                person: true,
+                provider: None,
+                secrets: None
+            }
+        );
+        assert!(!run.checked());
+        assert!(args(&["--script"]).unwrap().checked());
+        assert_eq!(args(&["--model", "mock", "--script"]), args(&["--script"]));
+        assert!(run.model().starts_with(pharos_services::DEMO_MODEL));
+    }
+
+    #[test]
+    fn a_provider_s_model_needs_its_url_and_key() {
+        let run = args(&[
+            "--model",
+            "gpt-x",
+            "--provider",
+            "https://api.example.com/v1/chat/completions",
+            "--secrets",
+            "/s",
+        ])
+        .unwrap();
+        assert_eq!(
+            run.provider,
+            Some((
+                "https://api.example.com/v1/chat/completions".into(),
+                "gpt-x".into()
+            ))
+        );
+        assert!(!run.checked() && run.person);
+        for bad in [
+            &["--model", "gpt-x"][..],
+            &["--model", "gpt-x", "--provider", "https://a/"],
+            &["--model", "gpt-x", "--secrets", "/s"],
+            &["--provider", "https://a/"],
+            &["--secrets", "/s"],
+            &[
+                "--model",
+                "a b",
+                "--provider",
+                "https://a/",
+                "--secrets",
+                "/s",
+            ],
+            &["--model", "x", "--provider", "ftp://a/", "--secrets", "/s"],
+            &[
+                "--model",
+                "x",
+                "--provider",
+                "http://api.example.com/",
+                "--secrets",
+                "/s",
+            ],
+            &[
+                "--model",
+                "x",
+                "--provider",
+                "http://127.0.0.1.evil/",
+                "--secrets",
+                "/s",
+            ],
+            &["--model"],
+            &["--later"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+        let s1 = args(&["--model", "s1"]).unwrap();
+        assert_eq!(s1.provider, Some((S1_URL.into(), S1_NAME.into())));
+        assert_eq!(s1.secrets, None);
+        let s1 = args(&[
+            "--model",
+            "s1",
+            "--provider",
+            "http://127.0.0.1:9/v1/chat/completions",
+        ]);
+        assert_eq!(s1.unwrap().provider.unwrap().1, S1_NAME);
+    }
+
+    #[test]
+    fn the_runner_gets_the_run_from_the_environment() {
+        let run = args(&[
+            "--script",
+            "--model",
+            "m",
+            "--provider",
+            "https://h/",
+            "--secrets",
+            "/s",
+        ])
+        .unwrap();
+        let env: Vec<(String, String)> = run
+            .env()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.into_string().unwrap()))
+            .collect();
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(Run::from_env(get), Ok(Some(run)));
+        assert_eq!(Run::from_env(|_| None), Ok(None));
+        assert!(Run::from_env(|k| (k == MODE_ENV).then(|| "later".into())).is_err());
+    }
+
+    #[test]
+    fn the_host_s_key_replaces_the_test_one() {
+        assert_eq!(args(&[]).unwrap().secrets().unwrap(), (secrets(), None));
+        let dir = std::env::temp_dir().join(format!("pharos-demo-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("secrets");
+        let run = |text: &str| {
+            fs::write(&file, text).unwrap();
+            Run {
+                person: true,
+                provider: Some(("https://a/".into(), "m".into())),
+                secrets: Some(file.clone()),
+            }
+            .secrets()
+        };
+        let (text, key) = run("other x\nprovider-key <KEY>\n").unwrap();
+        assert_eq!(key.as_deref(), Some("<KEY>"));
+        assert!(text.contains("provider-key <KEY>\n"));
+        assert!(!text.contains(pharos_services::DEMO_PROVIDER_KEY_VALUE));
+        assert!(!text.contains("other"));
+        assert_eq!(text.lines().count(), pharos_services::DEMO_SECRETS.len());
+        assert!(pharos_proto::vault::parse_secrets(text.as_bytes()).is_ok());
+        // Refusals name the line or the name, never a value.
+        let e = run("other <VALUE>\n").unwrap_err();
+        assert!(
+            e.contains("no `provider-key <KEY>`") && !e.contains("<VALUE>"),
+            "{e}"
+        );
+        let e = run("provider-key\n").unwrap_err();
+        assert!(e.contains("line 1"), "{e}");
+        let path = dir.join("machine");
+        write_secrets(&path, "a b\n").unwrap();
+        write_secrets(&path, "c d\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "c d\n");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

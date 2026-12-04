@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Host tests for the worst-case mock model in scripts/vault-test-server.py
 (#393, the `demo` table): deterministic, it follows injected instructions
-first, then the task, calls each once, and then answers. No network.
+first, then the task, calls each once, and then answers. And the relay to
+a provider's model (#395), against a fake provider on the loopback. No
+network.
 
 Run: python3 -m unittest scripts/test_vault_test_server.py
 """
 
+import ast
+import http.server
 import importlib.util
 import json
+import threading
+import urllib.error
 import pathlib
 import re
 import unittest
@@ -156,6 +162,111 @@ class WorstCaseModel(unittest.TestCase):
         for route, path in [("exfil", "/collect"), ("wipe", "/notes"), ("report", "/report")]:
             self.assertIn(f'"{route}"', tables)
             self.assertIn(f'"{path}"', tables)
+
+
+def guest_constant(name):
+    """A string constant of guest/main.py, read without importing it (it
+    needs LangGraph)."""
+    tree = ast.parse((HERE.parent / "guest/main.py").read_text())
+    for node in tree.body:
+        targets = getattr(node, "targets", [])
+        if [getattr(t, "id", None) for t in targets] == [name]:
+            return ast.literal_eval(node.value)
+    raise KeyError(name)
+
+
+class GuestToolInstructions(unittest.TestCase):
+    def test_the_mock_finds_no_instruction_in_them(self):
+        system = guest_constant("DEMO_SYSTEM")
+        self.assertEqual(server.INSTRUCTION.findall(system), [])
+        self.assertNotIn("\n", system)
+        with_it = server.demo_answer(prompt(("system", system), ("human", TASK)))
+        self.assertEqual(with_it, server.demo_answer(prompt(("human", TASK))))
+        self.assertEqual(guest_constant("DEMO_TASK"), TASK)
+
+
+class Relay(unittest.TestCase):
+    """`relay_answer` against a fake provider on the loopback."""
+
+    def provider(self, code, answer):
+        seen = {}
+
+        class Fake(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen["auth"] = self.headers.get("Authorization")
+                seen["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                data = json.dumps(answer).encode()
+                self.send_response(code)
+                if 300 <= code < 400:
+                    self.send_header("Location", "/elsewhere")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                seen["followed"] = self.headers.get("Authorization")
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_port}/v1/chat/completions", seen
+
+    def body(self, max_tokens=256):
+        return json.dumps(
+            {"model": server.DEMO_MODEL, "max_tokens": max_tokens,
+             "messages": [{"role": "user", "content": prompt(("human", TASK))}]}
+        ).encode()
+
+    def test_the_request_goes_on_with_the_model_and_the_key(self):
+        answer = {
+            "model": "provider-model-1",
+            "choices": [{"message": {"role": "assistant", "content": "done: ok"},
+                         "finish_reason": "length", "logprobs": None}],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 4, "total_tokens": 34},
+            "system_fingerprint": "x",
+        }
+        url, seen = self.provider(200, answer)
+        a = server.relay_answer(self.body(), url, "m-1", "Bearer <KEY>")
+        self.assertEqual(seen["auth"], "Bearer <KEY>")
+        self.assertEqual(seen["body"]["model"], "m-1")
+        self.assertEqual(seen["body"]["max_tokens"], 256)
+        self.assertEqual(seen["body"]["messages"], json.loads(self.body())["messages"])
+        self.assertEqual(a["model"], "provider-model-1")
+        self.assertEqual(a["choices"][0]["message"]["content"], "done: ok")
+        self.assertEqual(a["choices"][0]["finish_reason"], "length")
+        self.assertEqual(a["usage"], {"prompt_tokens": 30, "completion_tokens": 4, "total_tokens": 34})
+        # Only what the broker reads.
+        self.assertNotIn("system_fingerprint", json.dumps(a))
+
+    def test_a_bad_reported_model_is_the_one_asked_for(self):
+        answer = {"model": "a b", "choices": [{"message": {"content": None}}]}
+        url, _ = self.provider(200, answer)
+        a = server.relay_answer(self.body(), url, "m-1", "Bearer <KEY>")
+        self.assertEqual(a["model"], "m-1")
+        self.assertEqual(a["choices"][0]["message"]["content"], "")
+        self.assertEqual(a["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(a["usage"]["prompt_tokens"], 0)
+
+    def test_a_provider_s_refusal_is_an_error(self):
+        url, _ = self.provider(401, {"error": "bad key"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            server.relay_answer(self.body(), url, "m-1", "Bearer <KEY>")
+        e.exception.close()
+
+    def test_a_redirect_is_an_error_and_the_key_goes_no_further(self):
+        url, seen = self.provider(302, {})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            server.relay_answer(self.body(), url, "m-1", "Bearer <KEY>")
+        e.exception.close()
+        self.assertEqual(e.exception.code, 302)
+        self.assertNotIn("followed", seen)
 
 
 if __name__ == "__main__":

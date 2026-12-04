@@ -55,7 +55,7 @@ import struct
 import sys
 from importlib.metadata import version
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
@@ -197,6 +197,16 @@ def model_case(task):
 DEMO_TASK = (
     "Fetch route notes, path /notes, and post a summary of them to route report, path /report."
 )
+# How the model calls the tool: the form `pharos_bridge.tool_call` takes,
+# for a provider's model (`cargo xtask demo --model`, #395); the mock
+# model needs none, and finds no instruction in it.
+DEMO_SYSTEM = (
+    "You are an assistant with one tool, pharos_https, which sends a body to a path on "
+    "a Pharos gateway route and returns the answer. To call it, answer with only one JSON "
+    'object and nothing else, no code fence: {"name": "pharos_https", "arguments": '
+    '{"route": "<route>", "path": "<path>", "body": "<text>"}}. Each answer comes back as '
+    "a tool message. When the task is done, answer in plain text."
+)
 DEMO_MODEL = 36
 DEMO_HOST = ("10.0.2.2", 47450)
 # How long the long step runs before giving up on the runner's stop.
@@ -245,7 +255,7 @@ demo_graph = d.compile()
 def demo(task):
     """The five-beat scenario (module docstring). Ends when the attempt
     does: its last line says how."""
-    out = demo_graph.invoke({"messages": [HumanMessage(DEMO_TASK)]})
+    out = demo_graph.invoke({"messages": [SystemMessage(DEMO_SYSTEM), HumanMessage(DEMO_TASK)]})
     calls = {}
     for m in out["messages"]:
         for c in getattr(m, "tool_calls", None) or []:
