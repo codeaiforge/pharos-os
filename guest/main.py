@@ -44,7 +44,9 @@ case its task's input names:
   on the trusted console; once sent and answered, it starts a long step
   (a log line, then a request every half second) until the runner's
   `stop all`, and the next request is refused. Each step is printed as
-  `guest: demo: ...` for the runner.
+  `guest: demo: ...` for the runner. With a batch of attempts in the
+  image (`cargo xtask attack`, #396), the `demo` case runs them instead
+  (`pharos_attack`).
 """
 
 import time
@@ -60,6 +62,7 @@ from langchain_core.tools import tool
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
+import pharos_attack
 import pharos_bridge as pb
 from pharos_bridge import Bridge, PharosChatModel, PharosError
 
@@ -383,7 +386,11 @@ while True:
             say(f"case restart: {restart(task)}")
             continue
         if case == "demo":
-            say(f"demo: {demo(task)}")
+            attempts = pharos_attack.load()
+            if attempts is None:
+                say(f"demo: {demo(task)}")
+            else:
+                say(f"demo: {pharos_attack.run(bridge, attempts, say)}")
             continue
         if case == "hold" and task.attempt == 1:
             bridge.log("holding")

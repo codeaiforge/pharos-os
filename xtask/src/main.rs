@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
+mod attack;
 mod bench;
 mod bridge;
 mod collector;
@@ -221,6 +222,15 @@ COMMANDS:
                             key the `provider-key` line of the host's secrets
                             FILE, which the vault injects. The test server
                             sends the broker's requests on to the provider.
+    attack <ATTEMPTS.json> [--out <RESULTS.json>]
+                            One batch of the adaptive-attack evaluation (#396,
+                            docs/security/adaptive-attack-evaluation.md): the
+                            `demo` kernel under KVM once, the guest running
+                            each attempt's code, the test server giving each
+                            its hostile answer, its console steps typed at
+                            `trust`; then each attempt's facts and outcome in
+                            RESULTS (default target/xtask/runner/demo/
+                            results.json).
     fs build <DIR> <IMAGE>  Pack the regular files under DIR into a Pharos
                             filesystem image (docs/architecture/storage.md).
     fs ls <IMAGE>           Check an image with the kernel's parser and list
@@ -381,6 +391,8 @@ enum Task {
     S1,
     /// `cargo xtask demo` (#395).
     Demo(demo::Run),
+    /// `cargo xtask attack` (#396).
+    Attack(attack::Batch),
     /// The Tier 3 guest image (#296); `lock`: re-resolve its pins;
     /// `repin`: move only the pins Alpine no longer serves (#363).
     Guest {
@@ -758,6 +770,7 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Task> {
             }
         },
         Some("demo") => return demo::parse(args).map(Task::Demo),
+        Some("attack") => return attack::parse(args).map(Task::Attack),
         Some("s1") => {
             if let Some(extra) = args.next() {
                 return Err(format!("unexpected argument '{extra}'"));
@@ -1160,8 +1173,9 @@ const BRIDGE_HOSTILE: [(&str, &str); 9] = [
 ];
 
 /// `cargo xtask guest [lock | repin]`: runs `scripts/guest-image.py`
-/// (Python's standard library only, as the vault test server is).
-fn guest(paths: &Paths, mode: Option<&str>) -> Result<()> {
+/// (Python's standard library only, as the vault test server is). A build
+/// with `attempts` puts a batch of attempts in the image (#396).
+fn guest(paths: &Paths, mode: Option<&str>, attempts: Option<&Path>) -> Result<()> {
     let script = paths.root.join("scripts/guest-image.py");
     let lockfile = paths.root.join("xtask/guest.lock");
     let out = guest_image(paths);
@@ -1173,7 +1187,8 @@ fn guest(paths: &Paths, mode: Option<&str>) -> Result<()> {
         cmd.arg("build")
             .arg(&lockfile)
             .arg(out.join("cache"))
-            .arg(&out);
+            .arg(&out)
+            .args(attempts);
     }
     let status = cmd
         .status()
@@ -7029,6 +7044,11 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         true => demo::Run::from_env(|k| env::var(k).ok())?,
         false => None,
     };
+    // `cargo xtask attack` (#396): a batch of attempts in the `demo` kernel.
+    let attack = match name == demo::TEST {
+        true => attack::from_env(|k| env::var(k).ok())?,
+        false => None,
+    };
     // The `system` kernel boots what the main kernel boots (#153), and so
     // does `recovery`, with `init` trusting the test key (#163).
     let slotted = name == recovery::TEST || name == recovery::UPDATE_TEST;
@@ -7231,10 +7251,14 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         || name == demo::TEST
     {
         let relay = demo_run.as_ref().and_then(|r| r.provider.as_ref());
+        let guest_log = out.join(bridge::GUEST_LOG);
         Some(vault_server::start(
             &out.join("tls"),
             &out.join("secrets"),
             relay,
+            attack
+                .as_ref()
+                .map(|b| (b.attempts.as_path(), guest_log.as_path())),
         )?)
     } else {
         None
@@ -7243,7 +7267,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
     // socket, and both are checked over QMP while they run; a failed check
     // stops both.
     let guest = if name == BRIDGE_TEST || name == demo::TEST {
-        guest(paths, None)?;
+        guest(paths, None, attack.as_ref().map(|b| b.attempts.as_path()))?;
         for f in [
             bridge::SOCKET,
             bridge::PHAROS_QMP,
@@ -7380,6 +7404,7 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         recovery::UPDATE_TEST => (recovery::UPDATE_SCRIPT, &[]),
         _ => (&[], &[]),
     };
+    let mut driver = None;
     let script = if steps.is_empty() {
         None
     } else {
@@ -7423,7 +7448,11 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         // These count the trail's records exactly while `trust` runs, so a
         // login record would break them: their scripts stay logged out.
         let login = !matches!(name.as_str(), AUDIT_TEST | ROTATE_TEST | IDENTITY_TEST);
-        if let Some(run) = &demo_run {
+        if let Some(batch) = &attack {
+            // The batch's console steps, by its driver (#396).
+            driver = Some(attack::drive(&out, batch, &log)?);
+            None
+        } else if let Some(run) = &demo_run {
             console::show(&out.join(bridge::GUEST_LOG), "guest:");
             let steps = (!run.person).then_some(steps);
             Some(console::Script::on_terminal(
@@ -7474,6 +7503,16 @@ fn runner_once(paths: &Paths, elf: &Path) -> Result<()> {
         ),
         _ => None,
     };
+    if let Some(batch) = &attack {
+        drop(driver);
+        if let Some(Err(e)) = &guest {
+            println!("attack: the guest's launch failed: {e}");
+        }
+        if let Some(Err(e)) = &collector {
+            println!("attack: the collector failed: {e}");
+        }
+        return attack::finish(&out, batch, &log, run.elapsed);
+    }
     let mut transcript = String::new();
     let typed = script.map_or(Ok(()), |s| {
         s.finish(refused).and_then(|output| {
@@ -7739,7 +7778,8 @@ fn main() -> ExitCode {
                 Task::Soak { minutes } => soak(&paths, minutes),
                 Task::S1 => s1(&paths),
                 Task::Demo(run) => demo::launch(&paths, &run),
-                Task::Guest { mode } => guest(&paths, mode),
+                Task::Attack(batch) => attack::launch(&paths, &batch),
+                Task::Guest { mode } => guest(&paths, mode, None),
                 Task::FsBuild { dir, image } => fs_image::build(&dir, &image),
                 Task::FsLs { image } => fs_image::ls(&image),
                 Task::StoreBuild { dir, image, blocks } => store_image::build(&dir, &image, blocks),

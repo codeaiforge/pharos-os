@@ -392,7 +392,7 @@ fn evidence_checks(out: &Path) -> Result<()> {
 
 /// The trail exported and verified against the collector's copy, then the
 /// report made from that copy, written to `demo-report.md` and printed.
-fn report(out: &Path) -> Result<String> {
+pub fn report(out: &Path) -> Result<String> {
     let dir = out.join("collector");
     let public = sign::anchor_public(&crate::TEST_DEVICE_KEY);
     let export = out.join("evidence-export");
@@ -422,7 +422,8 @@ fn report(out: &Path) -> Result<String> {
 }
 
 /// `cargo xtask demo`'s mode for the runner: `person` (the console on the
-/// terminal) or `script` (typed from [`SCRIPT`]); unset in a test run.
+/// terminal) or `script` (typed from [`SCRIPT`]), or `cargo xtask
+/// attack`'s ([`crate::attack::MODE`]); unset in a test run.
 pub const MODE_ENV: &str = "PHAROS_DEMO";
 /// A provider's chat completions URL, its model's name, and the host's
 /// secrets file holding its key, when the model is not the mock.
@@ -537,6 +538,9 @@ impl Run {
             None => return Ok(None),
             Some("person") => true,
             Some("script") => false,
+            // A batch of attempts (`cargo xtask attack`, #396): the runner
+            // reads it with `attack::from_env`.
+            Some(crate::attack::MODE) => return Ok(None),
             Some(other) => {
                 return Err(format!(
                     "{MODE_ENV} must be person or script, got '{other}'"

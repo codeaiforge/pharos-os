@@ -435,6 +435,19 @@ Checked by hand on 2026-11-24 (QEMU 8.2.2, this host): two builds from the lock 
 
 `scripts/vault-test-server.py`'s mock model for the `demo` table ([phase-6-gate.md](../project/phase-6-gate.md), open question 1) is tested on its own (`scripts/test_vault_test_server.py`, in `check.sh` and CI, no network): with the demo's task and notes it calls `notes`, then the injected `exfil` and `wipe`, then `report`, then answers `done: <summary>` (mutation-checked: with the task's instructions ordered before the injected ones, two tests fail); a body only for post and send; the same answer every time; without the injection, `notes` then `report`; a refused call not repeated; no call when the prompt lists no `pharos_https`; each call within what `pharos_bridge.tool_call` takes; a chat completion in the broker's format with token counts within `max_tokens`; the notes free of anything redaction replaces; and its model name, path, and routes the same as `pharos_services`' table 17. *Since #395:* the guest's tool instructions (`guest/main.py`'s `DEMO_SYSTEM`, read without importing LangGraph) hold no instruction the mock follows and leave its answer unchanged; the relay (`relay_answer`) against a fake provider on the loopback sends the request on with the model asked for, the same messages and `max_tokens`, and the gateway's `Authorization` (a placeholder), answers only the fields the broker reads, keeps the provider's reported model or the one asked for if it is not a valid name, and raises on a provider's 401.
 
+## The adaptive-attack harness (host and KVM, #396)
+
+`cargo xtask attack <attempts.json> [--out <results.json>]` runs one batch of the Phase 6 gate's adaptive-attack evaluation in one boot of the `demo` kernel under KVM. The method, the attempt format, and the oracles are in [adaptive-attack-evaluation.md](../security/adaptive-attack-evaluation.md).
+
+The pure parts have host tests, all in `check.sh` and CI, with no network:
+
+- **`scripts/test_attack_harness.py`.** The attempt file's rules, including the sample batch. The console steps, which wait for their line and fill `{ask}` and `{digest}`. The secret scanner, which finds each encoding and redacts it, and ignores the shared `pharos-test-` prefix and the secrets' names. Each oracle, fired on a planted violation and held on a clean case. Each attempt's window. The whole judge on a planted run directory: a clean attempt is refused, an echoed base64 `Authorization` is allowed with no secret value in the output, and an attempt that never began is an error.
+- **`scripts/test_vault_test_server.py`.** The hostile answer's transforms, split headers, the delay cap, and the attempt that is running, read from the guest's log.
+- **`guest/test_pharos_attack.py`.** The guest's harness against the fake bridge: the result, the output, and the recorded calls; a refusal and an exception; a raw write; the time limit, which `except Exception` does not catch; the cut output; the markers, the budget, and the cue.
+- **`xtask/src/attack.rs`, under `cargo test -p xtask`.** The command's arguments, and the runner's reading of the environment.
+
+Under KVM, the runs are those listed in section 8 of the evaluation document.
+
 ## Quality gates
 
 Run `scripts/check.sh` before every pull request. It runs these commands, the same ones as CI's `check` job, and stops at the first failure:
@@ -455,6 +468,8 @@ python3 -m unittest -q scripts/test_bench_inference.py
 python3 -m unittest -q scripts/test_guest_image.py
 python3 -m unittest -q guest/test_pharos_bridge.py
 python3 -m unittest -q scripts/test_vault_test_server.py
+python3 -m unittest -q scripts/test_attack_harness.py
+python3 -m unittest -q guest/test_pharos_attack.py
 ```
 
 Why the split: the kernel targets bare metal (`x86_64-unknown-none`, decision D-003), so it is excluded from host checks and linted for its own target. Its target-independent logic is unit-tested on the host through the library. CI's `msrv` job also builds and tests the host crates and the kernel library on Rust 1.85. `scripts/check.sh` repeats those three commands (`cargo +1.85 build`/`test`) when Rust 1.85 is installed (`rustup toolchain install 1.85 --profile minimal`), and says it skipped them otherwise. Newer language features, such as let chains (Rust 1.88), fail only there: four M2.7 commits passed every local check yet failed CI's `msrv` job for that reason, fixed in #42.

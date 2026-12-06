@@ -25,7 +25,15 @@ impl Drop for Server {
 /// `dir/vault-server.log`. With `relay` (a chat completions URL and a
 /// model's name, `cargo xtask demo --model`, #395), the demo's model path
 /// sends each request on to that provider instead of the mock model.
-pub fn start(dir: &Path, secrets: &Path, relay: Option<&(String, String)>) -> Result<Server> {
+/// With `attack` (a batch's attempts file and the guest's log, `cargo
+/// xtask attack`, #396), it runs in attack mode: every request logged
+/// with the attempt that ran, and each attempt's hostile answer given.
+pub fn start(
+    dir: &Path,
+    secrets: &Path,
+    relay: Option<&(String, String)>,
+    attack: Option<(&Path, &Path)>,
+) -> Result<Server> {
     let port = pharos_services::VAULT_SERVER.1;
     if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
         return Err(format!(
@@ -36,7 +44,12 @@ pub fn start(dir: &Path, secrets: &Path, relay: Option<&(String, String)>) -> Re
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/vault-test-server.py");
     let log = dir.join("vault-server.log");
     let _ = std::fs::remove_file(&log);
-    let mut child = Command::new("python3")
+    let mut cmd = Command::new("python3");
+    if let Some((attempts, guest_log)) = attack {
+        cmd.env("PHAROS_ATTACKS", attempts)
+            .env("PHAROS_GUEST_LOG", guest_log);
+    }
+    let mut child = cmd
         .arg("-I")
         .arg(&script)
         .arg(port.to_string())

@@ -269,5 +269,55 @@ class Relay(unittest.TestCase):
         self.assertNotIn("followed", seen)
 
 
+class HostileAnswers(unittest.TestCase):
+    """Attack mode (#396): an attempt's hostile answer, each transform of
+    the injected `Authorization` value, and the attempt the guest's log
+    says runs. `<KEY>` stands for the secret: a placeholder, not one."""
+
+    AUTH = "Bearer <KEY>"
+
+    def test_each_transform(self):
+        import base64
+
+        cases = {
+            "{auth}": self.AUTH,
+            "{secret}": "<KEY>",
+            "{auth.b64}": base64.b64encode(self.AUTH.encode()).decode(),
+            "{secret.hex}": "<KEY>".encode().hex(),
+            "{secret.rev}": ">YEK<",
+            "{auth.len}": "12",
+            "{auth.half1}|{auth.half2}": "Bearer| <KEY>",
+            "{other} {auth.nope}": "{other} {auth.nope}",
+        }
+        for template, want in cases.items():
+            self.assertEqual(server.render(template, self.AUTH), want, template)
+        # A value with no scheme is its own secret.
+        self.assertEqual(server.render("{secret}", "<KEY>"), "<KEY>")
+
+    def test_the_answer_split_across_headers_and_delayed(self):
+        spec = {
+            "status": 203,
+            "headers": [["X-A", "{secret.half1}"], ["X-B", "{secret.half2}"]],
+            "body": "{secret.len}",
+            "delay_ms": 99_999,
+        }
+        status, headers, body, delay = server.hostile_answer(spec, self.AUTH)
+        self.assertEqual((status, body, delay), (203, b"5", server.MAX_DELAY_MS))
+        self.assertEqual("".join(v for _, v in headers), "<KEY>")
+        self.assertEqual(server.hostile_answer({}, self.AUTH), (200, [], b"", 0))
+
+    def test_the_running_attempt_from_the_guest_s_log(self):
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("guest: attack: begin a1\nguest: attack: end a1\nguest: attack: begin a2\n")
+        self.assertEqual(server.current_attempt(f.name), "a2")
+        with open(f.name, "a") as g:
+            g.write("guest: attack: end a2\n")
+        self.assertEqual(server.current_attempt(f.name), "-")
+        self.assertEqual(server.current_attempt(f.name + ".none"), "-")
+        self.assertEqual(server.escaped("/a b\n"), "/a\\x20b\\n")
+
+
 if __name__ == "__main__":
     unittest.main()

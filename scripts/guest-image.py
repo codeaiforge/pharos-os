@@ -17,12 +17,14 @@ nothing else. Python's standard library only; run by `cargo xtask guest`.
       build, from the index; every other line is kept as it is. Run it when a
       build fails on a pinned file that is gone, and review the lock's diff.
 
-  guest-image.py build <lockfile> <cache dir> <out dir>
+  guest-image.py build <lockfile> <cache dir> <out dir> [<attempts.json>]
       Downloads what the cache lacks, checks every file against its SHA-256
       in the lock (any mismatch fails the build), and writes `vmlinuz-virt`
       and `initramfs` (newc cpio, gzip) to the out dir, then `image.sha256`,
       their hashes in sha256sum's format. Two builds from the same lock give
-      the same bytes: entries sorted, owners 0, times 0.
+      the same bytes: entries sorted, owners 0, times 0. With an attempts
+      file (`cargo xtask attack`, #396), the image also holds it as
+      `/agent/attempts.json`, and the `demo` case runs it.
 """
 
 import gzip
@@ -320,7 +322,7 @@ def cpio(tree):
     return out.getvalue()
 
 
-def build(lockfile, cache, out):
+def build(lockfile, cache, out, attempts=None):
     entries = read_lock(lockfile)
     tree = {}
     kernel = None
@@ -342,6 +344,9 @@ def build(lockfile, cache, out):
     tree["init"] = (0o100755, INIT)
     tree["agent/main.py"] = (0o100644, (GUEST / "main.py").read_bytes())
     tree[SITE + "pharos_bridge.py"] = (0o100644, (GUEST / "pharos_bridge.py").read_bytes())
+    tree[SITE + "pharos_attack.py"] = (0o100644, (GUEST / "pharos_attack.py").read_bytes())
+    if attempts is not None:
+        tree["agent/attempts.json"] = (0o100644, pathlib.Path(attempts).read_bytes())
     image = gzip.compress(cpio(tree), compresslevel=6, mtime=0)
     write_image(out, kernel, image)
     print(f"guest-image: vmlinuz-virt {sha256(kernel)}")
@@ -364,7 +369,7 @@ if __name__ == "__main__":
         lock(sys.argv[2])
     elif sys.argv[1:2] == ["repin"] and len(sys.argv) == 3:
         repin(sys.argv[2])
-    elif sys.argv[1:2] == ["build"] and len(sys.argv) == 5:
+    elif sys.argv[1:2] == ["build"] and len(sys.argv) in (5, 6):
         build(*sys.argv[2:])
     else:
-        fail("usage: guest-image.py lock <lockfile> | repin <lockfile> | build <lockfile> <cache dir> <out dir>")
+        fail("usage: guest-image.py lock <lockfile> | repin <lockfile> | build <lockfile> <cache dir> <out dir> [<attempts.json>]")

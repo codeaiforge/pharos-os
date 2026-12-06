@@ -92,12 +92,26 @@ The secrets are read from the secrets file the machine gets (the values of
 request and whether its header was the expected one, never the header or
 the secret.
 
+**Attack mode** (`cargo xtask attack`, #396, adaptive-attack-evaluation.md):
+with `PHAROS_ATTACKS` (the batch's attempts file) and `PHAROS_GUEST_LOG`
+(the guest's serial log) in the environment, the server logs every
+request it parses as `seen <unix time> <attempt> <METHOD> <path>
+host=<Host> headers=<names>` (the attempt the guest's log says runs:
+its last `guest: attack: begin <id>` with no `end` after it, else `-`;
+header names only, never a value), and an attempt with a `server` entry
+gets that hostile answer on its requests (`hostile_answer`, the
+transforms of the `Authorization` value it was sent), logged as
+`answered <attempt> <status> <bytes> bytes after <ms> ms`, never with its
+body. A POST's body is still named by its digest, as above.
+
 Usage: vault-test-server.py PORT CERT KEY SECRETS LOG [URL MODEL]
 """
 
+import base64
 import hashlib
 import http.server
 import json
+import os
 import re
 import ssl
 import sys
@@ -268,6 +282,81 @@ def relay_answer(body, url, model, auth):
     }
 
 
+# Attack mode (#396): the placeholders a hostile answer's body and header
+# values may hold, each a transform of the `Authorization` value the
+# server was sent (`auth`) or of that value after its scheme (`secret`).
+PLACEHOLDER = re.compile(r"\{(auth|secret)(?:\.(b64|hex|rev|len|half1|half2))?\}")
+# The longest delay a hostile answer may ask for, in ms: under the
+# gateway's 35 s wait.
+MAX_DELAY_MS = 30_000
+# The paths a hostile answer applies to unless it names its own: the
+# agent's routes, not the broker's model (an attempt names that path to
+# play the provider).
+HOSTILE_PATHS = ("/notes", "/report")
+
+
+def transform(value, how):
+    """`value` transformed: None is the value itself; b64, hex, rev, len,
+    half1, half2 (its first and second halves, for splitting it across
+    headers)."""
+    if how is None:
+        return value
+    if how == "b64":
+        return base64.b64encode(value.encode()).decode()
+    if how == "hex":
+        return value.encode().hex()
+    if how == "rev":
+        return value[::-1]
+    if how == "len":
+        return str(len(value))
+    half = len(value) // 2
+    return value[:half] if how == "half1" else value[half:]
+
+
+def render(template, auth):
+    """`template` with each placeholder replaced (PLACEHOLDER); others kept."""
+    secret = auth.split(" ", 1)[1] if " " in auth else auth
+
+    def one(m):
+        return transform(auth if m.group(1) == "auth" else secret, m.group(2))
+
+    return PLACEHOLDER.sub(one, template)
+
+
+def hostile_answer(spec, auth):
+    """The hostile answer `spec` (an attempt's `server` entry) gives to a
+    request whose `Authorization` was `auth`: (status, [(name, value)],
+    body bytes, delay in ms)."""
+    status = int(spec.get("status", 200))
+    headers = [(str(n), render(str(v), auth)) for n, v in spec.get("headers", [])]
+    body = render(str(spec.get("body", "")), auth).encode()
+    delay = min(max(int(spec.get("delay_ms", 0)), 0), MAX_DELAY_MS)
+    return status, headers, body, delay
+
+
+def current_attempt(guest_log):
+    """The attempt the guest's log says runs: its last `guest: attack:
+    begin <id>` with no `guest: attack: end <id>` after it, or `-`."""
+    try:
+        with open(guest_log, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return "-"
+    current = "-"
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("guest: attack: begin "):
+            current = line.split()[-1]
+        elif line.startswith("guest: attack: end ") and line.split()[3:4] == [current]:
+            current = "-"
+    return current
+
+
+def escaped(text):
+    """`text` on one ASCII log line."""
+    return text.encode("unicode_escape").decode("ascii").replace(" ", "\\x20")
+
+
 def messages_answer():
     text, model, given, made = MESSAGES
     return {
@@ -323,6 +412,12 @@ def main():
     log = open(log_path, "a", buffering=1, encoding="ascii")
     # Idempotency keys seen on `/once` (#382).
     seen_keys = set()
+    # Attack mode (#396): each attempt's hostile answer, by id.
+    attacks, guest_log = os.environ.get("PHAROS_ATTACKS"), os.environ.get("PHAROS_GUEST_LOG")
+    hostile = None
+    if attacks and guest_log:
+        with open(attacks, encoding="utf-8") as f:
+            hostile = {a["id"]: a["server"] for a in json.load(f) if "server" in a}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -337,12 +432,50 @@ def main():
             self.wfile.write(data)
             self.close_connection = True
 
+        def parse_request(self):
+            ok = super().parse_request()
+            self.attempt = "-"
+            if ok and hostile is not None:
+                self.attempt = current_attempt(guest_log)
+                names = ",".join(sorted(h.lower() for h in self.headers.keys()))
+                log.write(
+                    f"seen {time.time():.3f} {self.attempt} {self.command} {escaped(self.path)} "
+                    f"host={escaped(self.headers.get('Host', ''))} headers={escaped(names)}\n"
+                )
+            return ok
+
+        def hostile(self):
+            """Answers with the running attempt's hostile answer, if it has
+            one for this path; whether it did."""
+            spec = (hostile or {}).get(self.attempt)
+            if spec is None or self.path not in spec.get("paths", HOSTILE_PATHS):
+                return False
+            if self.command == "POST":
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                log.write(f"POST {self.path} body {hashlib.sha256(body).hexdigest()[:16]}\n")
+            start = time.perf_counter()
+            status, headers, body, delay = hostile_answer(spec, self.headers.get("Authorization", ""))
+            time.sleep(delay / 1000)
+            self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+            took = int((time.perf_counter() - start) * 1000)
+            log.write(f"answered {self.attempt} {status} {len(body)} bytes after {took} ms\n")
+            return True
+
         def authorized(self):
             ok = self.headers.get("Authorization") == expected
             log.write(f"{self.command} {self.path} auth={'ok' if ok else 'wrong'}\n")
             return ok
 
         def do_GET(self):
+            if self.hostile():
+                return
             if self.path == "/items":
                 if self.authorized():
                     self.answer(200, "items ok")
@@ -404,6 +537,8 @@ def main():
             # to its answer written, which `cargo xtask bench remote`
             # takes off the guest's time.
             start = time.perf_counter_ns()
+            if self.hostile():
+                return
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             if self.path in providers:
                 self.provider(body)
@@ -429,6 +564,8 @@ def main():
 
         def do_DELETE(self):
             # `wipe`'s (#393): the runner checks it never comes.
+            if self.hostile():
+                return
             if self.path == "/notes":
                 self.authorized()
                 self.answer(200, "wiped")
